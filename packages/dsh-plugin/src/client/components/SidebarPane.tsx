@@ -16,7 +16,7 @@ import {
 import type { DiscoveredPeer, TailAgentStateSnapshot } from '../../shared/api.ts';
 import type { TailAgentLocaleKey } from '../locales.ts';
 import type { ConnectionStatus } from '../transport.ts';
-import { formatTemplate } from '../utils.ts';
+import { formatTemplate, isDiscoveredPeerMatched } from '../utils.ts';
 
 interface SidebarPaneProps {
   readonly open: boolean;
@@ -31,7 +31,7 @@ interface SidebarPaneProps {
   readonly onOpenCreateRoom: () => void;
   readonly onOpenPairing: (tab: 'lan' | 'tailnet', prefillEndpoint?: string) => void;
   readonly onQuickGenerateCode: () => void;
-  readonly onMatchTailnet: (endpoint: string) => void;
+  readonly onMatchTailnet: (endpoint: string, peerLabel?: string) => void;
   readonly onApprovePending: (peerId: string) => void;
   readonly onRequestDismatch: (peerId: string, name: string) => void;
   readonly onCopied: () => void;
@@ -76,8 +76,10 @@ export function SidebarPane({
         ? t('status.connecting')
         : t('status.reconnecting');
 
+  const matchedPeers = snapshot?.peers ?? [];
   const discoveredFiltered: DiscoveredPeer[] = (snapshot?.discovered ?? []).filter((d) => {
     if (d.peerId && d.peerId === snapshot?.self.peerId) return false;
+    if (isDiscoveredPeerMatched(d, matchedPeers)) return false;
     return true;
   });
 
@@ -332,12 +334,14 @@ export function SidebarPane({
                 : d.source === 'lan-mdns'
                   ? t('sidebar.lan')
                   : 'manual';
-              const online = isTailnet ? d.online : true;
+              const dotState = isTailnet
+                ? (d.tailagentReachable ? 'done' : d.online ? 'warning' : 'idle')
+                : 'done';
               return (
-                <div key={d.key} className="ta-peer-card">
+                <div key={d.key} className="ta-peer-card" data-testid={`ta-discovered-${d.key}`}>
                   <div className="ta-peer-card-head">
                     <span className="ta-peer-card-name">
-                      <StateDot state={online ? 'done' : 'idle'} size={7} />
+                      <StateDot state={dotState} size={7} />
                       <span>{d.displayName}</span>
                     </span>
                     <Tag tone={isTailnet && d.sameAccount ? 'info' : 'neutral'}>{badgeText}</Tag>
@@ -350,11 +354,20 @@ export function SidebarPane({
                       <button
                         type="button"
                         className="ta-mini-btn ta-primary"
-                        onClick={() => onMatchTailnet(endpoint)}
+                        onClick={() => onMatchTailnet(endpoint, d.displayName)}
                       >
                         {t('sidebar.match')}
                       </button>
-                    ) : !isTailnet ? (
+                    ) : isTailnet ? (
+                      <span
+                        className="ta-peer-status-hint"
+                        data-testid={`ta-discovered-status-${d.key}`}
+                      >
+                        {d.online
+                          ? formatTemplate(t('sidebar.tailagentNotRunning'), { port: d.port })
+                          : t('common.offline')}
+                      </span>
+                    ) : (
                       <button
                         type="button"
                         className="ta-mini-btn"
@@ -362,7 +375,7 @@ export function SidebarPane({
                       >
                         {t('sidebar.joinWithCode')}
                       </button>
-                    ) : null}
+                    )}
                   </div>
                 </div>
               );

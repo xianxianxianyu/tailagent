@@ -64,7 +64,6 @@ test('Single-sided dismatch severs WS, strips peer from hosted room, persists to
       advertisedHosts: ['127.0.0.1'],
       enableMdns: false,
       enableTailnet: true,
-      tailnetAutoMatchSameAccount: true,
       tailscaleClient: sameAccountTailscale('nB'),
     });
 
@@ -82,6 +81,7 @@ test('Single-sided dismatch severs WS, strips peer from hosted room, persists to
 
   try {
     await Promise.all([nodeA.start(), nodeB.start()]);
+    assert.equal(nodeA.getState().tailnet.autoMatchSameAccount, true);
 
     // Match via Tailnet auto-match first.
     const matched = await nodeB.matchTailnet({ endpoint: `127.0.0.1:${nodeA.peerPort}` });

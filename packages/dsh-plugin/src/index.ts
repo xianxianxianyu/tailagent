@@ -39,7 +39,7 @@ export const Config: Schema<Config> = Schema.object({
   peerPort: Schema.number().default(7420).description('TCP port for peer pairing and WebSocket messaging (0 = OS-assigned).'),
   enableMdns: Schema.boolean().default(true).description('Enable pure-JS mDNS discovery (_tailagent._tcp.local).'),
   enableTailnet: Schema.boolean().default(true).description('Enable Tailnet peer discovery and WhoIs verification.'),
-  tailnetAutoMatchSameAccount: Schema.boolean().default(false).description('Automatically match non-tombstoned same-account Tailnet peers.'),
+  tailnetAutoMatchSameAccount: Schema.boolean().default(true).description('Automatically match non-tombstoned same-account Tailnet peers.'),
   defaultMaxHops: Schema.number().default(6).description('Default A2A hop circuit-breaker limit for new rooms.'),
   pairingCodeTtlMs: Schema.number().default(60_000).description('TTL for single-use 6-digit LAN pairing codes.'),
   uiPath: Schema.string().default('/tailagent').description('Path mounted on the dsh local web server.'),

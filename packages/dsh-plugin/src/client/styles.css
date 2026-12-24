@@ -1,4 +1,4 @@
-/* TailAgent v0.2.0 — Discord-style 3-column chatroom built natively on dsh --dsw-* tokens. */
+/* TailAgent v0.2.1 — Discord-style 3-column chatroom built natively on dsh --dsw-* tokens. */
 
 .ta-shell {
   container-type: inline-size;
@@ -367,6 +367,11 @@
   align-items: center;
   gap: 5px;
   flex-wrap: wrap;
+}
+
+.ta-peer-status-hint {
+  font-size: 11px;
+  color: var(--dsw-alias-label-tertiary);
 }
 
 .ta-mini-btn {
@@ -1136,6 +1141,13 @@
   padding: 6px;
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: var(--dsw-radius-sm);
+}
+
+.ta-peer-check-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .ta-tab-bar {

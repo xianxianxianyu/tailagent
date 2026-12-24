@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { IconWarningOutlineRegular, Toast } from '@deepseek-ai/dsh-client-ui-primitives/client';
+import { IconInfoOutlineRegular, IconWarningOutlineRegular, Toast } from '@deepseek-ai/dsh-client-ui-primitives/client';
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client';
 import type { SnapshotSelectorHook } from '@deepseek-ai/dsh-client-store';
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client';
@@ -8,7 +8,13 @@ import type { TailAgentLocaleKey } from '../locales.ts';
 import { formatTemplate, resolveActiveRoom } from '../utils.ts';
 import { ChatPane } from './ChatPane.tsx';
 import { MemberDrawer } from './MemberDrawer.tsx';
-import { CreateRoomModal, DismatchModal, InvitePeersModal, PairingModal } from './Modals.tsx';
+import {
+  CreateRoomModal,
+  DismatchModal,
+  InvitePeersModal,
+  PairingModal,
+  type RoomPeerSelection,
+} from './Modals.tsx';
 import { SidebarPane } from './SidebarPane.tsx';
 
 export interface TailAgentMainInjected {
@@ -74,10 +80,22 @@ export function TailAgentApp({
     }
   }, [store, t]);
 
-  const handleMatchTailnet = useCallback(async (endpoint: string) => {
+  const handleMatchTailnet = useCallback(async (endpoint: string, peerLabel?: string) => {
     try {
       const res = await store.matchTailnet(endpoint);
-      store.showToast(formatTemplate(t('toast.tailnetStatus'), { status: res.status }), 'success');
+      if (res.status === 'matched') {
+        store.showToast(formatTemplate(t('toast.peerMatched'), { name: res.peer.displayName }), 'success');
+      } else {
+        const discoveredMatch = store.state.getSnapshot().snapshot?.discovered.find(
+          (d) =>
+            (d.peerId !== undefined && d.peerId === res.peerId) ||
+            `${d.host}:${d.port}` === endpoint ||
+            d.endpoints.includes(endpoint),
+        );
+        const target = peerLabel ?? discoveredMatch?.displayName ?? endpoint ?? res.peerId;
+        const msgKey = res.tombstoned ? 'toast.pendingApprovalTombstoned' : 'toast.pendingApproval';
+        store.showToast(formatTemplate(t(msgKey), { name: target }), 'info');
+      }
     } catch (err) {
       store.showToast(err instanceof Error ? err.message : String(err), 'error');
       throw err;
@@ -111,15 +129,34 @@ export function TailAgentApp({
     }
   }, [store]);
 
-  const handleCreateRoom = useCallback(async (name: string, peerIds: readonly string[], maxHops: number) => {
-    const room = await store.createRoom(name, peerIds, maxHops);
-    store.showToast(formatTemplate(t('toast.roomCreated'), { name: room.name }), 'success');
+  const resolveSelectedPeerIds = useCallback(async (selections: readonly RoomPeerSelection[]): Promise<string[]> => {
+    const peerIds: string[] = [];
+    for (const item of selections) {
+      if (item.kind === 'matched') {
+        peerIds.push(item.peerId);
+        continue;
+      }
+      const res = await store.matchTailnet(item.endpoint, true);
+      if (res.status !== 'matched') {
+        const errKey = res.tombstoned ? 'modal.autoMatchTombstonedError' : 'modal.autoMatchPendingError';
+        throw new Error(formatTemplate(t(errKey), { name: item.displayName }));
+      }
+      peerIds.push(res.peer.peerId);
+    }
+    return [...new Set(peerIds)];
   }, [store, t]);
 
-  const handleInvitePeers = useCallback(async (roomId: string, peerIds: readonly string[]) => {
+  const handleCreateRoom = useCallback(async (name: string, selections: readonly RoomPeerSelection[], maxHops: number) => {
+    const peerIds = await resolveSelectedPeerIds(selections);
+    const room = await store.createRoom(name, peerIds, maxHops);
+    store.showToast(formatTemplate(t('toast.roomCreated'), { name: room.name }), 'success');
+  }, [resolveSelectedPeerIds, store, t]);
+
+  const handleInvitePeers = useCallback(async (roomId: string, selections: readonly RoomPeerSelection[]) => {
+    const peerIds = await resolveSelectedPeerIds(selections);
     const room = await store.inviteRoomPeers(roomId, peerIds);
     store.showToast(formatTemplate(t('toast.invited'), { name: room.name }), 'success');
-  }, [store, t]);
+  }, [resolveSelectedPeerIds, store, t]);
 
   const handleSendMessage = useCallback(async (roomId: string, content: string) => {
     try {
@@ -168,7 +205,7 @@ export function TailAgentApp({
           setPairingModal({ open: true, tab, endpoint: prefillEndpoint })
         }
         onQuickGenerateCode={() => void handleQuickGenerateCode()}
-        onMatchTailnet={(ep) => void handleMatchTailnet(ep).catch(() => {})}
+        onMatchTailnet={(ep, label) => void handleMatchTailnet(ep, label).catch(() => {})}
         onApprovePending={(peerId) => void handleApprovePending(peerId)}
         onRequestDismatch={(peerId, name) => setDismatchTarget({ peerId, name })}
         onCopied={() => store.showToast(t('toast.copied'), 'success')}
@@ -244,7 +281,9 @@ export function TailAgentApp({
           text={state.toast.text}
           {...(state.toast.tone === 'success'
             ? { tone: 'success' as const }
-            : { icon: <IconWarningOutlineRegular size={16} /> })}
+            : state.toast.tone === 'info'
+              ? { icon: <IconInfoOutlineRegular size={16} />, holdMs: 4500 }
+              : { icon: <IconWarningOutlineRegular size={16} /> })}
           onDone={store.clearToast}
         />
       )}

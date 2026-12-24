@@ -68,7 +68,7 @@ export class TailAgentNode {
     this.config = config;
     this.logger = config.logger ?? noopLogger;
     this.now = config.now ?? Date.now;
-    this.tailnetAutoMatchSameAccount = config.tailnetAutoMatchSameAccount ?? false;
+    this.tailnetAutoMatchSameAccount = config.tailnetAutoMatchSameAccount ?? true;
 
     this.identity = loadOrCreateIdentity({
       dataDir: config.dataDir,
@@ -120,10 +120,9 @@ export class TailAgentNode {
         },
         onTailnetMatch: async (req, remoteIp, remotePort) => {
           const whoIs = await this.tailscaleClient.whoIs(remoteIp, remotePort);
-          const fallbackEndpoint = formatEndpoint(remoteIp, this.transport.port || 7420);
           const outcome = this.pairing.handleInboundTailnetMatch({
             ...req,
-            fallbackEndpoint,
+            remoteIp,
             whoIs,
           });
           if (outcome.status === 'matched') {
@@ -501,6 +500,7 @@ export class TailAgentNode {
         publicKey: this.identity.publicKey,
         displayName: this.identity.displayName,
         agentHandle: this.identity.agentHandle,
+        peerPort: this.transport.port || this.config.peerPort || 7420,
         endpoints: this.getLocalEndpoints(),
         timestamp,
         nonce,
@@ -557,13 +557,12 @@ export class TailAgentNode {
     if (!pending) {
       throw new TailAgentError('PENDING_NOT_FOUND', `No pending match request for ${peerId}`, 404);
     }
+    this.pairing.recordLocalTailnetIntent(pending.peerId);
+    if (pending.tailscaleNodeId) {
+      this.pairing.recordLocalTailnetIntent(pending.tailscaleNodeId);
+    }
     const result = await this.matchTailnet({ endpoint: pending.endpoint, explicitApproval: true });
     if (result.status !== 'matched') {
-      // Pin locally so approval still completes once remote side approves too.
-      this.pairing.recordLocalTailnetIntent(pending.peerId);
-      if (pending.tailscaleNodeId) {
-        this.pairing.recordLocalTailnetIntent(pending.tailscaleNodeId);
-      }
       throw new TailAgentError('AWAITING_REMOTE_APPROVAL', 'Waiting for the remote peer to explicitly approve the match', 202);
     }
     return result.peer;

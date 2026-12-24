@@ -331,8 +331,10 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
     const stateB = await nodeB.rpc('state');
     assert.equal(stateA.status, 200);
     assert.equal(stateA.json.ok, true);
+    assert.equal(stateA.json.data.tailnet.autoMatchSameAccount, true);
     assert.equal(stateB.status, 200);
     assert.equal(stateB.json.ok, true);
+    assert.equal(stateB.json.data.tailnet.autoMatchSameAccount, true);
     const peerIdA = stateA.json.data.self.peerId;
     const peerIdB = stateB.json.data.self.peerId;
     assert.notEqual(peerIdA, peerIdB);

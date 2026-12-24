@@ -16,7 +16,7 @@ const MEMBER_DRAWER_STORAGE_KEY = 'tailagent:memberDrawerOpen:v1';
 export interface ToastNotice {
   readonly id: number;
   readonly text: string;
-  readonly tone: 'success' | 'warning' | 'error';
+  readonly tone: 'success' | 'info' | 'warning' | 'error';
 }
 
 export interface TailAgentClientState {

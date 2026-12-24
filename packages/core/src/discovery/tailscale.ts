@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import http from 'node:http';
+import { posix } from 'node:path';
 import { promisify } from 'node:util';
 import { parsePublicNodeInfo } from '../protocol.ts';
 import {
@@ -19,8 +20,31 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-const MACOS_TAILSCALE_BIN = '/Applications/Tailscale.app/Contents/MacOS/Tailscale';
+const MACOS_TAILSCALE_BINS: readonly string[] = [
+  posix.join('/', 'opt', 'homebrew', 'bin', 'tailscale'),
+  posix.join('/', 'usr', 'local', 'bin', 'tailscale'),
+  '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
+];
 const LINUX_LOCALAPI_SOCK = '/var/run/tailscale/tailscaled.sock';
+
+export function resolveTailscaleCandidateBins(options?: {
+  readonly explicitBin?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly pathExists?: (path: string) => boolean;
+}): string[] {
+  if (options?.explicitBin) return [options.explicitBin];
+  const platform = options?.platform ?? process.platform;
+  const pathExists = options?.pathExists ?? existsSync;
+  const bins = ['tailscale'];
+  if (platform === 'darwin') {
+    for (const candidate of MACOS_TAILSCALE_BINS) {
+      if (pathExists(candidate)) {
+        bins.push(candidate);
+      }
+    }
+  }
+  return bins;
+}
 
 export interface TailscaleClient {
   getStatus(): Promise<TailscaleStatus>;
@@ -184,12 +208,7 @@ export class SystemTailscaleClient implements TailscaleClient {
   }
 
   private candidateBins(): string[] {
-    if (this.explicitBin) return [this.explicitBin];
-    const bins = ['tailscale'];
-    if (process.platform === 'darwin' && existsSync(MACOS_TAILSCALE_BIN)) {
-      bins.push(MACOS_TAILSCALE_BIN);
-    }
-    return bins;
+    return resolveTailscaleCandidateBins(this.explicitBin ? { explicitBin: this.explicitBin } : undefined);
   }
 
   private async runJson(args: readonly string[]): Promise<unknown> {

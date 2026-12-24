@@ -281,6 +281,14 @@ export class TailAgentStorage {
         PRIMARY KEY (room_id, agent_member_id),
         FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
       );
+
+      CREATE TABLE IF NOT EXISTS tailnet_intents (
+        target_id TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_tailnet_intents_expires_at ON tailnet_intents(expires_at);
     `);
   }
 
@@ -438,6 +446,31 @@ export class TailAgentStorage {
 
   deletePendingMatch(peerId: PeerId): void {
     this.db.prepare('DELETE FROM pending_matches WHERE peer_id = ?').run(peerId);
+  }
+
+  upsertTailnetIntent(targetId: string, createdAt: number, expiresAt: number): void {
+    this.db.prepare(`
+      INSERT INTO tailnet_intents (target_id, created_at, expires_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(target_id) DO UPDATE SET
+        created_at = excluded.created_at,
+        expires_at = excluded.expires_at
+    `).run(targetId, createdAt, expiresAt);
+  }
+
+  hasTailnetIntent(targetId: string, nowMs: number): boolean {
+    const row = this.db
+      .prepare('SELECT 1 FROM tailnet_intents WHERE target_id = ? AND expires_at > ?')
+      .get(targetId, nowMs);
+    return row !== undefined;
+  }
+
+  deleteTailnetIntent(targetId: string): void {
+    this.db.prepare('DELETE FROM tailnet_intents WHERE target_id = ?').run(targetId);
+  }
+
+  pruneExpiredTailnetIntents(nowMs: number): void {
+    this.db.prepare('DELETE FROM tailnet_intents WHERE expires_at <= ?').run(nowMs);
   }
 
   upsertRoom(room: Room): Room {

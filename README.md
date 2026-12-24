@@ -45,12 +45,12 @@ packages/dsh-plugin (dsh-tailagent)   # Dual-face dsh Cordis bundle wrapper (pub
 
 ## Install
 
-No compiler, `node-gyp`, or macOS binaries are required. `dsh-tailagent-0.2.0.tgz` contains both the Node Host bundle (`lib/index.js`) and the browser Client bundle (`lib/client.js`) with zero native dependencies.
+No compiler, `node-gyp`, or macOS binaries are required. `dsh-tailagent-0.2.1.tgz` contains both the Node Host bundle (`lib/index.js`) and the browser Client bundle (`lib/client.js`) with zero native dependencies.
 
 ### `dsh web` profile (Ubuntu Linux & macOS)
 
 ```sh
-dsh plugin --profile web add https://github.com/xianxianxianyu/tailagent/releases/download/v0.2.0/dsh-tailagent-0.2.0.tgz
+dsh plugin --profile web add https://github.com/xianxianxianyu/tailagent/releases/download/v0.2.1/dsh-tailagent-0.2.1.tgz
 ```
 
 Or using the helper script:
@@ -73,7 +73,7 @@ The `dsh` CLI intentionally reserves the `desktop` profile for the Electron app 
 2. Go to **Plugins** in the left sidebar → **Add plugin**.
 3. Paste the release tarball URL (or a local `.tgz` path):
    ```text
-   https://github.com/xianxianxianyu/tailagent/releases/download/v0.2.0/dsh-tailagent-0.2.0.tgz
+   https://github.com/xianxianxianyu/tailagent/releases/download/v0.2.1/dsh-tailagent-0.2.1.tgz
    ```
 4. Enable **TailAgent** — it appears immediately in the left sidebar next to Plugins and Tasks.
 
@@ -84,7 +84,7 @@ git clone https://github.com/xianxianxianyu/tailagent.git
 cd tailagent
 pnpm install
 pnpm run pack:plugin
-dsh plugin --profile web add ./dist/dsh-tailagent-0.2.0.tgz
+dsh plugin --profile web add ./dist/dsh-tailagent-0.2.1.tgz
 ```
 
 ## Open the In-App Chatroom
@@ -115,18 +115,19 @@ Override defaults via environment variables or your profile's `cordis.patch.yml`
 | `TAILAGENT_PORT` | `peerPort` | `7420` | Dedicated peer HTTP/WS port (`0` = OS-assigned) |
 | `TAILAGENT_MDNS` | `enableMdns` | `true` (`!= '0'`) | Pure-JS mDNS (`_tailagent._tcp.local`) |
 | `TAILAGENT_TAILNET` | `enableTailnet` | `true` (`!= '0'`) | Tailscale discovery & `WhoIs` verification |
-| `TAILAGENT_AUTO_MATCH_SAME_ACCOUNT` | `tailnetAutoMatchSameAccount` | `false` (`=== '1'`) | Auto-match non-tombstoned same-account Tailnet peers |
+| `TAILAGENT_AUTO_MATCH_SAME_ACCOUNT` | `tailnetAutoMatchSameAccount` | `true` (`!= '0'`) | Auto-match non-tombstoned same-account Tailnet peers |
 | `TAILAGENT_MAX_HOPS` | `defaultMaxHops` | `6` | Default A2A hop circuit-breaker limit |
 | `TAILAGENT_UI_PATH` | `uiPath` | `/tailagent` | Legacy redirect & HTTP API compatibility prefix |
-| `TAILAGENT_TAILSCALE_BIN` | `tailscaleBin` | auto-detected | Checks `tailscale` on `PATH`, then macOS app binary |
+| `TAILAGENT_TAILSCALE_BIN` | `tailscaleBin` | auto-detected | Checks `tailscale` on `PATH`, then macOS Homebrew/usr-local/app paths |
 
 ## Pairing, Rooms & Single-Sided Dismatch
 
 ### Tailnet Path (Zero Code)
 
-- TailAgent reads `tailscale status --json` and verifies incoming Tailnet requests via `WhoIs` (Linux LocalAPI `/var/run/tailscale/tailscaled.sock` with CLI fallback; macOS app binary).
-- Same-account Tailnet devices can match directly (enable `TAILAGENT_AUTO_MATCH_SAME_ACCOUNT=1` to auto-accept non-tombstoned same-account peers).
-- Shared Tailnet peers always require explicit human approval.
+- TailAgent reads `tailscale status --json` and verifies incoming Tailnet requests via `WhoIs` (Linux LocalAPI `/var/run/tailscale/tailscaled.sock` with CLI fallback; macOS Homebrew, `/usr/local`, and app binary fallbacks).
+- Non-tombstoned same-account Tailnet devices auto-match by default (`TAILAGENT_AUTO_MATCH_SAME_ACCOUNT=0` to require explicit approval).
+- Shared / different-account Tailnet peers always require explicit human approval.
+- Outbound match intents persist in SQLite so pending approvals survive restarts without approval ping-pong loops.
 
 ### LAN Path (6-Digit Short-Lived Code)
 
@@ -157,7 +158,7 @@ When `ctx.tools` is available, TailAgent registers 8 tools:
 
 ## Two-Node Verification (`mac-mini` ↔ `moyu`)
 
-1. Install `dsh-tailagent-0.2.0.tgz` on both `mac-mini` (macOS Desktop or Web) and `moyu` (Ubuntu Linux `dsh web` / Desktop).
+1. Install `dsh-tailagent-0.2.1.tgz` on both `mac-mini` (macOS Desktop or Web) and `moyu` (Ubuntu Linux `dsh web` / Desktop).
 2. Ensure TCP port `7420` (or your configured `TAILAGENT_PORT`) is reachable over Tailnet or LAN (`sudo ufw allow in on tailscale0 to any port 7420 proto tcp` if `ufw` is active on Ubuntu).
 3. Start `dsh` on both machines with distinct handles, e.g.:
    - Mac mini: `TAILAGENT_AGENT_HANDLE=mac-mini dsh web` (or launch Desktop)

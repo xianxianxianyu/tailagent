@@ -3,7 +3,11 @@ import { derivePeerId, isValidPublicKeyBase64, verifyEd25519Signature, type Loca
 import type { TailAgentStorage } from './storage.ts';
 import {
   canonicalJson,
+  formatEndpoint,
+  isTailscaleIp,
+  normalizeRemoteIp,
   parseChallengeId,
+  parseEndpoint,
   TailAgentError,
   type ChallengeId,
   type MatchedPeer,
@@ -98,6 +102,91 @@ const DEFAULT_MAX_ATTEMPTS = 5;
 const CHALLENGE_TTL_MS = 60_000;
 const RETAIN_HISTORY_MS = 10 * 60_000;
 const TAILNET_TIMESTAMP_WINDOW_MS = 60_000;
+const TAILNET_INTENT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+function tryParseEndpoint(raw: string): { host: string; port: number } | null {
+  try {
+    return parseEndpoint(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function resolveRemotePeerPort(input: {
+  readonly peerPort?: number;
+  readonly endpoints: readonly string[];
+  readonly remoteIp?: string;
+}): number {
+  if (
+    input.peerPort !== undefined &&
+    Number.isInteger(input.peerPort) &&
+    input.peerPort >= 1 &&
+    input.peerPort <= 65535
+  ) {
+    return input.peerPort;
+  }
+  const normalizedRemote = normalizeRemoteIp(input.remoteIp);
+  const parsed = input.endpoints
+    .map((ep) => tryParseEndpoint(ep))
+    .filter((item): item is { host: string; port: number } => item !== null);
+  if (normalizedRemote) {
+    const matchingRemote = parsed.find((ep) => normalizeRemoteIp(ep.host) === normalizedRemote);
+    if (matchingRemote) return matchingRemote.port;
+  }
+  const matchingTailscale = parsed.find((ep) => isTailscaleIp(ep.host));
+  if (matchingTailscale) return matchingTailscale.port;
+  if (parsed[0]) return parsed[0].port;
+  return 7420;
+}
+
+export function selectPreferredTailnetEndpoints(input: {
+  readonly remoteIp?: string;
+  readonly peerPort?: number;
+  readonly endpoints: readonly string[];
+  readonly fallbackEndpoint?: string;
+  readonly whoIs: TailscaleWhoIsResult;
+}): { readonly preferredEndpoint: string; readonly endpoints: string[] } {
+  const normalizedRemoteIp = normalizeRemoteIp(input.remoteIp);
+  const resolvedPort = resolveRemotePeerPort({
+    ...(input.peerPort !== undefined ? { peerPort: input.peerPort } : {}),
+    endpoints: input.endpoints,
+    ...(normalizedRemoteIp ? { remoteIp: normalizedRemoteIp } : {}),
+  });
+
+  const tailscaleEndpoints = input.endpoints.filter((ep) => {
+    const parsed = tryParseEndpoint(ep);
+    return parsed !== null && isTailscaleIp(parsed.host);
+  });
+
+  let preferredEndpoint: string;
+  if (normalizedRemoteIp) {
+    preferredEndpoint = formatEndpoint(normalizedRemoteIp, resolvedPort);
+  } else {
+    const whoIsTsIpv4 = input.whoIs.addresses.find((ip) => isTailscaleIp(ip) && !normalizeRemoteIp(ip).includes(':'));
+    const whoIsTsAny = whoIsTsIpv4 ?? input.whoIs.addresses.find((ip) => isTailscaleIp(ip));
+    if (whoIsTsAny) {
+      preferredEndpoint = formatEndpoint(normalizeRemoteIp(whoIsTsAny), resolvedPort);
+    } else if (tailscaleEndpoints[0]) {
+      preferredEndpoint = tailscaleEndpoints[0];
+    } else if (input.endpoints[0]) {
+      preferredEndpoint = input.endpoints[0];
+    } else if (input.fallbackEndpoint) {
+      preferredEndpoint = input.fallbackEndpoint;
+    } else {
+      preferredEndpoint = formatEndpoint('127.0.0.1', resolvedPort);
+    }
+  }
+
+  const merged = [
+    ...new Set([
+      preferredEndpoint,
+      ...tailscaleEndpoints,
+      ...input.endpoints,
+      ...(input.fallbackEndpoint ? [input.fallbackEndpoint] : []),
+    ]),
+  ];
+  return { preferredEndpoint, endpoints: merged };
+}
 
 export class PairingManager {
   private readonly identity: LocalIdentity;
@@ -107,7 +196,6 @@ export class PairingManager {
   private readonly now: () => number;
   private readonly codes: InternalPairingCode[] = [];
   private readonly challenges = new Map<ChallengeId, PendingLanChallenge>();
-  private readonly localTailnetIntents = new Set<string>();
   private readonly seenTailnetNonces = new Map<string, number>();
 
   constructor(options: {
@@ -120,7 +208,7 @@ export class PairingManager {
     this.identity = options.identity;
     this.storage = options.storage;
     this.defaultTtlMs = options.defaultTtlMs ?? 60_000;
-    this.tailnetAutoMatchSameAccount = options.tailnetAutoMatchSameAccount ?? false;
+    this.tailnetAutoMatchSameAccount = options.tailnetAutoMatchSameAccount ?? true;
     this.now = options.now ?? Date.now;
   }
 
@@ -143,6 +231,7 @@ export class PairingManager {
         this.seenTailnetNonces.delete(nonce);
       }
     }
+    this.storage.pruneExpiredTailnetIntents(nowMs);
   }
 
   listActiveCodes(): PairingCodeRecord[] {
@@ -189,11 +278,12 @@ export class PairingManager {
   }
 
   recordLocalTailnetIntent(peerOrNodeId: string): void {
-    this.localTailnetIntents.add(peerOrNodeId);
+    const nowMs = this.now();
+    this.storage.upsertTailnetIntent(peerOrNodeId, nowMs, nowMs + TAILNET_INTENT_TTL_MS);
   }
 
   clearLocalTailnetIntent(peerOrNodeId: string): void {
-    this.localTailnetIntents.delete(peerOrNodeId);
+    this.storage.deleteTailnetIntent(peerOrNodeId);
   }
 
   issueLanChallenge(input: {
@@ -382,9 +472,9 @@ export class PairingManager {
     const nowMs = this.now();
     this.storage.clearTombstone(input.peerId, input.tailscaleNodeId ?? null);
     this.storage.deletePendingMatch(input.peerId);
-    this.localTailnetIntents.delete(input.peerId);
+    this.storage.deleteTailnetIntent(input.peerId);
     if (input.tailscaleNodeId) {
-      this.localTailnetIntents.delete(input.tailscaleNodeId);
+      this.storage.deleteTailnetIntent(input.tailscaleNodeId);
     }
     return this.storage.upsertPeer({
       peerId: input.peerId,
@@ -406,8 +496,10 @@ export class PairingManager {
     readonly publicKey: string;
     readonly displayName: string;
     readonly agentHandle: string;
+    readonly peerPort?: number;
     readonly endpoints: readonly string[];
-    readonly fallbackEndpoint: string;
+    readonly remoteIp?: string;
+    readonly fallbackEndpoint?: string;
     readonly timestamp: number;
     readonly nonce: string;
     readonly explicitApproval: boolean;
@@ -451,12 +543,16 @@ export class PairingManager {
 
     const tombstone = this.storage.findTombstone(input.peerId, input.whoIs.nodeId);
     const hasLocalIntent =
-      this.localTailnetIntents.has(input.peerId) ||
-      this.localTailnetIntents.has(input.whoIs.nodeId);
+      this.storage.hasTailnetIntent(input.peerId, nowMs) ||
+      this.storage.hasTailnetIntent(input.whoIs.nodeId, nowMs);
 
-    const endpoints = input.endpoints.length > 0
-      ? [...new Set([...input.endpoints, input.fallbackEndpoint])]
-      : [input.fallbackEndpoint];
+    const { preferredEndpoint, endpoints } = selectPreferredTailnetEndpoints({
+      ...(input.remoteIp !== undefined ? { remoteIp: input.remoteIp } : {}),
+      ...(input.peerPort !== undefined ? { peerPort: input.peerPort } : {}),
+      endpoints: input.endpoints,
+      ...(input.fallbackEndpoint !== undefined ? { fallbackEndpoint: input.fallbackEndpoint } : {}),
+      whoIs: input.whoIs,
+    });
 
     const canAutoMatch =
       !tombstone &&
@@ -474,7 +570,7 @@ export class PairingManager {
         displayName: input.displayName,
         agentHandle: input.agentHandle,
         source: 'tailnet',
-        endpoint: endpoints[0] ?? input.fallbackEndpoint,
+        endpoint: preferredEndpoint,
         tailscaleNodeId: input.whoIs.nodeId,
         tailscaleLogin: input.whoIs.userLogin,
         sameAccount: input.whoIs.sameAccount,
@@ -506,10 +602,10 @@ export class PairingManager {
     const existing = this.storage.deletePeer(peerId);
     const pending = this.storage.getPendingMatch(peerId);
     this.storage.deletePendingMatch(peerId);
-    this.localTailnetIntents.delete(peerId);
+    this.storage.deleteTailnetIntent(peerId);
     const tailscaleNodeId = existing?.tailscaleNodeId ?? pending?.tailscaleNodeId ?? null;
     if (tailscaleNodeId) {
-      this.localTailnetIntents.delete(tailscaleNodeId);
+      this.storage.deleteTailnetIntent(tailscaleNodeId);
     }
     this.storage.writeTombstone({
       peerId,

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Button,
   Checkbox,
@@ -10,9 +10,57 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives/client';
 import type { Room, TailAgentStateSnapshot } from '../../shared/api.ts';
 import type { TailAgentLocaleKey } from '../locales.ts';
-import { formatTemplate } from '../utils.ts';
+import { formatTemplate, listAutoMatchRoomCandidates } from '../utils.ts';
 
 type TFn = (key: TailAgentLocaleKey, vars?: Readonly<Record<string, string | number>>) => string;
+
+export type RoomPeerSelection =
+  | { readonly kind: 'matched'; readonly id: string; readonly peerId: string }
+  | {
+      readonly kind: 'discovered-tailnet';
+      readonly id: string;
+      readonly key: string;
+      readonly endpoint: string;
+      readonly displayName: string;
+      readonly peerId?: string;
+    };
+
+interface RoomPeerCandidate {
+  readonly selection: RoomPeerSelection;
+  readonly label: string;
+}
+
+function buildRoomPeerCandidates(
+  snapshot: TailAgentStateSnapshot | null,
+  excludePeerIds?: ReadonlySet<string>,
+): RoomPeerCandidate[] {
+  if (!snapshot) return [];
+  const matched: RoomPeerCandidate[] = snapshot.peers
+    .filter((p) => !excludePeerIds?.has(p.peerId))
+    .map((p) => ({
+      selection: { kind: 'matched', id: p.peerId, peerId: p.peerId },
+      label: `${p.displayName} (@${p.agentHandle})`,
+    }));
+
+  const discovered: RoomPeerCandidate[] = listAutoMatchRoomCandidates(snapshot, excludePeerIds).map((d) => {
+    const endpoint = d.endpoints[0] ?? `${d.host}:${d.port}`;
+    const id = d.peerId ?? d.key;
+    const handleSuffix = d.agentHandle ? ` (@${d.agentHandle})` : '';
+    return {
+      selection: {
+        kind: 'discovered-tailnet',
+        id,
+        key: d.key,
+        endpoint,
+        displayName: d.displayName,
+        ...(d.peerId ? { peerId: d.peerId } : {}),
+      },
+      label: `${d.displayName}${handleSuffix}`,
+    };
+  });
+
+  return [...matched, ...discovered];
+}
 
 export function CreateRoomModal({
   open,
@@ -25,25 +73,35 @@ export function CreateRoomModal({
   readonly snapshot: TailAgentStateSnapshot | null;
   readonly t: TFn;
   readonly onClose: () => void;
-  readonly onCreate: (name: string, peerIds: readonly string[], maxHops: number) => Promise<void>;
+  readonly onCreate: (name: string, selections: readonly RoomPeerSelection[], maxHops: number) => Promise<void>;
 }) {
   const [name, setName] = useState('');
   const [maxHops, setMaxHops] = useState('6');
   const [selectedPeers, setSelectedPeers] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
+
+  const candidates = buildRoomPeerCandidates(snapshot);
 
   useEffect(() => {
-    if (!open) return;
-    setName('');
-    setMaxHops('6');
-    setSelectedPeers((snapshot?.peers ?? []).map((p) => p.peerId));
-    setError(null);
-  }, [open, snapshot?.peers]);
+    if (open && !wasOpenRef.current) {
+      setName('');
+      setMaxHops('6');
+      setSelectedPeers(candidates.map((c) => c.selection.id));
+      setError(null);
+    }
+    wasOpenRef.current = open;
+  }, [open]);
 
-  const togglePeer = (peerId: string, checked: boolean) => {
-    setSelectedPeers((prev) => (checked ? [...new Set([...prev, peerId])] : prev.filter((id) => id !== peerId)));
+  const togglePeer = (id: string, checked: boolean) => {
+    setSelectedPeers((prev) => (checked ? [...new Set([...prev, id])] : prev.filter((item) => item !== id)));
   };
+
+  const selectedItems = candidates
+    .filter((c) => selectedPeers.includes(c.selection.id))
+    .map((c) => c.selection);
+  const hasAutoMatchSelected = selectedItems.some((item) => item.kind === 'discovered-tailnet');
 
   const handleSubmit = async () => {
     const trimmed = name.trim();
@@ -55,7 +113,7 @@ export function CreateRoomModal({
     setSubmitting(true);
     setError(null);
     try {
-      await onCreate(trimmed, selectedPeers, hopsNum);
+      await onCreate(trimmed, selectedItems, hopsNum);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -81,7 +139,7 @@ export function CreateRoomModal({
             disabled={submitting || !name.trim()}
             onClick={() => void handleSubmit()}
           >
-            {t('modal.createRoom.submit')}
+            {submitting && hasAutoMatchSelected ? t('modal.matchingAndSubmitting') : t('modal.createRoom.submit')}
           </Button>
         </>
       )}
@@ -114,17 +172,25 @@ export function CreateRoomModal({
         </div>
         <div className="ta-field">
           <span className="ta-field-label">{t('modal.createRoom.peersLabel')}</span>
-          {!snapshot || snapshot.peers.length === 0 ? (
+          {candidates.length === 0 ? (
             <div className="ta-empty-hint">{t('modal.createRoom.noPeers')}</div>
           ) : (
             <div className="ta-peer-check-list">
-              {snapshot.peers.map((p) => (
-                <Checkbox
-                  key={p.peerId}
-                  checked={selectedPeers.includes(p.peerId)}
-                  onChange={(checked) => togglePeer(p.peerId, checked)}
-                  label={`${p.displayName} (@${p.agentHandle})`}
-                />
+              {candidates.map((item) => (
+                <div
+                  key={item.selection.id}
+                  className="ta-peer-check-row"
+                  data-testid={`ta-modal-peer-${item.selection.id}`}
+                >
+                  <Checkbox
+                    checked={selectedPeers.includes(item.selection.id)}
+                    onChange={(checked) => togglePeer(item.selection.id, checked)}
+                    label={item.label}
+                  />
+                  {item.selection.kind === 'discovered-tailnet' && (
+                    <Tag tone="info">{t('modal.sameAccountAutoMatch')}</Tag>
+                  )}
+                </div>
               ))}
             </div>
           )}
@@ -148,26 +214,37 @@ export function InvitePeersModal({
   readonly snapshot: TailAgentStateSnapshot | null;
   readonly t: TFn;
   readonly onClose: () => void;
-  readonly onInvite: (roomId: string, peerIds: readonly string[]) => Promise<void>;
+  readonly onInvite: (roomId: string, selections: readonly RoomPeerSelection[]) => Promise<void>;
 }) {
   const existingPeerIds = new Set((room?.members ?? []).map((m) => m.peerId));
-  const candidates = (snapshot?.peers ?? []).filter((p) => !existingPeerIds.has(p.peerId));
+  const candidates = buildRoomPeerCandidates(snapshot, existingPeerIds);
   const [selected, setSelected] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
+  const lastRoomIdRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!open) return;
-    setSelected(candidates.map((p) => p.peerId));
-    setError(null);
+    const roomId = room?.roomId ?? null;
+    if (open && (!wasOpenRef.current || lastRoomIdRef.current !== roomId)) {
+      setSelected(candidates.map((c) => c.selection.id));
+      setError(null);
+    }
+    wasOpenRef.current = open;
+    lastRoomIdRef.current = roomId;
   }, [open, room?.roomId]);
 
+  const selectedItems = candidates
+    .filter((c) => selected.includes(c.selection.id))
+    .map((c) => c.selection);
+  const hasAutoMatchSelected = selectedItems.some((item) => item.kind === 'discovered-tailnet');
+
   const handleSubmit = async () => {
-    if (!room || selected.length === 0) return;
+    if (!room || selectedItems.length === 0) return;
     setSubmitting(true);
     setError(null);
     try {
-      await onInvite(room.roomId, selected);
+      await onInvite(room.roomId, selectedItems);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -189,10 +266,10 @@ export function InvitePeersModal({
           <Button
             variant="primary"
             size="sm"
-            disabled={submitting || selected.length === 0}
+            disabled={submitting || selectedItems.length === 0}
             onClick={() => void handleSubmit()}
           >
-            {t('modal.invite.submit')}
+            {submitting && hasAutoMatchSelected ? t('modal.matchingAndSubmitting') : t('modal.invite.submit')}
           </Button>
         </>
       )}
@@ -202,17 +279,27 @@ export function InvitePeersModal({
           <div className="ta-empty-hint">{t('modal.invite.none')}</div>
         ) : (
           <div className="ta-peer-check-list">
-            {candidates.map((p) => (
-              <Checkbox
-                key={p.peerId}
-                checked={selected.includes(p.peerId)}
-                onChange={(checked) =>
-                  setSelected((prev) =>
-                    checked ? [...new Set([...prev, p.peerId])] : prev.filter((id) => id !== p.peerId),
-                  )
-                }
-                label={`${p.displayName} (@${p.agentHandle})`}
-              />
+            {candidates.map((item) => (
+              <div
+                key={item.selection.id}
+                className="ta-peer-check-row"
+                data-testid={`ta-modal-peer-${item.selection.id}`}
+              >
+                <Checkbox
+                  checked={selected.includes(item.selection.id)}
+                  onChange={(checked) =>
+                    setSelected((prev) =>
+                      checked
+                        ? [...new Set([...prev, item.selection.id])]
+                        : prev.filter((id) => id !== item.selection.id),
+                    )
+                  }
+                  label={item.label}
+                />
+                {item.selection.kind === 'discovered-tailnet' && (
+                  <Tag tone="info">{t('modal.sameAccountAutoMatch')}</Tag>
+                )}
+              </div>
             ))}
           </div>
         )}

@@ -1,4 +1,4 @@
-import type { MatchedPeer, Room, RoomMember, RoomMessage, TailAgentStateSnapshot } from '../shared/api.ts';
+import type { DiscoveredPeer, MatchedPeer, Room, RoomMember, RoomMessage, TailAgentStateSnapshot } from '../shared/api.ts';
 
 const AVATAR_TONES = [
   'linear-gradient(135deg, #4f86f7, #345ec9)',
@@ -117,4 +117,55 @@ export function formatTemplate(template: string, vars: Readonly<Record<string, s
     out = out.replaceAll(`{${k}}`, String(v));
   }
   return out;
+}
+
+function extractEndpointHost(endpoint: string): string {
+  const trimmed = endpoint.trim();
+  if (trimmed.startsWith('[')) {
+    const close = trimmed.indexOf(']');
+    if (close !== -1) return trimmed.slice(1, close).toLowerCase();
+  }
+  const colon = trimmed.lastIndexOf(':');
+  return (colon === -1 ? trimmed : trimmed.slice(0, colon)).toLowerCase();
+}
+
+export function isDiscoveredPeerMatched(
+  discovered: DiscoveredPeer,
+  matchedPeers: readonly MatchedPeer[],
+): boolean {
+  const discoveredHost = discovered.host.toLowerCase();
+  const discoveredEndpoints = new Set(
+    [...discovered.endpoints, `${discovered.host}:${discovered.port}`].map((ep) => ep.toLowerCase()),
+  );
+  return matchedPeers.some((peer) => {
+    if (discovered.peerId && peer.peerId === discovered.peerId) return true;
+    if (discovered.source === 'tailnet' && peer.tailscaleNodeId && peer.tailscaleNodeId === discovered.tailscaleNodeId) {
+      return true;
+    }
+    return peer.endpoints.some((ep) => {
+      if (discoveredEndpoints.has(ep.toLowerCase())) return true;
+      return discovered.source === 'tailnet' && extractEndpointHost(ep) === discoveredHost;
+    });
+  });
+}
+
+export function listAutoMatchRoomCandidates(
+  snapshot: TailAgentStateSnapshot | null,
+  excludePeerIds?: ReadonlySet<string>,
+): Extract<DiscoveredPeer, { readonly source: 'tailnet' }>[] {
+  if (!snapshot) return [];
+  return snapshot.discovered.filter((d): d is Extract<DiscoveredPeer, { readonly source: 'tailnet' }> => {
+    if (d.source !== 'tailnet') return false;
+    if (!d.online || !d.tailagentReachable || !d.sameAccount || d.sharedPeer) return false;
+    if (d.peerId && d.peerId === snapshot.self.peerId) return false;
+    if (d.peerId && excludePeerIds?.has(d.peerId)) return false;
+    if (isDiscoveredPeerMatched(d, snapshot.peers)) return false;
+    const isTombstoned = snapshot.tombstones.some(
+      (tb) =>
+        (d.peerId !== undefined && tb.peerId === d.peerId) ||
+        (tb.tailscaleNodeId !== null && tb.tailscaleNodeId === d.tailscaleNodeId),
+    );
+    if (isTombstoned) return false;
+    return true;
+  });
 }

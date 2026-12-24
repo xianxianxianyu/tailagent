@@ -283,6 +283,7 @@ export type TailnetMatchRequest = {
   readonly publicKey: string;
   readonly displayName: string;
   readonly agentHandle: string;
+  readonly peerPort?: number;
   readonly endpoints: readonly string[];
   readonly timestamp: number;
   readonly nonce: string;
@@ -296,10 +297,17 @@ export function parseTailnetMatchRequest(raw: unknown): TailnetMatchRequest | un
   const publicKey = readString(raw, 'publicKey');
   const displayName = readString(raw, 'displayName');
   const agentHandle = readString(raw, 'agentHandle');
+  const rawPeerPort = raw.peerPort;
   const endpoints = readStringArray(raw, 'endpoints');
   const timestamp = readNumber(raw, 'timestamp');
   const nonce = readString(raw, 'nonce');
   const signature = readString(raw, 'signature');
+  if (
+    rawPeerPort !== undefined &&
+    (typeof rawPeerPort !== 'number' || !Number.isInteger(rawPeerPort) || rawPeerPort < 1 || rawPeerPort > 65535)
+  ) {
+    return undefined;
+  }
   if (
     !isPeerId(peerId) ||
     !publicKey ||
@@ -320,6 +328,7 @@ export function parseTailnetMatchRequest(raw: unknown): TailnetMatchRequest | un
     publicKey,
     displayName,
     agentHandle,
+    ...(rawPeerPort !== undefined ? { peerPort: rawPeerPort } : {}),
     endpoints,
     timestamp,
     nonce,
