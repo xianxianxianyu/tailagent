@@ -1,0 +1,120 @@
+import type { MatchedPeer, Room, RoomMember, RoomMessage, TailAgentStateSnapshot } from '../shared/api.ts';
+
+const AVATAR_TONES = [
+  'linear-gradient(135deg, #4f86f7, #345ec9)',
+  'linear-gradient(135deg, #2fb380, #1f7a5c)',
+  'linear-gradient(135deg, #9b6cf6, #6d40d4)',
+  'linear-gradient(135deg, #e08d3c, #b5651d)',
+  'linear-gradient(135deg, #e35f7a, #b03a52)',
+  'linear-gradient(135deg, #35a7b8, #1f7080)',
+] as const;
+
+export function avatarBackground(seed: string): string {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i++) {
+    hash = ((hash << 5) - hash + seed.charCodeAt(i)) | 0;
+  }
+  return AVATAR_TONES[Math.abs(hash) % AVATAR_TONES.length] ?? AVATAR_TONES[0];
+}
+
+export function avatarInitials(name: string): string {
+  const cleaned = name.replace(/\((?:human|agent)\)/gi, '').trim();
+  if (!cleaned) return 'TA';
+  const parts = cleaned.split(/[\s_-]+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0]?.[0] ?? ''}${parts[1]?.[0] ?? ''}`.toUpperCase();
+  }
+  return cleaned.slice(0, 2).toUpperCase();
+}
+
+export function formatShortTime(ts: number): string {
+  const date = new Date(ts);
+  const now = new Date();
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  if (sameDay) return `${hh}:${mm}`;
+  const mo = String(date.getMonth() + 1).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  return `${mo}/${dd} ${hh}:${mm}`;
+}
+
+export function formatGutterTime(ts: number): string {
+  const date = new Date(ts);
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+export function hasRichMarkdown(content: string): boolean {
+  if (/```/.test(content)) return true;
+  if (/^\s{0,3}#{1,6}\s+\S/m.test(content)) return true;
+  if (/^\s{0,3}>\s+\S/m.test(content)) return true;
+  if (/^\s{0,3}(?:[-*+]|\d+\.)\s+\S/m.test(content)) return true;
+  if (/^\s*\|.+\|\s*$/m.test(content) && /^\s*\|[\s:-]+\|\s*$/m.test(content)) return true;
+  if (/\$\$[\s\S]+?\$\$/.test(content)) return true;
+  if (/\[[^\]]+\]\(https?:\/\/[^)]+\)/.test(content)) return true;
+  return false;
+}
+
+export function shouldGroupMessage(prev: RoomMessage | undefined, curr: RoomMessage): boolean {
+  if (!prev) return false;
+  if (curr.senderKind === 'system' || prev.senderKind === 'system') return false;
+  if (prev.senderMemberId !== curr.senderMemberId) return false;
+  if (prev.senderKind !== curr.senderKind) return false;
+  if (prev.hop !== curr.hop) return false;
+  return curr.createdAt - prev.createdAt < 5 * 60 * 1000;
+}
+
+export function peerBadgeInfo(
+  peerId: string,
+  snapshot: TailAgentStateSnapshot | null,
+): { readonly label: string; readonly machine: string; readonly online: boolean; readonly trust: 'local' | 'tailnet' | 'shared' | 'lan'; readonly peer: MatchedPeer | null } {
+  if (!snapshot || peerId === snapshot.self.peerId) {
+    return {
+      label: 'Local',
+      machine: snapshot?.self.displayName ?? 'local',
+      online: true,
+      trust: 'local',
+      peer: null,
+    };
+  }
+  const peer = snapshot.peers.find((p) => p.peerId === peerId) ?? null;
+  if (!peer) {
+    return {
+      label: peerId.slice(0, 8),
+      machine: peerId.slice(0, 10),
+      online: false,
+      trust: 'lan',
+      peer: null,
+    };
+  }
+  if (peer.trustSource === 'tailnet-same-account') {
+    return { label: 'Tailnet', machine: peer.displayName, online: peer.connected, trust: 'tailnet', peer };
+  }
+  if (peer.trustSource === 'tailnet-explicit') {
+    return { label: peer.sameAccount ? 'Tailnet' : 'Shared', machine: peer.displayName, online: peer.connected, trust: peer.sameAccount ? 'tailnet' : 'shared', peer };
+  }
+  return { label: 'LAN', machine: peer.displayName, online: peer.connected, trust: 'lan', peer };
+}
+
+export function resolveActiveRoom(snapshot: TailAgentStateSnapshot | null, roomId: string | null): Room | null {
+  if (!snapshot || !roomId) return null;
+  return snapshot.rooms.find((r) => r.roomId === roomId) ?? null;
+}
+
+export function memberDisplayName(member: RoomMember | undefined, fallbackHandle: string): string {
+  if (!member) return fallbackHandle;
+  return member.displayName.replace(/\s+\((?:Human|Agent)\)$/i, '').trim() || member.handle;
+}
+
+export function formatTemplate(template: string, vars: Readonly<Record<string, string | number>>): string {
+  let out = template;
+  for (const [k, v] of Object.entries(vars)) {
+    out = out.replaceAll(`{${k}}`, String(v));
+  }
+  return out;
+}

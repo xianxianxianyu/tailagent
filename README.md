@@ -1,12 +1,13 @@
 # TailAgent
 
-**TailAgent** is an in-process [DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness) Cordis plugin for zero-daemon peer pairing and unified human + agent rooms across Tailnet and LAN.
+**TailAgent** is an in-process [DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness) Cordis plugin for zero-daemon peer pairing and unified human + agent rooms across Tailnet and LAN — **embedded natively inside the `dsh` App** as a Discord-style 3-column chatroom.
 
-- **Zero extra daemon**: Runs strictly inside `dsh` (`dsh web`, `dsh desktop`, `dsh tui`, `dsh headless`, `dsh sdk`), following Cordis startup and dispose lifecycles.
+- **Native in-app UI (no extra tab)**: Registers directly in `dsh`'s left sidebar (`sidebar.panellist`, `sidebar.panellist.trailing` unread badge, and `main` panel), reuses `dsh` UI primitives (`MarkdownText`, `Modal`, `Button`, `Input`, `Tag`, `Pill`, `StateDot`, `Tooltip`, `Toast`, `Checkbox`) and `--dsw-*` theme tokens for seamless Light & Dark modes.
+- **Zero extra daemon**: Runs strictly inside `dsh` (`dsh desktop`, `dsh web`, `dsh tui`, `dsh headless`, `dsh sdk`), following Cordis startup and dispose lifecycles.
 - **Zero manual static tokens**: Auto-generates and persists an Ed25519 keypair (`$DSH_HOME/tailagent/identity.json`, mode `0600`).
 - **Two pure-TypeScript packages**: Cross-platform macOS + Ubuntu Linux with zero native C++ addons (`node:crypto`, `node:sqlite`, `node:dgram`, pure-JS `ws`).
 - **Three anti-token-burn guardrails**:
-  1. **H2H = 0 Token**: Messages with no `@agent` mention deliver to humans with zero agent wakeups.
+  1. **H2H = 0 Token**: Messages with no `@agent` mention deliver to humans with zero agent wakeups, shown clearly both pre-send and on message rows.
   2. **Mention-only incremental wake**: Only explicitly `@mentioned` agents wake, receiving only delta messages since their `last_read_seq`.
   3. **Hop circuit breaker + human takeover**: A2A chains track `hop / max_hops` (default `6`), replies without `@agent` terminate cleanly, hitting `max_hops` posts a visible circuit-breaker notice, and any human message interrupts and resets the loop.
 
@@ -20,17 +21,20 @@ packages/core (@tailagent/core)       # Framework-agnostic pure TS core (bundled
   - discovery/mdns.ts                 # Pure-JS mDNS (_tailagent._tcp.local)
   - pairing.ts                        # 6-digit HMAC-bound LAN pairing, Tailnet match, tombstone dismatch
   - transport.ts                      # Dedicated peer HTTP/WS port (default 7420), mutual Ed25519 auth
-  - rooms.ts                          # Single-primary room engine (owner seq + live WS replication)
+  - rooms.ts                          # Single-primary room engine (create, invite, owner seq, WS replication)
   - router.ts                         # @mention router, incremental delta cursors, hop circuit breaker
 
-packages/dsh-plugin (dsh-tailagent)   # Thin dsh Cordis bundle wrapper (published .tgz)
-  - src/index.ts                      # Service lifecycle + optional injects (tools, webServer, agents)
+packages/dsh-plugin (dsh-tailagent)   # Dual-face dsh Cordis bundle wrapper (published .tgz)
+  - src/index.ts                      # Service lifecycle + optional injects (tools, connection, webServer, agents)
   - src/tools.ts                      # 8 compact Agent tools (tailagent_*)
-  - src/web-ui.ts                     # Lightweight authenticated UI mounted on dsh's 127.0.0.1 web server
+  - src/api-routes.ts                 # Owner-authenticated /api/tailagent.{rpc,events} (Web + Desktop dsh-app://)
+  - src/web-ui.ts                     # Legacy /tailagent redirect + /tailagent/api/* compatibility endpoints
   - src/wake.ts                       # In-process ctx.agents wakeup bridge (MessageSource kind: 'tailagent')
+  - src/shared/api.ts                 # Shared RPC contract & @mention parser (browser-safe)
+  - src/client/*                      # Native React Discord-style 3-column chatroom (lib/client.js)
 ```
 
-`dsh`'s own admin/web API stays strictly on `127.0.0.1`. TailAgent opens only its dedicated authenticated peer port (default `7420`) for pairing and WebSocket room replication.
+`dsh`'s own admin/web API stays strictly on `127.0.0.1` (or `dsh-app://` in Desktop). TailAgent opens only its dedicated authenticated peer port (default `7420`) for pairing and WebSocket room replication.
 
 ## Requirements
 
@@ -41,12 +45,12 @@ packages/dsh-plugin (dsh-tailagent)   # Thin dsh Cordis bundle wrapper (publishe
 
 ## Install
 
-### Option 1: Single-command install from GitHub Release (Ubuntu Linux & macOS)
+No compiler, `node-gyp`, or macOS binaries are required. `dsh-tailagent-0.2.0.tgz` contains both the Node Host bundle (`lib/index.js`) and the browser Client bundle (`lib/client.js`) with zero native dependencies.
 
-No compiler, `node-gyp`, or macOS binaries are required.
+### `dsh web` profile (Ubuntu Linux & macOS)
 
 ```sh
-dsh plugin --profile web add https://github.com/xianxianxianyu/tailagent/releases/download/v0.1.0/dsh-tailagent-0.1.0.tgz
+dsh plugin --profile web add https://github.com/xianxianxianyu/tailagent/releases/download/v0.2.0/dsh-tailagent-0.2.0.tgz
 ```
 
 Or using the helper script:
@@ -61,23 +65,42 @@ Confirm the bundle layer is active:
 dsh --profile web --dump-config | grep dsh-tailagent
 ```
 
-### Option 2: Build and pack from source
+### `dsh desktop` profile (DeepSeek Harness Desktop — macOS & Linux)
+
+The `dsh` CLI intentionally reserves the `desktop` profile for the Electron app (`error: profile "desktop" is managed exclusively by the Electron application`). Install directly inside **DeepSeek Harness Desktop**:
+
+1. Open **DeepSeek Harness Desktop**.
+2. Go to **Plugins** in the left sidebar → **Add plugin**.
+3. Paste the release tarball URL (or a local `.tgz` path):
+   ```text
+   https://github.com/xianxianxianyu/tailagent/releases/download/v0.2.0/dsh-tailagent-0.2.0.tgz
+   ```
+4. Enable **TailAgent** — it appears immediately in the left sidebar next to Plugins and Tasks.
+
+### Build and pack from source
 
 ```sh
 git clone https://github.com/xianxianxianyu/tailagent.git
 cd tailagent
 pnpm install
 pnpm run pack:plugin
-dsh plugin --profile web add ./dist/dsh-tailagent-0.1.0.tgz
+dsh plugin --profile web add ./dist/dsh-tailagent-0.2.0.tgz
 ```
 
-## Run & Open the UI
+## Open the In-App Chatroom
+
+Start `dsh web` (or open DeepSeek Harness Desktop) and click **TailAgent** in the left sidebar:
 
 ```sh
 dsh web
 ```
 
-`dsh` prints both its own authenticated `dsh web:` URL and the `tailagent:` panel URL (default `http://127.0.0.1:<port>/tailagent`). Open the `dsh web` URL first so the browser receives the session cookie, then open `/tailagent`.
+There is **no separate browser tab or `/tailagent` URL required**. (Opening `/tailagent` directly cleanly redirects back to the main `dsh` App.)
+
+The 3-column Discord-style layout adapts automatically to narrower panes:
+- **Left Sidebar**: Self identity, live SSE & Tailnet status, Rooms (`# room-name`, unread badges, owner star, `+ Create Room`), Peers & Pairing (Tailnet 1-click Match, LAN 6-digit code generator with live countdown, Join with Code, Pending Approvals, and Tombstone/Dismatch status).
+- **Center Chat Stream & Composer**: Compact author-grouped messages, `HUMAN` / `AGENT` pills, machine badge, `0 tokens` H2H indicator, `hop X/Y` badges, centered system notices, native `dsh` Markdown & Shiki code-block rendering, live `@` mention autocomplete dropdown, and a pre-send guardrail bar (`0 tokens · humans only` vs `Will wake @handle (delta only)`).
+- **Right Member Drawer (collapsible)**: Grouped **Humans** and **Agents** with online/offline presence dots, machine name, Tailnet/Shared/LAN tag, quick `@mention`, and `Dismatch`.
 
 ## Configuration
 
@@ -94,7 +117,7 @@ Override defaults via environment variables or your profile's `cordis.patch.yml`
 | `TAILAGENT_TAILNET` | `enableTailnet` | `true` (`!= '0'`) | Tailscale discovery & `WhoIs` verification |
 | `TAILAGENT_AUTO_MATCH_SAME_ACCOUNT` | `tailnetAutoMatchSameAccount` | `false` (`=== '1'`) | Auto-match non-tombstoned same-account Tailnet peers |
 | `TAILAGENT_MAX_HOPS` | `defaultMaxHops` | `6` | Default A2A hop circuit-breaker limit |
-| `TAILAGENT_UI_PATH` | `uiPath` | `/tailagent` | Prefix path mounted on `dsh`'s web server |
+| `TAILAGENT_UI_PATH` | `uiPath` | `/tailagent` | Legacy redirect & HTTP API compatibility prefix |
 | `TAILAGENT_TAILSCALE_BIN` | `tailscaleBin` | auto-detected | Checks `tailscale` on `PATH`, then macOS app binary |
 
 ## Pairing, Rooms & Single-Sided Dismatch
@@ -108,8 +131,8 @@ Override defaults via environment variables or your profile's `cordis.patch.yml`
 ### LAN Path (6-Digit Short-Lived Code)
 
 - Pure-JS mDNS advertises `_tailagent._tcp.local` (manual `host:port` works everywhere).
-- On Node A, click **Generate Code** (or call `tailagent_pair_code`) to issue a single-use 6-digit code (60s TTL, max 5 failed attempts).
-- On Node B, enter `<host>:<port>` and the 6-digit code (or call `tailagent_match`). The code is verified via HMAC bound to both peers' Ed25519 keys — never transmitted in cleartext — and invalidated immediately after use.
+- On Node A, click **Pair Code** (or call `tailagent_pair_code`) to issue a single-use 6-digit code (60s TTL, max 5 failed attempts).
+- On Node B, click **Join Code** (or click **Join w/ Code** on a discovered LAN peer), enter `<host>:<port>` and the 6-digit code (or call `tailagent_match`). The code is verified via HMAC bound to both peers' Ed25519 keys — never transmitted in cleartext — and invalidated immediately after use.
 
 ### Single-Sided Dismatch (Hard Sever + Tombstone)
 
@@ -134,17 +157,18 @@ When `ctx.tools` is available, TailAgent registers 8 tools:
 
 ## Two-Node Verification (`mac-mini` ↔ `moyu`)
 
-1. Install `dsh-tailagent-0.1.0.tgz` into `dsh` on both `mac-mini` (macOS) and `moyu` (Ubuntu Linux).
+1. Install `dsh-tailagent-0.2.0.tgz` on both `mac-mini` (macOS Desktop or Web) and `moyu` (Ubuntu Linux `dsh web` / Desktop).
 2. Ensure TCP port `7420` (or your configured `TAILAGENT_PORT`) is reachable over Tailnet or LAN (`sudo ufw allow in on tailscale0 to any port 7420 proto tcp` if `ufw` is active on Ubuntu).
-3. Start `dsh web` on both machines with distinct handles, e.g.:
-   - Mac mini: `TAILAGENT_AGENT_HANDLE=mac-mini dsh web`
+3. Start `dsh` on both machines with distinct handles, e.g.:
+   - Mac mini: `TAILAGENT_AGENT_HANDLE=mac-mini dsh web` (or launch Desktop)
    - Ubuntu: `TAILAGENT_AGENT_HANDLE=moyu dsh web`
-4. Open `/tailagent` on both machines:
-   - **Tailnet**: Click **Match** next to the discovered peer (or enter `<tailscale-ip>:7420`).
-   - **LAN**: Click **Generate Code** on `mac-mini`, enter `<mac-mini-lan-ip>:7420` + 6-digit code on `moyu`.
-5. Create a room on `mac-mini` inviting `moyu`:
-   - Send `hi from mac` (no `@mention`) → delivers immediately on `moyu`, **0 LLM tokens**.
-   - Send `@moyu summarize the repo status` → wakes only `moyu`'s in-process `dsh` agent and replicates its reply back to `mac-mini`.
+4. Open **TailAgent** in the left sidebar on both machines:
+   - **Tailnet**: Click **Match** next to the discovered peer (or click **Tailnet** and enter `<tailscale-ip>:7420`).
+   - **LAN**: Click **Pair Code** on `mac-mini`, then **Join Code** on `moyu` with `<mac-mini-lan-ip>:7420` and the 6-digit code.
+5. Click **+** next to **Rooms** on `mac-mini` to create a room inviting `moyu`:
+   - Send `hi from mac` (no `@mention`) → guardrail shows `0 tokens · humans only`, delivers live via SSE on `moyu`, **0 LLM tokens**.
+   - Type `@` → autocomplete shows `@moyu` and `@mac-mini`; send `@moyu summarize the repo status` → guardrail shows `Will wake @moyu (delta only)`, wakes only `moyu`'s in-process `dsh` agent, and replicates its reply back to `mac-mini`.
+   - Click **Invite** in the room header anytime to add newly matched peers.
    - Click **Dismatch** on either machine → severs the connection, removes the peer from the room, and blocks reconnect until a fresh Match.
 
 ## Development & Tests
@@ -154,7 +178,7 @@ pnpm install
 pnpm run typecheck
 pnpm run test         # Core unit + integration tests (real sockets, SQLite, Ed25519)
 pnpm run pack:plugin  # Build + pack + tarball hygiene & isolated install check
-pnpm run test:e2e     # Real two-profile dsh E2E verification
+pnpm run test:e2e     # Real two-profile dsh E2E (client boot, SSE, pairing, wake, dismatch)
 ```
 
 ## License

@@ -47,6 +47,7 @@ const tarEntries = execFileSync('tar', ['-tzf', tgzPath], { encoding: 'utf8' })
 const requiredEntries = [
   'package/package.json',
   'package/lib/index.js',
+  'package/lib/client.js',
   'package/cordis.patch.yml',
   'package/locale/en.json',
   'package/icon.svg',
@@ -80,6 +81,12 @@ try {
   }
   if (!pkgJson.dsh?.bundle?.patch) {
     throw new Error('Tarball package.json missing dsh.bundle.patch');
+  }
+  if (pkgJson.dsh?.client?.platform !== 'web') {
+    throw new Error('Tarball package.json missing dsh.client.platform = "web"');
+  }
+  if (!pkgJson.exports?.['./client']) {
+    throw new Error('Tarball package.json missing exports["./client"]');
   }
   if (!pkgJson.engines?.dsh) {
     throw new Error('Tarball package.json missing engines.dsh');
@@ -120,10 +127,14 @@ try {
   execFileSync('pnpm', ['add', tgzPath], { cwd: installDir, stdio: 'inherit' });
 
   const installedBundle = join(installDir, 'node_modules/dsh-tailagent/lib/index.js');
+  const installedClientBundle = join(installDir, 'node_modules/dsh-tailagent/lib/client.js');
   if (!existsSync(installedBundle)) {
     throw new Error('Isolated install did not produce node_modules/dsh-tailagent/lib/index.js');
   }
-  console.log('Hygiene check passed: zero native binaries, zero workspace leaks, zero macOS paths, clean hoisted install.');
+  if (!existsSync(installedClientBundle)) {
+    throw new Error('Isolated install did not produce node_modules/dsh-tailagent/lib/client.js');
+  }
+  console.log('Hygiene check passed: zero native binaries, zero workspace leaks, zero macOS paths, clean hoisted install (host + client).');
 } finally {
   rmSync(extractDir, { recursive: true, force: true });
 }

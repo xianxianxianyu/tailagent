@@ -1,0 +1,602 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from 'react';
+import {
+  Button,
+  IconPanelLeftOutlineRegular,
+  IconPlusOutlineRegular,
+  IconUsersOutlineRegular,
+  IconWarningOutlineRegular,
+  Pill,
+  Tag,
+  Tooltip,
+  type MarkdownLabels,
+} from '@deepseek-ai/dsh-client-ui-primitives/client';
+import {
+  extractMentionHandles,
+  type Room,
+  type RoomMember,
+  type RoomMessage,
+  type TailAgentStateSnapshot,
+} from '../../shared/api.ts';
+import type { TailAgentLocaleKey } from '../locales.ts';
+import {
+  avatarBackground,
+  avatarInitials,
+  formatGutterTime,
+  formatShortTime,
+  formatTemplate,
+  memberDisplayName,
+  peerBadgeInfo,
+  shouldGroupMessage,
+} from '../utils.ts';
+import { MessageBody } from './MessageBody.tsx';
+
+interface ChatPaneProps {
+  readonly snapshot: TailAgentStateSnapshot | null;
+  readonly room: Room | null;
+  readonly messages: readonly RoomMessage[];
+  readonly loadingMessages: boolean;
+  readonly memberDrawerOpen: boolean;
+  readonly insertMentionRequest: { readonly handle: string; readonly seq: number } | null;
+  readonly t: (key: TailAgentLocaleKey, vars?: Readonly<Record<string, string | number>>) => string;
+  readonly onOpenMobileSidebar: () => void;
+  readonly onToggleMemberDrawer: () => void;
+  readonly onOpenCreateRoom: () => void;
+  readonly onOpenInvite: () => void;
+  readonly onSendMessage: (roomId: string, content: string) => Promise<void>;
+}
+
+interface MentionQueryState {
+  readonly start: number;
+  readonly end: number;
+  readonly query: string;
+}
+
+function detectMentionQuery(text: string, cursor: number): MentionQueryState | null {
+  const before = text.slice(0, cursor);
+  const match = /(?:^|[\s([【（,;:!?])@([a-zA-Z0-9_-]*)$/.exec(before);
+  if (!match) return null;
+  const query = match[1] ?? '';
+  const atPos = cursor - query.length - 1;
+  if (atPos < 0) return null;
+  return { start: atPos, end: cursor, query: query.toLowerCase() };
+}
+
+export function ChatPane({
+  snapshot,
+  room,
+  messages,
+  loadingMessages,
+  memberDrawerOpen,
+  insertMentionRequest,
+  t,
+  onOpenMobileSidebar,
+  onToggleMemberDrawer,
+  onOpenCreateRoom,
+  onOpenInvite,
+  onSendMessage,
+}: ChatPaneProps) {
+  const [draft, setDraft] = useState('');
+  const [sending, setSending] = useState(false);
+  const [cursorPos, setCursorPos] = useState(0);
+  const [mentionIdx, setMentionIdx] = useState(0);
+  const [showJumpLatest, setShowJumpLatest] = useState(false);
+
+  const feedRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const stickBottomRef = useRef(true);
+  const lastRoomIdRef = useRef<string | null>(null);
+
+  const markdownLabels = useMemo<MarkdownLabels>(
+    () => ({
+      code: {
+        copyLabel: t('common.copy'),
+        copiedLabel: t('common.copied'),
+        toolbarLabels: {
+          codeLabel: t('msg.codeTitle'),
+          wrapLabel: t('msg.codeWrap'),
+          unwrapLabel: t('msg.codeUnwrap'),
+        },
+      },
+      footnotes: t('msg.footnotes'),
+    }),
+    [t],
+  );
+
+  // Auto-scroll on room switch and on new messages when user is near bottom.
+  useEffect(() => {
+    const el = feedRef.current;
+    if (!el) return;
+    const roomChanged = lastRoomIdRef.current !== (room?.roomId ?? null);
+    if (roomChanged) {
+      lastRoomIdRef.current = room?.roomId ?? null;
+      stickBottomRef.current = true;
+      setShowJumpLatest(false);
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
+    if (stickBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [room?.roomId, messages.length]);
+
+  const handleFeedScroll = useCallback(() => {
+    const el = feedRef.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const atBottom = dist < 72;
+    stickBottomRef.current = atBottom;
+    setShowJumpLatest(!atBottom);
+  }, []);
+
+  const jumpToLatest = useCallback(() => {
+    const el = feedRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    stickBottomRef.current = true;
+    setShowJumpLatest(false);
+  }, []);
+
+  // Auto-resize composer textarea cleanly.
+  useEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    ta.style.height = 'auto';
+    ta.style.height = `${Math.min(160, Math.max(24, ta.scrollHeight))}px`;
+  }, [draft]);
+
+  const insertMentionToken = useCallback((handle: string) => {
+    const token = `@${handle} `;
+    setDraft((prev) => {
+      const next = prev.length === 0 || /\s$/.test(prev) ? `${prev}${token}` : `${prev} ${token}`;
+      requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(next.length, next.length);
+          setCursorPos(next.length);
+        }
+      });
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!insertMentionRequest) return;
+    insertMentionToken(insertMentionRequest.handle);
+  }, [insertMentionRequest?.seq, insertMentionRequest?.handle, insertMentionToken]);
+
+  const mentionQuery = useMemo(
+    () => (room ? detectMentionQuery(draft, cursorPos) : null),
+    [room, draft, cursorPos],
+  );
+
+  const mentionOptions = useMemo<{ agents: RoomMember[]; humans: RoomMember[]; flat: RoomMember[] }>(() => {
+    if (!room || !mentionQuery) return { agents: [], humans: [], flat: [] };
+    const q = mentionQuery.query;
+    const matchFn = (m: RoomMember) =>
+      !q || m.handle.toLowerCase().includes(q) || m.displayName.toLowerCase().includes(q);
+    const agents = room.members.filter((m) => m.kind === 'agent' && matchFn(m));
+    const humans = room.members.filter((m) => m.kind === 'human' && matchFn(m));
+    return { agents, humans, flat: [...agents, ...humans] };
+  }, [room, mentionQuery]);
+
+  useEffect(() => {
+    setMentionIdx(0);
+  }, [mentionQuery?.query, mentionOptions.flat.length]);
+
+  const applyMentionSelection = useCallback(
+    (member: RoomMember) => {
+      if (!mentionQuery) return;
+      const before = draft.slice(0, mentionQuery.start);
+      const after = draft.slice(mentionQuery.end);
+      const inserted = `@${member.handle} `;
+      const next = `${before}${inserted}${after}`;
+      const nextCursor = before.length + inserted.length;
+      setDraft(next);
+      setCursorPos(nextCursor);
+      requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(nextCursor, nextCursor);
+        }
+      });
+    },
+    [draft, mentionQuery],
+  );
+
+  // Live pre-send guardrail matching server router.
+  const willWakeHandles = useMemo(() => {
+    if (!room) return [];
+    const handles = extractMentionHandles(draft);
+    if (handles.length === 0) return [];
+    const localHumanId = snapshot ? `mb_${snapshot.self.peerId}:human` : null;
+    const agents = new Map(
+      room.members
+        .filter((m) => m.kind === 'agent' && m.memberId !== localHumanId)
+        .map((m) => [m.handle.toLowerCase(), m.handle]),
+    );
+    const woken: string[] = [];
+    for (const h of handles) {
+      const actual = agents.get(h);
+      if (actual) woken.push(`@${actual}`);
+    }
+    return woken;
+  }, [room, draft, snapshot]);
+
+  const latestMessage = messages.at(-1);
+  const currentHop = latestMessage?.senderKind === 'agent' ? latestMessage.hop : 0;
+  const maxHops = room?.maxHops ?? 6;
+  const isOwner = Boolean(room && snapshot && room.ownerPeerId === snapshot.self.peerId);
+  const memberById = useMemo(
+    () => new Map((room?.members ?? []).map((m) => [m.memberId, m])),
+    [room?.members],
+  );
+
+  const handleSubmit = useCallback(async () => {
+    if (!room || sending) return;
+    const content = draft.trim();
+    if (!content) return;
+    setSending(true);
+    setDraft('');
+    setCursorPos(0);
+    try {
+      await onSendMessage(room.roomId, content);
+      stickBottomRef.current = true;
+    } catch {
+      setDraft(content);
+    } finally {
+      setSending(false);
+      textareaRef.current?.focus();
+    }
+  }, [room, sending, draft, onSendMessage]);
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+
+    if (mentionOptions.flat.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setMentionIdx((i) => (i + 1) % mentionOptions.flat.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setMentionIdx((i) => (i - 1 + mentionOptions.flat.length) % mentionOptions.flat.length);
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+        const chosen = mentionOptions.flat[mentionIdx];
+        if (chosen) {
+          e.preventDefault();
+          applyMentionSelection(chosen);
+          return;
+        }
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setCursorPos(0);
+        return;
+      }
+    }
+
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      void handleSubmit();
+    }
+  };
+
+  if (!room) {
+    return (
+      <main className="ta-center">
+        <div className="ta-room-header">
+          <div className="ta-header-left">
+            <button
+              type="button"
+              className="ta-icon-btn ta-mobile-menu-btn"
+              aria-label={t('room.openSidebar')}
+              onClick={onOpenMobileSidebar}
+            >
+              <IconPanelLeftOutlineRegular size={16} />
+            </button>
+            <div className="ta-header-title-wrap">
+              <div className="ta-header-title">{t('nav.title')}</div>
+            </div>
+          </div>
+        </div>
+        <div className="ta-empty-room">
+          <h3>{t('room.selectTitle')}</h3>
+          <p>{t('room.selectDesc')}</p>
+          <Button variant="primary" size="sm" icon={<IconPlusOutlineRegular size={14} />} onClick={onOpenCreateRoom}>
+            {t('sidebar.createRoom')}
+          </Button>
+        </div>
+      </main>
+    );
+  }
+
+  const hopClass = room.circuitBrokenChainId
+    ? 'ta-hop-pill ta-broken'
+    : currentHop >= Math.max(1, maxHops - 1)
+      ? 'ta-hop-pill ta-warn'
+      : 'ta-hop-pill';
+
+  const ownerPeerInfo = peerBadgeInfo(room.ownerPeerId, snapshot);
+
+  return (
+    <main className="ta-center">
+      <div className="ta-room-header">
+        <div className="ta-header-left">
+          <button
+            type="button"
+            className="ta-icon-btn ta-mobile-menu-btn"
+            aria-label={t('room.openSidebar')}
+            onClick={onOpenMobileSidebar}
+          >
+            <IconPanelLeftOutlineRegular size={16} />
+          </button>
+          <div className="ta-header-title-wrap">
+            <div className="ta-header-title">
+              <span className="ta-hash">#</span>
+              <span>{room.name}</span>
+            </div>
+            <div className="ta-header-subtitle">
+              {formatTemplate(t('room.membersCount'), { count: room.members.length })}
+              {' · '}
+              {t('common.owner')}: {ownerPeerInfo.machine}
+            </div>
+          </div>
+        </div>
+        <div className="ta-header-right">
+          <Pill className={hopClass}>
+            {formatTemplate(t('room.hopStatus'), { hop: currentHop, max: maxHops })}
+          </Pill>
+          {isOwner && (
+            <Button
+              variant="outline"
+              size="sm"
+              data-testid="ta-invite-btn"
+              icon={<IconPlusOutlineRegular size={13} />}
+              onClick={onOpenInvite}
+            >
+              {t('room.invite')}
+            </Button>
+          )}
+          <Tooltip label={t('room.membersToggle')} side="bottom">
+            <button
+              type="button"
+              className={`ta-icon-btn${memberDrawerOpen ? ' ta-active' : ''}`}
+              data-testid="ta-toggle-members-btn"
+              aria-label={t('room.membersToggle')}
+              aria-pressed={memberDrawerOpen}
+              onClick={onToggleMemberDrawer}
+            >
+              <IconUsersOutlineRegular size={16} />
+            </button>
+          </Tooltip>
+        </div>
+      </div>
+
+      {room.circuitBrokenChainId && (
+        <div className="ta-breaker-banner">
+          <IconWarningOutlineRegular size={14} />
+          <span>{t('room.circuitBroken')}</span>
+        </div>
+      )}
+
+      <div className="ta-feed-wrap">
+        <div className="ta-feed" ref={feedRef} onScroll={handleFeedScroll} data-testid="ta-message-feed">
+          {loadingMessages && messages.length === 0 ? (
+            <div className="ta-empty-room"><p>{t('common.loading')}</p></div>
+          ) : messages.length === 0 ? (
+            <div className="ta-empty-room">
+              <h3>#{room.name}</h3>
+              <p>{t('room.empty')}</p>
+            </div>
+          ) : (
+            messages.map((msg, idx) => {
+              if (msg.senderKind === 'system') {
+                const isBreaker = msg.content.toLowerCase().includes('circuit breaker');
+                return (
+                  <div key={msg.messageId} className="ta-system-row">
+                    <span className="ta-system-line" />
+                    <span className={`ta-system-pill${isBreaker ? ' ta-warn' : ''}`}>
+                      {isBreaker && <IconWarningOutlineRegular size={13} />}
+                      <span>{msg.content}</span>
+                    </span>
+                    <span className="ta-system-line" />
+                  </div>
+                );
+              }
+
+              const prev = messages[idx - 1];
+              const grouped = shouldGroupMessage(prev, msg);
+              const member = memberById.get(msg.senderMemberId);
+              const displayName = memberDisplayName(member, msg.senderHandle);
+              const peerInfo = peerBadgeInfo(msg.senderPeerId, snapshot);
+              const isAgent = msg.senderKind === 'agent';
+              const isH2hZeroToken = msg.senderKind === 'human' && msg.mentions.length === 0;
+
+              return (
+                <article
+                  key={msg.messageId}
+                  data-testid={`ta-msg-${msg.seq}`}
+                  className={`ta-msg-row${grouped ? '' : ' ta-group-start'}${isAgent ? ' ta-kind-agent' : ''}`}
+                >
+                  <div className="ta-msg-gutter">
+                    {grouped ? (
+                      <span className="ta-hover-time">{formatGutterTime(msg.createdAt)}</span>
+                    ) : (
+                      <div
+                        className={`ta-avatar${isAgent ? ' ta-agent' : ''}`}
+                        style={{ background: avatarBackground(msg.senderMemberId) }}
+                        aria-hidden="true"
+                      >
+                        {avatarInitials(displayName)}
+                      </div>
+                    )}
+                  </div>
+                  <div className="ta-msg-content">
+                    {!grouped && (
+                      <div className="ta-msg-head">
+                        <span className="ta-msg-author">{displayName}</span>
+                        <Tag tone={isAgent ? 'info' : 'neutral'}>
+                          {isAgent ? t('msg.agent') : t('msg.human')}
+                        </Tag>
+                        <span className="ta-msg-handle">@{msg.senderHandle}</span>
+                        <span className="ta-msg-machine">{peerInfo.machine}</span>
+                        <span className="ta-msg-time">{formatShortTime(msg.createdAt)}</span>
+                        {isH2hZeroToken && (
+                          <span className="ta-msg-token-chip">{t('msg.zeroTokens')}</span>
+                        )}
+                        {isAgent && (
+                          <Tag tone={msg.hop >= msg.maxHops ? 'danger' : 'success'}>
+                            {formatTemplate(t('msg.hopBadge'), { hop: msg.hop, max: msg.maxHops })}
+                          </Tag>
+                        )}
+                      </div>
+                    )}
+                    <MessageBody
+                      content={msg.content}
+                      members={room.members}
+                      markdownLabels={markdownLabels}
+                      onMentionClick={insertMentionToken}
+                    />
+                  </div>
+                </article>
+              );
+            })
+          )}
+        </div>
+
+        {showJumpLatest && (
+          <div className="ta-jump-latest">
+            <Button variant="outline" size="sm" onClick={jumpToLatest}>
+              {t('room.jumpLatest')}
+            </Button>
+          </div>
+        )}
+      </div>
+
+      <div className="ta-composer-wrap">
+        {mentionOptions.flat.length > 0 && (
+          <div className="ta-mention-menu" role="listbox" data-testid="ta-mention-menu">
+            {mentionOptions.agents.length > 0 && (
+              <>
+                <div className="ta-mention-group">{t('composer.mentionAgents')}</div>
+                {mentionOptions.agents.map((m) => {
+                  const flatIdx = mentionOptions.flat.indexOf(m);
+                  const peerInfo = peerBadgeInfo(m.peerId, snapshot);
+                  return (
+                    <button
+                      key={m.memberId}
+                      type="button"
+                      role="option"
+                      aria-selected={flatIdx === mentionIdx}
+                      className={`ta-mention-option${flatIdx === mentionIdx ? ' ta-selected' : ''}`}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applyMentionSelection(m);
+                      }}
+                    >
+                      <span className="ta-mention-option-main">
+                        <Tag tone="info">{t('msg.agent')}</Tag>
+                        <span className="ta-mention-option-handle">@{m.handle}</span>
+                        <span className="ta-mention-option-name">{peerInfo.machine}</span>
+                      </span>
+                      <Tag tone="neutral">{peerInfo.label}</Tag>
+                    </button>
+                  );
+                })}
+              </>
+            )}
+            {mentionOptions.humans.length > 0 && (
+              <>
+                <div className="ta-mention-group">{t('composer.mentionHumans')}</div>
+                {mentionOptions.humans.map((m) => {
+                  const flatIdx = mentionOptions.flat.indexOf(m);
+                  const peerInfo = peerBadgeInfo(m.peerId, snapshot);
+                  return (
+                    <button
+                      key={m.memberId}
+                      type="button"
+                      role="option"
+                      aria-selected={flatIdx === mentionIdx}
+                      className={`ta-mention-option${flatIdx === mentionIdx ? ' ta-selected' : ''}`}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applyMentionSelection(m);
+                      }}
+                    >
+                      <span className="ta-mention-option-main">
+                        <Tag tone="neutral">{t('msg.human')}</Tag>
+                        <span className="ta-mention-option-handle">@{m.handle}</span>
+                        <span className="ta-mention-option-name">{peerInfo.machine}</span>
+                      </span>
+                      <Tag tone="neutral">{peerInfo.label}</Tag>
+                    </button>
+                  );
+                })}
+              </>
+            )}
+          </div>
+        )}
+
+        <div className="ta-composer-card">
+          <div className="ta-composer-input-row">
+            <textarea
+              ref={textareaRef}
+              className="ta-composer-textarea"
+              data-testid="ta-composer-input"
+              rows={1}
+              value={draft}
+              placeholder={formatTemplate(t('composer.placeholder'), { room: room.name })}
+              onChange={(e) => {
+                setDraft(e.target.value);
+                setCursorPos(e.target.selectionStart ?? e.target.value.length);
+              }}
+              onClick={(e) => {
+                setCursorPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
+              }}
+              onKeyUp={(e) => {
+                setCursorPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
+              }}
+              onKeyDown={handleKeyDown}
+            />
+            <Button
+              variant="primary"
+              size="sm"
+              data-testid="ta-send-btn"
+              disabled={sending || draft.trim().length === 0}
+              onClick={() => void handleSubmit()}
+            >
+              {t('composer.send')}
+            </Button>
+          </div>
+          <div className="ta-composer-footer">
+            <span
+              className={`ta-guardrail-hint${willWakeHandles.length > 0 ? ' ta-wake' : ''}`}
+              data-testid="ta-guardrail-hint"
+            >
+              <span className="ta-guardrail-dot" aria-hidden="true" />
+              {willWakeHandles.length > 0
+                ? formatTemplate(t('composer.guardWake'), { handles: willWakeHandles.join(', ') })
+                : t('composer.guardH2h')}
+              {room.circuitBrokenChainId && (
+                <span className="ta-guardrail-reset">· {t('composer.guardReset')}</span>
+              )}
+            </span>
+            <span className="ta-composer-kbd-hint">{t('composer.shortcutHint')}</span>
+          </div>
+        </div>
+      </div>
+    </main>
+  );
+}

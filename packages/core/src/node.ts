@@ -587,6 +587,10 @@ export class TailAgentNode {
     return this.rooms.createRoom(input);
   }
 
+  invitePeersToRoom(roomId: RoomId, peerIds: readonly PeerId[]): Room {
+    return this.rooms.invitePeersToRoom(roomId, peerIds);
+  }
+
   listRooms(): Room[] {
     return this.rooms.listRooms();
   }

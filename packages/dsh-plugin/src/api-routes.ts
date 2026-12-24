@@ -1,0 +1,283 @@
+import type { Context } from '@deepseek-ai/cordis';
+import '@deepseek-ai/dsh-client-connection';
+import {
+  isPeerId,
+  isRecord,
+  isRoomId,
+  TailAgentError,
+  type PeerId,
+  type TailAgentNode,
+} from '@tailagent/core';
+import {
+  TAILAGENT_EVENTS_PATH,
+  TAILAGENT_RPC_PATH,
+  type TailAgentRpcAction,
+  type TailAgentRpcEnvelope,
+} from './shared/api.ts';
+
+function jsonEnvelope<T>(status: number, body: TailAgentRpcEnvelope<T>): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    },
+  });
+}
+
+function parsePeerIds(raw: unknown): PeerId[] {
+  if (!Array.isArray(raw)) return [];
+  const result: PeerId[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || !isPeerId(item)) {
+      throw new TailAgentError('INVALID_PEER_ID', `Invalid peerId: ${String(item)}`, 400);
+    }
+    result.push(item);
+  }
+  return result;
+}
+
+async function dispatchRpc(node: TailAgentNode, action: TailAgentRpcAction, payload: unknown): Promise<unknown> {
+  const input = isRecord(payload) ? payload : {};
+
+  switch (action) {
+    case 'state':
+      return node.getState();
+
+    case 'refreshDiscovery':
+      return { discovered: await node.refreshDiscovery() };
+
+    case 'createPairCode': {
+      const ttlSeconds = typeof input.ttlSeconds === 'number' && Number.isFinite(input.ttlSeconds)
+        ? Math.max(5, Math.min(300, input.ttlSeconds))
+        : undefined;
+      return node.createPairingCode(ttlSeconds !== undefined ? ttlSeconds * 1000 : undefined);
+    }
+
+    case 'matchLan': {
+      if (typeof input.endpoint !== 'string' || typeof input.code !== 'string') {
+        throw new TailAgentError('INVALID_REQUEST', 'endpoint and 6-digit code are required', 400);
+      }
+      return node.matchLan({ endpoint: input.endpoint, code: input.code });
+    }
+
+    case 'matchTailnet': {
+      if (typeof input.endpoint !== 'string') {
+        throw new TailAgentError('INVALID_REQUEST', 'endpoint is required', 400);
+      }
+      const explicitApproval = typeof input.explicitApproval === 'boolean' ? input.explicitApproval : true;
+      return node.matchTailnet({ endpoint: input.endpoint, explicitApproval });
+    }
+
+    case 'approveMatch': {
+      if (!isPeerId(input.peerId)) {
+        throw new TailAgentError('INVALID_REQUEST', 'Valid peerId is required', 400);
+      }
+      return node.approvePendingMatch(input.peerId);
+    }
+
+    case 'dismatch': {
+      if (!isPeerId(input.peerId)) {
+        throw new TailAgentError('INVALID_REQUEST', 'Valid peerId is required', 400);
+      }
+      const reason = typeof input.reason === 'string' && input.reason.trim() ? input.reason.trim() : 'ui-dismatch';
+      node.dismatchPeer(input.peerId, reason);
+      return { ok: true as const, peerId: input.peerId };
+    }
+
+    case 'createRoom': {
+      if (typeof input.name !== 'string') {
+        throw new TailAgentError('INVALID_REQUEST', 'Room name is required', 400);
+      }
+      const peerIds = parsePeerIds(input.peerIds);
+      const maxHops = typeof input.maxHops === 'number' && Number.isFinite(input.maxHops) ? input.maxHops : undefined;
+      return node.createRoom({
+        name: input.name,
+        peerIds,
+        ...(maxHops !== undefined ? { maxHops } : {}),
+      });
+    }
+
+    case 'inviteRoomPeers': {
+      if (!isRoomId(input.roomId)) {
+        throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+      }
+      const peerIds = parsePeerIds(input.peerIds);
+      return node.invitePeersToRoom(input.roomId, peerIds);
+    }
+
+    case 'roomMessages': {
+      if (!isRoomId(input.roomId)) {
+        throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+      }
+      const afterSeq = typeof input.afterSeq === 'number' && Number.isFinite(input.afterSeq) && input.afterSeq >= 0
+        ? input.afterSeq
+        : 0;
+      const limit = typeof input.limit === 'number' && Number.isFinite(input.limit) && input.limit > 0
+        ? Math.min(1000, Math.floor(input.limit))
+        : 200;
+      return node.getRoomMessages(input.roomId, { afterSeq, limit });
+    }
+
+    case 'sendMessage': {
+      if (!isRoomId(input.roomId)) {
+        throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+      }
+      if (typeof input.content !== 'string') {
+        throw new TailAgentError('INVALID_REQUEST', 'content is required', 400);
+      }
+      return node.sendHumanMessage(input.roomId, input.content);
+    }
+
+    default:
+      throw new TailAgentError('UNKNOWN_ACTION', `Unknown TailAgent RPC action: ${String(action)}`, 404);
+  }
+}
+
+const VALID_ACTIONS = new Set<string>([
+  'state',
+  'refreshDiscovery',
+  'createPairCode',
+  'matchLan',
+  'matchTailnet',
+  'approveMatch',
+  'dismatch',
+  'createRoom',
+  'inviteRoomPeers',
+  'roomMessages',
+  'sendMessage',
+]);
+
+/**
+ * Registers carrier-agnostic owner-authenticated routes under `/api/*` via
+ * `@deepseek-ai/dsh-client-connection`, working identically in both `dsh web`
+ * and `dsh desktop` (`dsh-app://`).
+ */
+export function mountTailAgentApiRoutes(ctx: Context, node: TailAgentNode): () => void {
+  const encoder = new TextEncoder();
+  const activeStreams = new Set<() => void>();
+
+  const disposeRpc = ctx.connection.fetch.register({
+    path: TAILAGENT_RPC_PATH,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async (request: Request): Promise<Response> => {
+      try {
+        const contentLength = Number(request.headers.get('content-length') ?? '0');
+        if (Number.isFinite(contentLength) && contentLength > 128 * 1024) {
+          throw new TailAgentError('PAYLOAD_TOO_LARGE', 'Request body exceeds 128 KiB', 413);
+        }
+        const rawText = await request.text();
+        if (Buffer.byteLength(rawText, 'utf8') > 128 * 1024) {
+          throw new TailAgentError('PAYLOAD_TOO_LARGE', 'Request body exceeds 128 KiB', 413);
+        }
+        let parsed: unknown;
+        try {
+          parsed = rawText.trim() ? JSON.parse(rawText) : {};
+        } catch {
+          throw new TailAgentError('INVALID_JSON', 'Request body must be valid JSON', 400);
+        }
+        if (!isRecord(parsed) || typeof parsed.action !== 'string' || !VALID_ACTIONS.has(parsed.action)) {
+          throw new TailAgentError('INVALID_ACTION', 'A valid TailAgent RPC action is required', 400);
+        }
+        const data = await dispatchRpc(node, parsed.action as TailAgentRpcAction, parsed.payload);
+        return jsonEnvelope(200, { ok: true, data });
+      } catch (err) {
+        if (err instanceof TailAgentError) {
+          return jsonEnvelope(err.statusCode, { ok: false, error: { code: err.code, message: err.message } });
+        }
+        ctx.logger.warn('TailAgent RPC error', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return jsonEnvelope(500, { ok: false, error: { code: 'INTERNAL_ERROR', message: 'TailAgent request failed' } });
+      }
+    },
+  });
+
+  const disposeEvents = ctx.connection.fetch.register({
+    path: TAILAGENT_EVENTS_PATH,
+    methods: ['GET'],
+    requestBody: 'buffered',
+    fetch: async (request: Request): Promise<Response> => {
+      let closeStream = () => {};
+
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          let closed = false;
+          let keepalive: NodeJS.Timeout | undefined;
+          let unsubscribe = () => {};
+
+          const cleanup = (closeController: boolean) => {
+            if (closed) return;
+            closed = true;
+            activeStreams.delete(closeStream);
+            if (keepalive) {
+              clearInterval(keepalive);
+              keepalive = undefined;
+            }
+            unsubscribe();
+            request.signal.removeEventListener('abort', onAbort);
+            if (closeController) {
+              try {
+                controller.close();
+              } catch {
+                // Stream already closed or cancelled.
+              }
+            }
+          };
+
+          const write = (chunk: string) => {
+            if (closed) return;
+            try {
+              controller.enqueue(encoder.encode(chunk));
+            } catch {
+              cleanup(false);
+            }
+          };
+
+          const onAbort = () => cleanup(true);
+          closeStream = () => cleanup(true);
+          activeStreams.add(closeStream);
+
+          if (request.signal.aborted) {
+            cleanup(true);
+            return;
+          }
+          request.signal.addEventListener('abort', onAbort, { once: true });
+
+          write(':connected\n\n');
+
+          unsubscribe = node.subscribe((event) => {
+            write(`data: ${JSON.stringify(event)}\n\n`);
+          });
+
+          keepalive = setInterval(() => {
+            write(':keepalive\n\n');
+          }, 15_000);
+          keepalive.unref();
+        },
+        cancel() {
+          closeStream();
+        },
+      });
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache, no-transform',
+          'x-accel-buffering': 'no',
+        },
+      });
+    },
+  });
+
+  return () => {
+    for (const close of [...activeStreams]) {
+      close();
+    }
+    activeStreams.clear();
+    void disposeRpc();
+    void disposeEvents();
+  };
+}

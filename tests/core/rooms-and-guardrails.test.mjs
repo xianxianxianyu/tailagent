@@ -155,3 +155,89 @@ test('Room single-primary sync, H2H=0 wakeups, incremental delta wake, clean ter
     rmSync(dirB, { recursive: true, force: true });
   }
 });
+
+test('invitePeersToRoom adds matched peer with join notice, syncs history, enforces owner and tombstone guards', async () => {
+  const dirA = tempDir('ta-inv-a-');
+  const dirB = tempDir('ta-inv-b-');
+  const dirC = tempDir('ta-inv-c-');
+
+  const mk = (dataDir, displayName, agentHandle) => new TailAgentNode({
+    dataDir,
+    displayName,
+    agentHandle,
+    peerHost: '127.0.0.1',
+    peerPort: 0,
+    advertisedHosts: ['127.0.0.1'],
+    enableMdns: false,
+    enableTailnet: false,
+  });
+
+  const nodeA = mk(dirA, 'Alpha', 'alpha');
+  const nodeB = mk(dirB, 'Beta', 'beta');
+  const nodeC = mk(dirC, 'Gamma', 'gamma');
+
+  try {
+    await Promise.all([nodeA.start(), nodeB.start(), nodeC.start()]);
+    const codeAB = nodeA.createPairingCode();
+    await nodeB.matchLan({ endpoint: `127.0.0.1:${nodeA.peerPort}`, code: codeAB.code });
+    const codeAC = nodeA.createPairingCode();
+    await nodeC.matchLan({ endpoint: `127.0.0.1:${nodeA.peerPort}`, code: codeAC.code });
+
+    await waitFor(() =>
+      nodeA.listMatchedPeers().filter((p) => p.connected).length === 2 &&
+      nodeB.listMatchedPeers().some((p) => p.peerId === nodeA.peerId && p.connected) &&
+      nodeC.listMatchedPeers().some((p) => p.peerId === nodeA.peerId && p.connected),
+    );
+
+    const room = nodeA.createRoom({ name: 'Invite Room', peerIds: [nodeB.peerId] });
+    await nodeA.sendHumanMessage(room.roomId, 'earlier message');
+    await waitFor(() =>
+      nodeB.listRooms().some((r) => r.roomId === room.roomId) &&
+      nodeB.getRoomMessages(room.roomId).length === 1,
+    );
+
+    // Non-owner cannot invite.
+    assert.throws(
+      () => nodeB.invitePeersToRoom(room.roomId, [nodeC.peerId]),
+      (err) => err.code === 'NOT_ROOM_OWNER' && err.statusCode === 403,
+    );
+
+    // Unknown peer rejected.
+    assert.throws(
+      () => nodeA.invitePeersToRoom(room.roomId, ['ta_unknown_0000000000000000']),
+      (err) => err.code === 'PEER_NOT_MATCHED' && err.statusCode === 404,
+    );
+
+    // Valid invite adds human+agent members, appends join notice, and replicates history to Gamma.
+    const updated = nodeA.invitePeersToRoom(room.roomId, [nodeC.peerId]);
+    assert.equal(updated.members.filter((m) => m.peerId === nodeC.peerId).length, 2);
+
+    await waitFor(() =>
+      nodeC.listRooms().some((r) => r.roomId === room.roomId) &&
+      nodeC.getRoomMessages(room.roomId).length === 2 &&
+      nodeB.getRoomMessages(room.roomId).length === 2,
+    );
+
+    const msgsC = nodeC.getRoomMessages(room.roomId);
+    assert.equal(msgsC[0].content, 'earlier message');
+    assert.equal(msgsC[1].senderKind, 'system');
+    assert.match(msgsC[1].content, /@gamma/);
+
+    // Re-inviting an existing member is a no-op returning the current room.
+    const noopRoom = nodeA.invitePeersToRoom(room.roomId, [nodeC.peerId]);
+    assert.equal(noopRoom.members.length, updated.members.length);
+    assert.equal(nodeA.getRoomMessages(room.roomId).length, 2);
+
+    // Dismatching Gamma prevents re-inviting until re-matched.
+    nodeA.dismatchPeer(nodeC.peerId, 'test-block');
+    assert.throws(
+      () => nodeA.invitePeersToRoom(room.roomId, [nodeC.peerId]),
+      (err) => err.code === 'PEER_NOT_MATCHED' || err.code === 'PEER_DISMATCHED',
+    );
+  } finally {
+    await Promise.all([nodeA.stop(), nodeB.stop(), nodeC.stop()]);
+    rmSync(dirA, { recursive: true, force: true });
+    rmSync(dirB, { recursive: true, force: true });
+    rmSync(dirC, { recursive: true, force: true });
+  }
+});

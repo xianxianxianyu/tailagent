@@ -204,6 +204,88 @@ export class RoomEngine {
     return room;
   }
 
+  invitePeersToRoom(roomId: RoomId, peerIds: readonly PeerId[]): Room {
+    const room = this.storage.getRoom(roomId);
+    if (!room) {
+      throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${roomId}`, 404);
+    }
+    if (room.ownerPeerId !== this.identity.peerId) {
+      throw new TailAgentError('NOT_ROOM_OWNER', 'Only the room owner can invite peers', 403);
+    }
+
+    const existingPeerIds = new Set(room.members.map((m) => m.peerId));
+    const uniqueNewPeerIds = [...new Set(peerIds)].filter(
+      (id) => id !== this.identity.peerId && !existingPeerIds.has(id),
+    );
+    if (uniqueNewPeerIds.length === 0) {
+      return room;
+    }
+
+    const nowMs = this.now();
+    const usedHandles = new Set(room.members.map((m) => m.handle.toLowerCase()));
+    const addedMembers: RoomMember[] = [];
+    const addedAgentHandles: string[] = [];
+
+    for (const peerId of uniqueNewPeerIds) {
+      const peer = this.storage.getPeer(peerId);
+      if (!peer) {
+        throw new TailAgentError('PEER_NOT_MATCHED', `Peer is not matched: ${peerId}`, 404);
+      }
+      if (this.storage.findTombstone(peer.peerId, peer.tailscaleNodeId)) {
+        throw new TailAgentError('PEER_DISMATCHED', `Peer is dismatched: ${peerId}`, 403);
+      }
+      const humanHandle = pickUniqueHandle(`${peer.agentHandle}-human`, usedHandles);
+      const agentHandle = pickUniqueHandle(peer.agentHandle, usedHandles);
+      addedAgentHandles.push(`@${agentHandle}`);
+      addedMembers.push(
+        {
+          memberId: makeHumanMemberId(peer.peerId),
+          peerId: peer.peerId,
+          kind: 'human',
+          handle: humanHandle,
+          displayName: `${peer.displayName} (Human)`,
+          joinedAt: nowMs,
+        },
+        {
+          memberId: makeAgentMemberId(peer.peerId),
+          peerId: peer.peerId,
+          kind: 'agent',
+          handle: agentHandle,
+          displayName: `${peer.displayName} (Agent)`,
+          joinedAt: nowMs,
+        },
+      );
+    }
+
+    const savedRoom = this.storage.upsertRoom({
+      ...room,
+      updatedAt: nowMs,
+      members: [...room.members, ...addedMembers],
+    });
+
+    const { message: notice, room: updatedRoom } = this.storage.appendPrimaryMessage({
+      roomId: savedRoom.roomId,
+      messageId: makeMessageId(),
+      senderMemberId: makeHumanMemberId(this.identity.peerId),
+      senderPeerId: this.identity.peerId,
+      senderKind: 'system',
+      senderHandle: 'system',
+      content: addedAgentHandles.length === 1
+        ? `Peer ${addedAgentHandles[0]} joined the room.`
+        : `Joined: ${addedAgentHandles.join(', ')}`,
+      mentions: [],
+      hop: 0,
+      maxHops: savedRoom.maxHops,
+      chainId: makeChainId(),
+      createdAt: nowMs,
+    });
+
+    this.callbacks.onRoomUpdated(updatedRoom);
+    this.callbacks.onRoomMessage(notice);
+    this.broadcastRoomSync(updatedRoom);
+    return updatedRoom;
+  }
+
   async sendHumanMessage(roomId: RoomId, content: string): Promise<RoomMessage> {
     const trimmed = content.trim();
     if (!trimmed) {

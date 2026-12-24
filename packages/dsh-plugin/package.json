@@ -1,6 +1,6 @@
 {
   "name": "dsh-tailagent",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "In-process DeepSeek Harness plugin for zero-daemon Tailnet and LAN peer pairing, unified human+agent rooms, and mention-only wake routing.",
   "license": "MIT",
   "type": "module",
@@ -18,6 +18,9 @@
       "types": "./lib/types/index.d.ts",
       "default": "./lib/index.js"
     },
+    "./client": {
+      "default": "./lib/client.js"
+    },
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
@@ -26,6 +29,7 @@
   "files": [
     "lib/index.js",
     "lib/index.js.map",
+    "lib/client.js",
     "lib/types/**/*.d.ts",
     "lib/types/**/*.d.ts.map",
     "cordis.patch.yml",
@@ -36,6 +40,15 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-primitives"
+      ]
     }
   },
   "engines": {
@@ -59,6 +72,7 @@
     "@deepseek-ai/dsh-agent-default-model": ">=0.3.0-0 <1.0.0",
     "@deepseek-ai/dsh-llm": ">=0.3.0-0 <1.0.0",
     "@deepseek-ai/dsh-session": ">=0.3.0-0 <1.0.0",
+    "@deepseek-ai/dsh-client-connection": ">=0.3.0-0 <1.0.0",
     "@deepseek-ai/dsh-host-webserver": ">=0.3.0-0 <1.0.0"
   },
   "peerDependenciesMeta": {
@@ -67,6 +81,7 @@
     "@deepseek-ai/dsh-agent-default-model": { "optional": true },
     "@deepseek-ai/dsh-llm": { "optional": true },
     "@deepseek-ai/dsh-session": { "optional": true },
+    "@deepseek-ai/dsh-client-connection": { "optional": true },
     "@deepseek-ai/dsh-host-webserver": { "optional": true }
   },
   "devDependencies": {
@@ -76,6 +91,13 @@
     "@deepseek-ai/dsh-agent": "0.3.0-rc.3",
     "@deepseek-ai/dsh-agent-default-model": "0.3.0-rc.3",
     "@deepseek-ai/dsh-brand": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-client-connection": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-client-locale": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-client-store": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-client-ui-layout": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-client-ui-primitives": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-client-ui-sidebar": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-client-ui-slots": "0.3.0-rc.3",
     "@deepseek-ai/dsh-error": "0.3.0-rc.3",
     "@deepseek-ai/dsh-home-paths": "0.3.0-rc.3",
     "@deepseek-ai/dsh-host-webserver": "0.3.0-rc.3",
@@ -83,8 +105,10 @@
     "@deepseek-ai/dsh-session": "0.3.0-rc.3",
     "@deepseek-ai/dsh-tools": "0.3.0-rc.3",
     "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
     "@types/ws": "^8.18.1",
     "esbuild": "^0.28.2",
+    "react": "^19.3.1",
     "typescript": "^5.9.3"
   }
 }

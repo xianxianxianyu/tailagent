@@ -2,6 +2,7 @@ import { Context, Service } from '@deepseek-ai/cordis';
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths';
 import Schema from '@deepseek-ai/schemastery';
 import { TailAgentNode, type Logger } from '@tailagent/core';
+import { mountTailAgentApiRoutes } from './api-routes.ts';
 import { registerTailAgentTools } from './tools.ts';
 import { DshAgentWakeBridge } from './wake.ts';
 import { mountTailAgentWebUi } from './web-ui.ts';
@@ -92,6 +93,10 @@ export class TailAgentService extends Service {
 
     this.ctx.inject(['tools'], (toolsCtx) => {
       toolsCtx.effect(() => registerTailAgentTools(toolsCtx, this.node), 'tailagent: agent tools');
+    });
+
+    this.ctx.inject(['connection'], (connCtx) => {
+      connCtx.effect(() => mountTailAgentApiRoutes(connCtx, this.node), 'tailagent: connection API routes');
     });
 
     this.ctx.inject(['webServer'], (webCtx) => {

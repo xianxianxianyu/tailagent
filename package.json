@@ -1,6 +1,6 @@
 {
   "name": "tailagent-workspace",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.0.0",
@@ -9,7 +9,7 @@
   },
   "scripts": {
     "build": "pnpm --filter @tailagent/core run build && pnpm --filter dsh-tailagent run build",
-    "typecheck": "tsc -b --pretty false",
+    "typecheck": "tsc -b --pretty false && tsc --noEmit -p packages/dsh-plugin/tsconfig.client.json",
     "test": "pnpm run build && node --test tests/core/*.test.mjs",
     "pack:plugin": "node scripts/pack-plugin.mjs",
     "test:e2e": "pnpm run pack:plugin && node --test tests/e2e/*.test.mjs"

@@ -13,7 +13,8 @@ const WebSocket = requireFromCore('ws');
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(testDir, '../..');
-const tgzPath = resolve(rootDir, 'dist/dsh-tailagent-0.1.0.tgz');
+const pluginPkg = JSON.parse(readFileSync(resolve(rootDir, 'packages/dsh-plugin/package.json'), 'utf8'));
+const tgzPath = resolve(rootDir, `dist/dsh-tailagent-${pluginPkg.version}.tgz`);
 const mockPluginPath = resolve(testDir, 'mock-llm-plugin.mjs');
 
 async function getFreePort() {
@@ -128,15 +129,12 @@ async function startDshNode(opts) {
   );
 
   let authUrl = '';
-  let tailagentUrl = '';
   const onChunk = (chunk) => {
     const text = chunk.toString('utf8');
     logs.push(text);
     const full = logs.join('');
     const webMatch = /dsh web:\s*(http:\/\/127\.0\.0\.1:\d+\/\?token=[^\s]+)/.exec(full);
     if (webMatch?.[1]) authUrl = webMatch[1];
-    const taMatch = /tailagent:\s*(http:\/\/127\.0\.0\.1:\d+\/tailagent)/.exec(full);
-    if (taMatch?.[1]) tailagentUrl = taMatch[1];
   };
   child.stdout.on('data', onChunk);
   child.stderr.on('data', onChunk);
@@ -155,7 +153,7 @@ async function startDshNode(opts) {
 
   try {
     await waitFor(
-      () => child.exitCode !== null || (Boolean(authUrl) && Boolean(tailagentUrl)),
+      () => child.exitCode !== null || Boolean(authUrl),
       `${opts.agentHandle} dsh startup`,
       30_000,
     );
@@ -176,45 +174,71 @@ async function startDshNode(opts) {
     throw new Error(`Expected dsh auth cookie from ${authUrl}\nLogs:\n${logs.join('')}`);
   }
 
-  const origin = new URL(tailagentUrl).origin;
+  const origin = new URL(authUrl).origin;
   const webPort = Number(new URL(origin).port);
-  const api = async (path, init) => {
-    const res = await fetch(`${origin}/tailagent${path}`, {
-      ...init,
+
+  const rpc = async (action, payload = {}) => {
+    const res = await fetch(`${origin}/api/tailagent.rpc`, {
+      method: 'POST',
       headers: {
         cookie: cookieHeader,
         'content-type': 'application/json',
-        ...(init?.headers ?? {}),
       },
+      body: JSON.stringify({ action, payload }),
     });
     const text = await res.text();
     let json = null;
     try {
       json = JSON.parse(text);
     } catch {
-      // HTML response
+      // non-JSON
     }
     return { status: res.status, text, json };
   };
+
+  const fetchRaw = async (path, init) =>
+    fetch(`${origin}${path}`, {
+      ...init,
+      headers: {
+        cookie: cookieHeader,
+        ...(init?.headers ?? {}),
+      },
+    });
 
   return {
     child,
     origin,
     webPort,
     peerPort: opts.peerPort,
-    tailagentUrl,
-    api,
+    cookieHeader,
+    rpc,
+    fetchRaw,
     logs,
     stop: stopChild,
   };
 }
 
-test('Real two-profile dsh E2E: in-process load, LAN match, H2H=0 tokens, cross-node @agent wake, dismatch, clean teardown', async () => {
+function extractBootGraph(html) {
+  const marker = 'globalThis["__DSH_BOOT__"]';
+  const altMarker = 'window.__DSH_BOOT__';
+  const idx = html.indexOf(marker) !== -1 ? html.indexOf(marker) : html.indexOf(altMarker);
+  assert.notEqual(idx, -1, 'Expected __DSH_BOOT__ in dsh index HTML');
+  const eqIdx = html.indexOf('=', idx);
+  const jsonStart = html.indexOf('{', eqIdx);
+  const scriptEnd = html.indexOf('</script>', jsonStart);
+  assert.notEqual(jsonStart, -1, 'Expected JSON object start for __DSH_BOOT__');
+  assert.notEqual(scriptEnd, -1, 'Expected closing </script> after __DSH_BOOT__');
+  const rawJson = html.slice(jsonStart, scriptEnd).trim().replace(/;$/, '');
+  return JSON.parse(rawJson);
+}
+
+test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match, H2H=0 tokens, cross-node @agent wake, invite, dismatch, desktop profile check, clean teardown', async () => {
   assert.ok(existsSync(tgzPath), `Expected packed tarball at ${tgzPath}`);
 
   const sandbox = mkdtempSync(join(tmpdir(), 'tailagent-e2e-'));
   const homeA = join(sandbox, 'home-a');
   const homeB = join(sandbox, 'home-b');
+  const homeDesktopCheck = join(sandbox, 'home-desktop-check');
   const dataA = join(sandbox, 'data-a');
   const dataB = join(sandbox, 'data-b');
   const patchA = join(sandbox, 'patch-a.yml');
@@ -226,10 +250,23 @@ test('Real two-profile dsh E2E: in-process load, LAN match, H2H=0 tokens, cross-
 
   let nodeA = null;
   let nodeB = null;
+  let sseAbort = null;
 
   try {
     prepareProfile(homeA, 'tailagent-e2e-a', patchA);
     prepareProfile(homeB, 'tailagent-e2e-b', patchB);
+
+    // Verify dsh CLI refuses direct desktop-profile mutation (managed exclusively by Electron app Plugins UI).
+    let desktopCliError = '';
+    try {
+      execFileSync('dsh', ['plugin', '--profile', 'desktop', 'add', tgzPath], {
+        env: { ...process.env, DSH_HOME: homeDesktopCheck },
+        stdio: 'pipe',
+      });
+    } catch (err) {
+      desktopCliError = (err.stderr?.toString('utf8') ?? '') + (err.stdout?.toString('utf8') ?? '');
+    }
+    assert.match(desktopCliError, /managed exclusively by the Electron application/);
 
     nodeA = await startDshNode({
       profileName: 'tailagent-e2e-a',
@@ -258,113 +295,170 @@ test('Real two-profile dsh E2E: in-process load, LAN match, H2H=0 tokens, cross-
         const children = execFileSync('pgrep', ['-P', String(proc.pid)], { encoding: 'utf8' }).trim();
         assert.equal(children, '', `${label} spawned unexpected child daemon(s): ${children}`);
       } catch (err) {
-        // pgrep exits 1 when no matching child processes exist — which is expected.
         assert.equal(err.status, 1, `pgrep failed unexpectedly for ${label}`);
       }
     }
 
-    // 2. TailAgent UI & state endpoints work behind dsh auth cookie.
-    const uiA = await nodeA.api('');
-    assert.equal(uiA.status, 200);
-    assert.match(uiA.text, /TailAgent/);
+    // 2. Native in-app plugin UI registered in window.__DSH_BOOT__ and served via /plugins/...
+    const indexRes = await nodeA.fetchRaw('/');
+    assert.equal(indexRes.status, 200);
+    const indexHtml = await indexRes.text();
+    const bootGraph = extractBootGraph(indexHtml);
+    const taEntry = bootGraph.entries.find((e) => e.id === 'dsh-tailagent');
+    assert.ok(taEntry, 'Expected dsh-tailagent in window.__DSH_BOOT__.entries');
+    assert.ok(
+      bootGraph.batches.some((b) => Array.isArray(b.entries) && b.entries.includes('dsh-tailagent')),
+      'Expected dsh-tailagent in a boot batch',
+    );
+    const bundleRes = await nodeA.fetchRaw(`/${taEntry.url}`);
+    assert.equal(bundleRes.status, 200);
+    const bundleJs = await bundleRes.text();
+    assert.match(bundleJs, /dsh-tailagent/);
+    assert.match(bundleJs, /client\.css/);
 
-    const stateA = await nodeA.api('/api/state');
-    const stateB = await nodeB.api('/api/state');
+    // 3. No separate tailagent: stdout URL printed; legacy /tailagent redirects cleanly.
+    assert.equal(
+      nodeA.logs.join('').includes('tailagent: http'),
+      false,
+      'Must not print legacy standalone tailagent: entry URL',
+    );
+    const legacyRes = await nodeA.fetchRaw('/tailagent');
+    assert.equal(legacyRes.status, 200);
+    assert.match(await legacyRes.text(), /dsh App/);
+
+    // 4. Real carrier-agnostic /api/tailagent.rpc state check.
+    const stateA = await nodeA.rpc('state');
+    const stateB = await nodeB.rpc('state');
     assert.equal(stateA.status, 200);
+    assert.equal(stateA.json.ok, true);
     assert.equal(stateB.status, 200);
-    const peerIdA = stateA.json.self.peerId;
-    const peerIdB = stateB.json.self.peerId;
+    assert.equal(stateB.json.ok, true);
+    const peerIdA = stateA.json.data.self.peerId;
+    const peerIdB = stateB.json.data.self.peerId;
     assert.notEqual(peerIdA, peerIdB);
 
-    // 3. Real LAN 6-digit pairing code Match between the two dsh nodes.
-    const codeRes = await nodeA.api('/api/pair-code', { method: 'POST', body: '{}' });
-    assert.equal(codeRes.status, 200);
-    assert.match(codeRes.json.code, /^\d{6}$/);
+    // 5. Real /api/tailagent.events SSE stream connects & delivers live frames unbuffered.
+    sseAbort = new AbortController();
+    const sseEvents = [];
+    let sseConnected = false;
+    const sseRes = await nodeA.fetchRaw('/api/tailagent.events', {
+      headers: { accept: 'text/event-stream' },
+      signal: sseAbort.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    assert.match(sseRes.headers.get('content-type') ?? '', /^text\/event-stream/i);
+    assert.equal(sseRes.headers.get('content-encoding'), null, 'SSE must not be gzip-buffered');
 
-    const matchRes = await nodeB.api('/api/match/lan', {
-      method: 'POST',
-      body: JSON.stringify({ endpoint: `127.0.0.1:${peerPortA}`, code: codeRes.json.code }),
+    const sseReader = sseRes.body.getReader();
+    const sseDecoder = new TextDecoder();
+    let sseBuf = '';
+    const sseLoop = (async () => {
+      try {
+        while (!sseAbort.signal.aborted) {
+          const { done, value } = await sseReader.read();
+          if (done) break;
+          sseBuf += sseDecoder.decode(value, { stream: true });
+          if (sseBuf.includes(':connected')) sseConnected = true;
+          let boundary = sseBuf.indexOf('\n\n');
+          while (boundary !== -1) {
+            const block = sseBuf.slice(0, boundary);
+            sseBuf = sseBuf.slice(boundary + 2);
+            boundary = sseBuf.indexOf('\n\n');
+            for (const line of block.split('\n')) {
+              if (line.startsWith('data:')) {
+                sseEvents.push(JSON.parse(line.slice(5).trim()));
+              }
+            }
+          }
+        }
+      } catch {
+        // expected on abort
+      }
+    })();
+
+    await waitFor(() => sseConnected, 'SSE :connected comment arrived immediately', 5000);
+
+    // 6. Real LAN 6-digit pairing code Match between the two dsh nodes.
+    const codeRes = await nodeA.rpc('createPairCode');
+    assert.equal(codeRes.status, 200);
+    assert.match(codeRes.json.data.code, /^\d{6}$/);
+
+    const matchRes = await nodeB.rpc('matchLan', {
+      endpoint: `127.0.0.1:${peerPortA}`,
+      code: codeRes.json.data.code,
     });
     assert.equal(matchRes.status, 200);
+    assert.equal(matchRes.json.ok, true);
 
     await waitFor(async () => {
-      const a = await nodeA.api('/api/state');
-      const b = await nodeB.api('/api/state');
+      const a = await nodeA.rpc('state');
+      const b = await nodeB.rpc('state');
       return (
-        a.json.peers.some((p) => p.peerId === peerIdB && p.connected) &&
-        b.json.peers.some((p) => p.peerId === peerIdA && p.connected)
+        a.json.data.peers.some((p) => p.peerId === peerIdB && p.connected) &&
+        b.json.data.peers.some((p) => p.peerId === peerIdA && p.connected)
       );
     }, 'authenticated peer WS connection');
 
-    // 4. Create room + H2H messaging (0 LLM wakeups on both nodes).
-    const roomRes = await nodeA.api('/api/rooms', {
-      method: 'POST',
-      body: JSON.stringify({ name: 'E2E Room', peerIds: [peerIdB] }),
-    });
+    // 7. Create room + H2H messaging (0 LLM wakeups) + verify live SSE frame delivery.
+    const roomRes = await nodeA.rpc('createRoom', { name: 'E2E Room', peerIds: [peerIdB] });
     assert.equal(roomRes.status, 200);
-    const roomId = roomRes.json.roomId;
+    const roomId = roomRes.json.data.roomId;
 
     await waitFor(async () => {
-      const b = await nodeB.api('/api/state');
-      return b.json.rooms.some((r) => r.roomId === roomId);
+      const b = await nodeB.rpc('state');
+      return b.json.data.rooms.some((r) => r.roomId === roomId);
     }, 'room sync to Node B');
 
-    await nodeA.api(`/api/rooms/${roomId}/messages`, {
-      method: 'POST',
-      body: JSON.stringify({ content: 'hello human from node A' }),
-    });
-    await nodeB.api(`/api/rooms/${roomId}/messages`, {
-      method: 'POST',
-      body: JSON.stringify({ content: 'hi human back from node B' }),
-    });
+    await nodeA.rpc('sendMessage', { roomId, content: 'hello human from node A' });
+    await nodeB.rpc('sendMessage', { roomId, content: 'hi human back from node B' });
 
     await waitFor(async () => {
-      const msgsA = await nodeA.api(`/api/rooms/${roomId}/messages`);
-      const msgsB = await nodeB.api(`/api/rooms/${roomId}/messages`);
-      return msgsA.json.length === 2 && msgsB.json.length === 2;
+      const msgsA = await nodeA.rpc('roomMessages', { roomId });
+      const msgsB = await nodeB.rpc('roomMessages', { roomId });
+      return msgsA.json.data.length === 2 && msgsB.json.data.length === 2;
     }, 'H2H delivery on both nodes');
+
+    await waitFor(
+      () => sseEvents.filter((e) => e.type === 'room.message').length >= 2,
+      'live SSE room.message events',
+      5000,
+    );
 
     await new Promise((r) => setTimeout(r, 200));
     assert.equal(readJsonLines(mockLogA).length, 0, 'H2H must not wake Node A LLM');
     assert.equal(readJsonLines(mockLogB).length, 0, 'H2H must not wake Node B LLM');
 
-    // 5. Cross-node @agent mention wakes ONLY Node B's in-process dsh agent and replicates reply to Node A.
-    await nodeA.api(`/api/rooms/${roomId}/messages`, {
-      method: 'POST',
-      body: JSON.stringify({ content: '@node-b please summarize this room' }),
-    });
+    // Test inviteRoomPeers RPC idempotency (already in room returns current room).
+    const inviteRes = await nodeA.rpc('inviteRoomPeers', { roomId, peerIds: [peerIdB] });
+    assert.equal(inviteRes.status, 200);
+    assert.equal(inviteRes.json.ok, true);
 
-    try {
-      await waitFor(async () => {
-        const msgsA = await nodeA.api(`/api/rooms/${roomId}/messages`);
-        return msgsA.json.some((m) => m.senderKind === 'agent' && m.senderHandle === 'node-b' && m.content.includes('summary ready'));
-      }, 'Node B agent reply replicated to Node A', 10_000);
-    } catch (err) {
-      const msgsA = await nodeA.api(`/api/rooms/${roomId}/messages`);
-      throw new Error(
-        `${err.message}\nmsgsA=${JSON.stringify(msgsA.json)}\nmockLogB=${JSON.stringify(readJsonLines(mockLogB))}\nnodeB logs:\n${nodeB.logs.join('')}\nnodeA logs:\n${nodeA.logs.join('')}`,
+    // 8. Cross-node @agent mention wakes ONLY Node B's in-process dsh agent and replicates reply to Node A.
+    await nodeA.rpc('sendMessage', { roomId, content: '@node-b please summarize this room' });
+
+    await waitFor(async () => {
+      const msgsA = await nodeA.rpc('roomMessages', { roomId });
+      return msgsA.json.data.some(
+        (m) => m.senderKind === 'agent' && m.senderHandle === 'node-b' && m.content.includes('summary ready'),
       );
-    }
+    }, 'Node B agent reply replicated to Node A', 10_000);
 
     assert.equal(readJsonLines(mockLogA).length, 0, 'Node A agent must NOT wake when only @node-b is mentioned');
     assert.equal(readJsonLines(mockLogB).length, 1, 'Node B agent must wake exactly once');
 
-    // 6. Single-sided Dismatch severs connection & removes Node B from Node A's room.
-    const dmRes = await nodeA.api('/api/dismatch', {
-      method: 'POST',
-      body: JSON.stringify({ peerId: peerIdB, reason: 'e2e-sever' }),
-    });
+    // 9. Single-sided Dismatch severs connection & removes Node B from Node A's room.
+    const dmRes = await nodeA.rpc('dismatch', { peerId: peerIdB, reason: 'e2e-sever' });
     assert.equal(dmRes.status, 200);
 
     await waitFor(async () => {
-      const a = await nodeA.api('/api/state');
-      const b = await nodeB.api('/api/state');
-      return a.json.peers.length === 0 && b.json.peers.length === 0;
+      const a = await nodeA.rpc('state');
+      const b = await nodeB.rpc('state');
+      return a.json.data.peers.length === 0 && b.json.data.peers.length === 0;
     }, 'single-sided dismatch propagation');
 
-    const afterStateA = await nodeA.api('/api/state');
-    assert.equal(afterStateA.json.tombstones.some((t) => t.peerId === peerIdB), true);
-    const roomAfter = afterStateA.json.rooms.find((r) => r.roomId === roomId);
+    const afterStateA = await nodeA.rpc('state');
+    assert.equal(afterStateA.json.data.tombstones.some((t) => t.peerId === peerIdB), true);
+    const roomAfter = afterStateA.json.data.rooms.find((r) => r.roomId === roomId);
     assert.equal(roomAfter.members.some((m) => m.peerId === peerIdB), false);
 
     // Live WebSocket reconnect attempt from dismatched peerIdB must be rejected with 4403.
@@ -396,7 +490,11 @@ test('Real two-profile dsh E2E: in-process load, LAN match, H2H=0 tokens, cross-
     });
     assert.equal(reconnectCloseCode, 4403, 'Post-dismatch WS reconnect must be rejected with 4403');
 
-    // 7. Clean teardown: both processes exit, all test ports closed.
+    sseAbort.abort();
+    await sseLoop;
+    sseAbort = null;
+
+    // 10. Clean teardown: both processes exit, all test ports closed.
     const webPortA = nodeA.webPort;
     const webPortB = nodeB.webPort;
     await Promise.all([nodeA.stop(), nodeB.stop()]);
@@ -413,6 +511,7 @@ test('Real two-profile dsh E2E: in-process load, LAN match, H2H=0 tokens, cross-
       5000,
     );
   } finally {
+    sseAbort?.abort();
     await Promise.allSettled([nodeA?.stop(), nodeB?.stop()]);
     rmSync(sandbox, { recursive: true, force: true });
   }
