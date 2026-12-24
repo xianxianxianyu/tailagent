@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "TailAgent",
+    "description": "In-process peer pairing and unified human+agent rooms over Tailnet and LAN."
+  }
+}

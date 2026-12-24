@@ -1,0 +1,17 @@
+- insert:
+    - id: tailagent
+      name: 'dsh-tailagent'
+      config:
+        dataDir: !!js "process.env.TAILAGENT_DATA_DIR || undefined"
+        displayName: !!js "process.env.TAILAGENT_DISPLAY_NAME || undefined"
+        agentHandle: !!js "process.env.TAILAGENT_AGENT_HANDLE || undefined"
+        peerHost: !!js "process.env.TAILAGENT_HOST || '0.0.0.0'"
+        peerPort: !!js "process.env.TAILAGENT_PORT !== undefined ? Number(process.env.TAILAGENT_PORT) : 7420"
+        enableMdns: !!js "process.env.TAILAGENT_MDNS !== '0'"
+        enableTailnet: !!js "process.env.TAILAGENT_TAILNET !== '0'"
+        tailnetAutoMatchSameAccount: !!js "process.env.TAILAGENT_AUTO_MATCH_SAME_ACCOUNT === '1'"
+        defaultMaxHops: !!js "process.env.TAILAGENT_MAX_HOPS ? Number(process.env.TAILAGENT_MAX_HOPS) : 6"
+        pairingCodeTtlMs: 60000
+        uiPath: !!js "process.env.TAILAGENT_UI_PATH || '/tailagent'"
+        wakeTimeoutMs: 120000
+        tailscaleBin: !!js "process.env.TAILAGENT_TAILSCALE_BIN || undefined"

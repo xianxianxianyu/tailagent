@@ -1,0 +1,522 @@
+import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
+import { derivePeerId, isValidPublicKeyBase64, verifyEd25519Signature, type LocalIdentity } from './identity.ts';
+import type { TailAgentStorage } from './storage.ts';
+import {
+  canonicalJson,
+  parseChallengeId,
+  TailAgentError,
+  type ChallengeId,
+  type MatchedPeer,
+  type PairingCodeRecord,
+  type PeerId,
+  type PendingMatchRequest,
+  type TailscaleWhoIsResult,
+  type TrustSource,
+} from './types.ts';
+
+interface InternalPairingCode {
+  code: string;
+  createdAt: number;
+  expiresAt: number;
+  attempts: number;
+  maxAttempts: number;
+  used: boolean;
+}
+
+interface PendingLanChallenge {
+  challengeId: ChallengeId;
+  serverNonce: string;
+  initiatorNonce: string;
+  initiatorPeerId: PeerId;
+  initiatorPublicKey: string;
+  initiatorDisplayName: string;
+  initiatorAgentHandle: string;
+  initiatorEndpoints: readonly string[];
+  createdAt: number;
+  expiresAt: number;
+  consumed: boolean;
+}
+
+export interface LanBindingInput {
+  readonly challengeId: ChallengeId;
+  readonly serverNonce: string;
+  readonly initiatorNonce: string;
+  readonly initiatorPeerId: PeerId;
+  readonly initiatorPublicKey: string;
+  readonly hostPeerId: PeerId;
+  readonly hostPublicKey: string;
+}
+
+export function buildLanBindingMaterial(input: LanBindingInput): string {
+  return canonicalJson({
+    v: 1,
+    purpose: 'tailagent-lan-pair',
+    challengeId: input.challengeId,
+    serverNonce: input.serverNonce,
+    initiatorNonce: input.initiatorNonce,
+    initiatorPeerId: input.initiatorPeerId,
+    initiatorPublicKey: input.initiatorPublicKey,
+    hostPeerId: input.hostPeerId,
+    hostPublicKey: input.hostPublicKey,
+  });
+}
+
+export function computeLanCodeProof(code: string, bindingMaterial: string): string {
+  return createHmac('sha256', `tailagent-code:${code}`).update(bindingMaterial, 'utf8').digest('base64');
+}
+
+export function computeLanHostProof(code: string, bindingMaterial: string): string {
+  return createHmac('sha256', `tailagent-code-ack:${code}`).update(bindingMaterial, 'utf8').digest('base64');
+}
+
+export function buildTailnetMatchPayload(input: {
+  readonly peerId: PeerId;
+  readonly publicKey: string;
+  readonly timestamp: number;
+  readonly nonce: string;
+  readonly explicitApproval: boolean;
+}): string {
+  return canonicalJson({
+    v: 1,
+    purpose: 'tailagent-tailnet-match',
+    peerId: input.peerId,
+    publicKey: input.publicKey,
+    timestamp: input.timestamp,
+    nonce: input.nonce,
+    explicitApproval: input.explicitApproval,
+  });
+}
+
+function constantTimeBase64Equals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.byteLength !== bufB.byteLength) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+const DEFAULT_MAX_ATTEMPTS = 5;
+const CHALLENGE_TTL_MS = 60_000;
+const RETAIN_HISTORY_MS = 10 * 60_000;
+const TAILNET_TIMESTAMP_WINDOW_MS = 60_000;
+
+export class PairingManager {
+  private readonly identity: LocalIdentity;
+  private readonly storage: TailAgentStorage;
+  private readonly defaultTtlMs: number;
+  private readonly tailnetAutoMatchSameAccount: boolean;
+  private readonly now: () => number;
+  private readonly codes: InternalPairingCode[] = [];
+  private readonly challenges = new Map<ChallengeId, PendingLanChallenge>();
+  private readonly localTailnetIntents = new Set<string>();
+  private readonly seenTailnetNonces = new Map<string, number>();
+
+  constructor(options: {
+    readonly identity: LocalIdentity;
+    readonly storage: TailAgentStorage;
+    readonly defaultTtlMs?: number;
+    readonly tailnetAutoMatchSameAccount?: boolean;
+    readonly now?: () => number;
+  }) {
+    this.identity = options.identity;
+    this.storage = options.storage;
+    this.defaultTtlMs = options.defaultTtlMs ?? 60_000;
+    this.tailnetAutoMatchSameAccount = options.tailnetAutoMatchSameAccount ?? false;
+    this.now = options.now ?? Date.now;
+  }
+
+  private prune(): void {
+    const nowMs = this.now();
+    const historyCutoff = nowMs - RETAIN_HISTORY_MS;
+    for (let i = this.codes.length - 1; i >= 0; i--) {
+      const entry = this.codes[i];
+      if (entry && entry.expiresAt < historyCutoff) {
+        this.codes.splice(i, 1);
+      }
+    }
+    for (const [id, ch] of this.challenges) {
+      if (ch.expiresAt < historyCutoff) {
+        this.challenges.delete(id);
+      }
+    }
+    for (const [nonce, expiresAt] of this.seenTailnetNonces) {
+      if (expiresAt < nowMs) {
+        this.seenTailnetNonces.delete(nonce);
+      }
+    }
+  }
+
+  listActiveCodes(): PairingCodeRecord[] {
+    this.prune();
+    const nowMs = this.now();
+    return this.codes
+      .filter((c) => !c.used && c.expiresAt > nowMs && c.attempts < c.maxAttempts)
+      .map((c) => ({
+        code: c.code,
+        createdAt: c.createdAt,
+        expiresAt: c.expiresAt,
+        attempts: c.attempts,
+        maxAttempts: c.maxAttempts,
+        used: c.used,
+      }));
+  }
+
+  createPairingCode(ttlMs?: number): PairingCodeRecord {
+    this.prune();
+    const nowMs = this.now();
+    const effectiveTtl = ttlMs !== undefined && Number.isFinite(ttlMs) && ttlMs >= 1000 ? ttlMs : this.defaultTtlMs;
+    let code = '';
+    for (let i = 0; i < 10; i++) {
+      const candidate = randomInt(0, 1_000_000).toString().padStart(6, '0');
+      const duplicate = this.codes.some((c) => c.code === candidate && !c.used && c.expiresAt > nowMs);
+      if (!duplicate) {
+        code = candidate;
+        break;
+      }
+    }
+    if (!code) {
+      code = randomInt(0, 1_000_000).toString().padStart(6, '0');
+    }
+    const record: InternalPairingCode = {
+      code,
+      createdAt: nowMs,
+      expiresAt: nowMs + effectiveTtl,
+      attempts: 0,
+      maxAttempts: DEFAULT_MAX_ATTEMPTS,
+      used: false,
+    };
+    this.codes.push(record);
+    return { ...record };
+  }
+
+  recordLocalTailnetIntent(peerOrNodeId: string): void {
+    this.localTailnetIntents.add(peerOrNodeId);
+  }
+
+  clearLocalTailnetIntent(peerOrNodeId: string): void {
+    this.localTailnetIntents.delete(peerOrNodeId);
+  }
+
+  issueLanChallenge(input: {
+    readonly initiatorPeerId: PeerId;
+    readonly initiatorPublicKey: string;
+    readonly initiatorDisplayName: string;
+    readonly initiatorAgentHandle: string;
+    readonly initiatorEndpoints: readonly string[];
+    readonly initiatorNonce: string;
+  }): {
+    readonly challengeId: ChallengeId;
+    readonly serverNonce: string;
+    readonly hostPeerId: PeerId;
+    readonly hostPublicKey: string;
+    readonly hostDisplayName: string;
+    readonly hostAgentHandle: string;
+    readonly expiresAt: number;
+  } {
+    this.prune();
+    if (!isValidPublicKeyBase64(input.initiatorPublicKey)) {
+      throw new TailAgentError('INVALID_PUBLIC_KEY', 'Initiator Ed25519 public key is invalid', 400);
+    }
+    const derived = derivePeerId(input.initiatorPublicKey);
+    if (derived !== input.initiatorPeerId) {
+      throw new TailAgentError('PEER_ID_MISMATCH', 'Initiator peerId does not match publicKey', 400);
+    }
+    if (derived === this.identity.peerId) {
+      throw new TailAgentError('SELF_PAIR_FORBIDDEN', 'Cannot pair a node with itself', 400);
+    }
+
+    const nowMs = this.now();
+    const challengeId = parseChallengeId(`clg_${randomBytes(12).toString('base64url')}`);
+    const serverNonce = randomBytes(24).toString('base64url');
+    const expiresAt = nowMs + CHALLENGE_TTL_MS;
+
+    this.challenges.set(challengeId, {
+      challengeId,
+      serverNonce,
+      initiatorNonce: input.initiatorNonce,
+      initiatorPeerId: input.initiatorPeerId,
+      initiatorPublicKey: input.initiatorPublicKey,
+      initiatorDisplayName: input.initiatorDisplayName,
+      initiatorAgentHandle: input.initiatorAgentHandle,
+      initiatorEndpoints: input.initiatorEndpoints,
+      createdAt: nowMs,
+      expiresAt,
+      consumed: false,
+    });
+
+    return {
+      challengeId,
+      serverNonce,
+      hostPeerId: this.identity.peerId,
+      hostPublicKey: this.identity.publicKey,
+      hostDisplayName: this.identity.displayName,
+      hostAgentHandle: this.identity.agentHandle,
+      expiresAt,
+    };
+  }
+
+  completeLanChallenge(input: {
+    readonly challengeId: ChallengeId;
+    readonly initiatorPeerId: PeerId;
+    readonly codeProof: string;
+    readonly signature: string;
+    readonly fallbackEndpoint: string;
+  }): {
+    readonly peer: MatchedPeer;
+    readonly hostProof: string;
+    readonly hostSignature: string;
+  } {
+    this.prune();
+    const nowMs = this.now();
+    const challenge = this.challenges.get(input.challengeId);
+    if (!challenge) {
+      throw new TailAgentError('CHALLENGE_NOT_FOUND', 'Pairing challenge not found or expired', 404);
+    }
+    if (challenge.consumed) {
+      throw new TailAgentError('CHALLENGE_USED', 'Pairing challenge was already used', 409);
+    }
+    if (challenge.expiresAt <= nowMs) {
+      challenge.consumed = true;
+      throw new TailAgentError('CHALLENGE_EXPIRED', 'Pairing challenge expired', 410);
+    }
+    if (challenge.initiatorPeerId !== input.initiatorPeerId) {
+      throw new TailAgentError('PEER_ID_MISMATCH', 'Challenge belongs to a different peerId', 403);
+    }
+
+    const binding = buildLanBindingMaterial({
+      challengeId: challenge.challengeId,
+      serverNonce: challenge.serverNonce,
+      initiatorNonce: challenge.initiatorNonce,
+      initiatorPeerId: challenge.initiatorPeerId,
+      initiatorPublicKey: challenge.initiatorPublicKey,
+      hostPeerId: this.identity.peerId,
+      hostPublicKey: this.identity.publicKey,
+    });
+
+    if (!verifyEd25519Signature(challenge.initiatorPublicKey, binding, input.signature)) {
+      challenge.consumed = true;
+      throw new TailAgentError('INVALID_SIGNATURE', 'Initiator Ed25519 signature verification failed', 403);
+    }
+
+    // Check active (unused, unexpired, below max attempts) codes first.
+    const activeCodes = this.codes.filter(
+      (c) => !c.used && c.expiresAt > nowMs && c.attempts < c.maxAttempts,
+    );
+    const matchedActive = activeCodes.find((c) =>
+      constantTimeBase64Equals(computeLanCodeProof(c.code, binding), input.codeProof),
+    );
+
+    if (!matchedActive) {
+      // Distinguish used replay and TTL expiry explicitly when matching retained code records.
+      const matchedUsed = this.codes.find(
+        (c) => c.used && constantTimeBase64Equals(computeLanCodeProof(c.code, binding), input.codeProof),
+      );
+      if (matchedUsed) {
+        challenge.consumed = true;
+        throw new TailAgentError('PAIRING_CODE_USED', 'Pairing code has already been used', 409);
+      }
+
+      const matchedExpired = this.codes.find(
+        (c) => !c.used && c.expiresAt <= nowMs && constantTimeBase64Equals(computeLanCodeProof(c.code, binding), input.codeProof),
+      );
+      if (matchedExpired) {
+        challenge.consumed = true;
+        throw new TailAgentError('PAIRING_CODE_EXPIRED', 'Pairing code has expired', 410);
+      }
+
+      if (activeCodes.length === 0) {
+        const hasAnyExpired = this.codes.some((c) => !c.used && c.expiresAt <= nowMs);
+        const hasAnyUsed = this.codes.some((c) => c.used);
+        if (hasAnyExpired && !hasAnyUsed) {
+          throw new TailAgentError('PAIRING_CODE_EXPIRED', 'No active pairing code; previous code expired', 410);
+        }
+        throw new TailAgentError('NO_PAIRING_CODE', 'No active 6-digit pairing code available', 409);
+      }
+
+      for (const c of activeCodes) {
+        c.attempts += 1;
+      }
+      challenge.consumed = true;
+      throw new TailAgentError('INVALID_PAIRING_CODE', 'Invalid 6-digit pairing code', 403);
+    }
+
+    // Consume both the challenge and the single-use 6-digit code atomically before pinning trust.
+    challenge.consumed = true;
+    matchedActive.used = true;
+
+    const endpoints = challenge.initiatorEndpoints.length > 0
+      ? [...new Set([...challenge.initiatorEndpoints, input.fallbackEndpoint])]
+      : [input.fallbackEndpoint];
+
+    this.storage.clearTombstone(challenge.initiatorPeerId);
+    this.storage.deletePendingMatch(challenge.initiatorPeerId);
+    const peer = this.storage.upsertPeer({
+      peerId: challenge.initiatorPeerId,
+      publicKey: challenge.initiatorPublicKey,
+      displayName: challenge.initiatorDisplayName,
+      agentHandle: challenge.initiatorAgentHandle,
+      trustSource: 'lan-code',
+      endpoints,
+      tailscaleNodeId: null,
+      tailscaleLogin: null,
+      sameAccount: false,
+      matchedAt: nowMs,
+      lastSeenAt: nowMs,
+    });
+
+    const hostProof = computeLanHostProof(matchedActive.code, binding);
+    const hostSignature = this.identity.sign(`${binding}:host:${hostProof}`);
+    return { peer, hostProof, hostSignature };
+  }
+
+  pinMatchedPeer(input: {
+    readonly peerId: PeerId;
+    readonly publicKey: string;
+    readonly displayName: string;
+    readonly agentHandle: string;
+    readonly trustSource: TrustSource;
+    readonly endpoints: readonly string[];
+    readonly tailscaleNodeId?: string | null;
+    readonly tailscaleLogin?: string | null;
+    readonly sameAccount?: boolean;
+  }): MatchedPeer {
+    const nowMs = this.now();
+    this.storage.clearTombstone(input.peerId, input.tailscaleNodeId ?? null);
+    this.storage.deletePendingMatch(input.peerId);
+    this.localTailnetIntents.delete(input.peerId);
+    if (input.tailscaleNodeId) {
+      this.localTailnetIntents.delete(input.tailscaleNodeId);
+    }
+    return this.storage.upsertPeer({
+      peerId: input.peerId,
+      publicKey: input.publicKey,
+      displayName: input.displayName,
+      agentHandle: input.agentHandle,
+      trustSource: input.trustSource,
+      endpoints: input.endpoints,
+      tailscaleNodeId: input.tailscaleNodeId ?? null,
+      tailscaleLogin: input.tailscaleLogin ?? null,
+      sameAccount: input.sameAccount ?? false,
+      matchedAt: nowMs,
+      lastSeenAt: nowMs,
+    });
+  }
+
+  handleInboundTailnetMatch(input: {
+    readonly peerId: PeerId;
+    readonly publicKey: string;
+    readonly displayName: string;
+    readonly agentHandle: string;
+    readonly endpoints: readonly string[];
+    readonly fallbackEndpoint: string;
+    readonly timestamp: number;
+    readonly nonce: string;
+    readonly explicitApproval: boolean;
+    readonly signature: string;
+    readonly whoIs: TailscaleWhoIsResult | null;
+  }):
+    | { readonly status: 'matched'; readonly peer: MatchedPeer; readonly trustSource: TrustSource; readonly hostSignature: string }
+    | { readonly status: 'pending_approval'; readonly request: PendingMatchRequest } {
+    this.prune();
+    const nowMs = this.now();
+    if (!input.whoIs) {
+      throw new TailAgentError('TAILNET_WHOIS_FAILED', 'Tailscale WhoIs verification failed for source address', 403);
+    }
+    if (!isValidPublicKeyBase64(input.publicKey)) {
+      throw new TailAgentError('INVALID_PUBLIC_KEY', 'Tailnet peer Ed25519 public key is invalid', 400);
+    }
+    if (derivePeerId(input.publicKey) !== input.peerId) {
+      throw new TailAgentError('PEER_ID_MISMATCH', 'PeerId does not match Ed25519 public key', 400);
+    }
+    if (input.peerId === this.identity.peerId) {
+      throw new TailAgentError('SELF_PAIR_FORBIDDEN', 'Cannot match a node with itself', 400);
+    }
+    if (Math.abs(nowMs - input.timestamp) > TAILNET_TIMESTAMP_WINDOW_MS) {
+      throw new TailAgentError('TIMESTAMP_OUT_OF_WINDOW', 'Tailnet match timestamp expired', 403);
+    }
+    if (this.seenTailnetNonces.has(input.nonce)) {
+      throw new TailAgentError('REPLAY_DETECTED', 'Tailnet match nonce was already seen', 409);
+    }
+
+    const payload = buildTailnetMatchPayload({
+      peerId: input.peerId,
+      publicKey: input.publicKey,
+      timestamp: input.timestamp,
+      nonce: input.nonce,
+      explicitApproval: input.explicitApproval,
+    });
+    if (!verifyEd25519Signature(input.publicKey, payload, input.signature)) {
+      throw new TailAgentError('INVALID_SIGNATURE', 'Tailnet match signature verification failed', 403);
+    }
+    this.seenTailnetNonces.set(input.nonce, nowMs + TAILNET_TIMESTAMP_WINDOW_MS * 2);
+
+    const tombstone = this.storage.findTombstone(input.peerId, input.whoIs.nodeId);
+    const hasLocalIntent =
+      this.localTailnetIntents.has(input.peerId) ||
+      this.localTailnetIntents.has(input.whoIs.nodeId);
+
+    const endpoints = input.endpoints.length > 0
+      ? [...new Set([...input.endpoints, input.fallbackEndpoint])]
+      : [input.fallbackEndpoint];
+
+    const canAutoMatch =
+      !tombstone &&
+      input.whoIs.sameAccount &&
+      !input.whoIs.sharedPeer &&
+      this.tailnetAutoMatchSameAccount;
+
+    // A local tombstone can only be cleared by explicit local intent or approval, never unilaterally by the remote peer.
+    const canAccept = hasLocalIntent || canAutoMatch;
+
+    if (!canAccept) {
+      const request: PendingMatchRequest = {
+        peerId: input.peerId,
+        publicKey: input.publicKey,
+        displayName: input.displayName,
+        agentHandle: input.agentHandle,
+        source: 'tailnet',
+        endpoint: endpoints[0] ?? input.fallbackEndpoint,
+        tailscaleNodeId: input.whoIs.nodeId,
+        tailscaleLogin: input.whoIs.userLogin,
+        sameAccount: input.whoIs.sameAccount,
+        sharedPeer: input.whoIs.sharedPeer,
+        tombstoned: tombstone !== undefined,
+        requestedAt: nowMs,
+      };
+      this.storage.upsertPendingMatch(request);
+      return { status: 'pending_approval', request };
+    }
+
+    const trustSource: TrustSource = hasLocalIntent ? 'tailnet-explicit' : 'tailnet-same-account';
+    const peer = this.pinMatchedPeer({
+      peerId: input.peerId,
+      publicKey: input.publicKey,
+      displayName: input.displayName,
+      agentHandle: input.agentHandle,
+      trustSource,
+      endpoints,
+      tailscaleNodeId: input.whoIs.nodeId,
+      tailscaleLogin: input.whoIs.userLogin,
+      sameAccount: input.whoIs.sameAccount,
+    });
+    const hostSignature = this.identity.sign(`${payload}:matched:${this.identity.peerId}:${this.identity.publicKey}`);
+    return { status: 'matched', peer, trustSource, hostSignature };
+  }
+
+  dismatchPeer(peerId: PeerId, reason = 'user-dismatch'): { removedPeer: MatchedPeer | undefined; tailscaleNodeId: string | null } {
+    const existing = this.storage.deletePeer(peerId);
+    const pending = this.storage.getPendingMatch(peerId);
+    this.storage.deletePendingMatch(peerId);
+    this.localTailnetIntents.delete(peerId);
+    const tailscaleNodeId = existing?.tailscaleNodeId ?? pending?.tailscaleNodeId ?? null;
+    if (tailscaleNodeId) {
+      this.localTailnetIntents.delete(tailscaleNodeId);
+    }
+    this.storage.writeTombstone({
+      peerId,
+      tailscaleNodeId,
+      dismatchedAt: this.now(),
+      reason,
+    });
+    return { removedPeer: existing, tailscaleNodeId };
+  }
+}

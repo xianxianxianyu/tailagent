@@ -1,0 +1,250 @@
+import type { Context } from '@deepseek-ai/cordis';
+import { HarnessError } from '@deepseek-ai/dsh-error';
+import { defineTool } from '@deepseek-ai/dsh-tools';
+import {
+  isPeerId,
+  isRoomId,
+  TailAgentError,
+  type PeerId,
+  type TailAgentNode,
+} from '@tailagent/core';
+
+type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
+
+function toJsonValue(value: unknown): JsonValue {
+  const serialized: unknown = JSON.parse(JSON.stringify(value));
+  return serialized as JsonValue;
+}
+
+class TailAgentToolError extends HarnessError {
+  constructor(code: string, message: string, options?: ErrorOptions) {
+    super(message, code, options);
+  }
+}
+
+function rethrowToolError(err: unknown): never {
+  if (err instanceof TailAgentError) {
+    throw new TailAgentToolError(err.code, err.message, { cause: err });
+  }
+  if (err instanceof HarnessError) {
+    throw err;
+  }
+  throw new TailAgentToolError('TAILAGENT_ERROR', err instanceof Error ? err.message : String(err), {
+    cause: err instanceof Error ? err : undefined,
+  });
+}
+
+function requirePeerId(raw: string): PeerId {
+  if (!isPeerId(raw)) {
+    throw new TailAgentToolError('INVALID_PEER_ID', `Invalid peerId: ${raw}`);
+  }
+  return raw;
+}
+
+export function registerTailAgentTools(ctx: Context, node: TailAgentNode): () => void {
+  const disposers = [
+    ctx.tools.register(
+      defineTool({
+        name: 'tailagent_peers',
+        description: 'List TailAgent self identity, discovered Tailnet/LAN peers, pending match requests, and matched peers.',
+        host: 'independent',
+        parameters: {},
+        output: {
+          schema: { type: 'json' },
+          render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        async execute() {
+          const state = node.getState();
+          return toJsonValue({
+            self: state.self,
+            tailnet: state.tailnet,
+            discovered: state.discovered,
+            pendingMatches: state.pendingMatches,
+            peers: state.peers,
+          });
+        },
+      }),
+    ),
+
+    ctx.tools.register(
+      defineTool({
+        name: 'tailagent_pair_code',
+        description: 'Generate a single-use 6-digit LAN pairing code (default 60s TTL) so a nearby peer can match.',
+        host: 'independent',
+        parameters: {
+          ttlSeconds: { type: 'integer', description: 'Optional code lifetime in seconds (default 60).' },
+        },
+        output: {
+          schema: { type: 'json' },
+          render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        async execute(args) {
+          const ttlMs = args.ttlSeconds ? Math.max(5, Math.min(300, args.ttlSeconds)) * 1000 : undefined;
+          return toJsonValue(node.createPairingCode(ttlMs));
+        },
+      }),
+    ),
+
+    ctx.tools.register(
+      defineTool({
+        name: 'tailagent_match',
+        description: 'Match with a peer over Tailnet (WhoIs verified) or LAN (requires a 6-digit pairing code).',
+        host: 'independent',
+        parameters: {
+          mode: { type: 'string', enum: ['lan', 'tailnet'], required: true, description: 'Pairing path: lan or tailnet.' },
+          endpoint: { type: 'string', required: true, description: 'Peer address in host:port format.' },
+          code: { type: 'string', description: '6-digit LAN pairing code (required when mode is lan).' },
+        },
+        output: {
+          schema: { type: 'json' },
+          render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        async execute(args) {
+          try {
+            if (args.mode === 'lan') {
+              if (!args.code) {
+                throw new TailAgentToolError('MISSING_PAIRING_CODE', 'A 6-digit code is required for LAN matching');
+              }
+              return toJsonValue({ status: 'matched', peer: await node.matchLan({ endpoint: args.endpoint, code: args.code }) });
+            }
+            return toJsonValue(await node.matchTailnet({ endpoint: args.endpoint, explicitApproval: true }));
+          } catch (err) {
+            rethrowToolError(err);
+          }
+        },
+      }),
+    ),
+
+    ctx.tools.register(
+      defineTool({
+        name: 'tailagent_dismatch',
+        description: 'Unilaterally dismatch a peer, sever active connections, remove it from hosted rooms, and write a tombstone blocking auto-reconnect.',
+        host: 'independent',
+        parameters: {
+          peerId: { type: 'string', required: true, description: 'Matched or pending peer ID to dismatch.' },
+          reason: { type: 'string', description: 'Optional reason recorded in the tombstone.' },
+        },
+        output: {
+          schema: { type: 'json' },
+          render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        async execute(args) {
+          try {
+            const peerId = requirePeerId(args.peerId);
+            node.dismatchPeer(peerId, args.reason ?? 'agent-dismatch');
+            return { ok: true, peerId };
+          } catch (err) {
+            rethrowToolError(err);
+          }
+        },
+      }),
+    ),
+
+    ctx.tools.register(
+      defineTool({
+        name: 'tailagent_room_create',
+        description: 'Create a unified human+agent room hosted on this node with matched peer IDs.',
+        host: 'independent',
+        parameters: {
+          name: { type: 'string', required: true, description: 'Room display name.' },
+          peerIds: { type: 'array', items: { type: 'string' }, description: 'Matched peer IDs to invite.' },
+          maxHops: { type: 'integer', description: 'A2A hop circuit-breaker limit (default 6).' },
+        },
+        output: {
+          schema: { type: 'json' },
+          render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        async execute(args) {
+          try {
+            const peerIds = (args.peerIds ?? []).map(requirePeerId);
+            return toJsonValue(node.createRoom({
+              name: args.name,
+              peerIds,
+              ...(args.maxHops !== undefined ? { maxHops: args.maxHops } : {}),
+            }));
+          } catch (err) {
+            rethrowToolError(err);
+          }
+        },
+      }),
+    ),
+
+    ctx.tools.register(
+      defineTool({
+        name: 'tailagent_room_list',
+        description: 'List TailAgent rooms known to this node.',
+        host: 'independent',
+        parameters: {},
+        output: {
+          schema: { type: 'json' },
+          render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        async execute() {
+          return toJsonValue(node.listRooms());
+        },
+      }),
+    ),
+
+    ctx.tools.register(
+      defineTool({
+        name: 'tailagent_room_send',
+        description: 'Send a message to a TailAgent room. Messages without @agent mentions wake 0 agents.',
+        host: 'independent',
+        parameters: {
+          roomId: { type: 'string', required: true, description: 'Target room ID.' },
+          content: { type: 'string', required: true, description: 'Message content; include @handle to wake an agent.' },
+        },
+        output: {
+          schema: { type: 'json' },
+          render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        async execute(args) {
+          try {
+            if (!isRoomId(args.roomId)) {
+              throw new TailAgentToolError('INVALID_ROOM_ID', `Invalid roomId: ${args.roomId}`);
+            }
+            return toJsonValue(await node.sendHumanMessage(args.roomId, args.content));
+          } catch (err) {
+            rethrowToolError(err);
+          }
+        },
+      }),
+    ),
+
+    ctx.tools.register(
+      defineTool({
+        name: 'tailagent_room_read',
+        description: 'Read messages from a TailAgent room, optionally after a specific sequence number.',
+        host: 'independent',
+        parameters: {
+          roomId: { type: 'string', required: true, description: 'Target room ID.' },
+          afterSeq: { type: 'integer', description: 'Only return messages with seq > afterSeq.' },
+          limit: { type: 'integer', description: 'Max messages to return (default 100).' },
+        },
+        output: {
+          schema: { type: 'json' },
+          render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        async execute(args) {
+          try {
+            if (!isRoomId(args.roomId)) {
+              throw new TailAgentToolError('INVALID_ROOM_ID', `Invalid roomId: ${args.roomId}`);
+            }
+            return toJsonValue(node.getRoomMessages(args.roomId, {
+              ...(args.afterSeq !== undefined ? { afterSeq: args.afterSeq } : {}),
+              limit: args.limit ?? 100,
+            }));
+          } catch (err) {
+            rethrowToolError(err);
+          }
+        },
+      }),
+    ),
+  ];
+
+  return () => {
+    for (const dispose of disposers) {
+      dispose();
+    }
+  };
+}

@@ -1,0 +1,11 @@
+node_modules/
+dist/
+lib/
+*.tgz
+*.tsbuildinfo
+.DS_Store
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+identity.json
+.env

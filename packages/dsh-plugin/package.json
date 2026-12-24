@@ -1,0 +1,90 @@
+{
+  "name": "dsh-tailagent",
+  "version": "0.1.0",
+  "description": "In-process DeepSeek Harness plugin for zero-daemon Tailnet and LAN peer pairing, unified human+agent rooms, and mention-only wake routing.",
+  "license": "MIT",
+  "type": "module",
+  "icon": "./icon.svg",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xianxianxianyu/tailagent.git",
+    "directory": "packages/dsh-plugin"
+  },
+  "homepage": "https://github.com/xianxianxianyu/tailagent#readme",
+  "main": "lib/index.js",
+  "types": "lib/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/types/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/index.js",
+    "lib/index.js.map",
+    "lib/types/**/*.d.ts",
+    "lib/types/**/*.d.ts.map",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=24.22.3",
+    "dsh": ">=0.3.0-0 <1.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.3"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.2.1",
+    "@deepseek-ai/schemastery": "~3.20.1",
+    "@deepseek-ai/dsh-brand": ">=0.3.0-0 <1.0.0",
+    "@deepseek-ai/dsh-error": ">=0.3.0-0 <1.0.0",
+    "@deepseek-ai/dsh-home-paths": ">=0.3.0-0 <1.0.0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-0 <1.0.0",
+    "@deepseek-ai/dsh-agent": ">=0.3.0-0 <1.0.0",
+    "@deepseek-ai/dsh-agent-default-model": ">=0.3.0-0 <1.0.0",
+    "@deepseek-ai/dsh-llm": ">=0.3.0-0 <1.0.0",
+    "@deepseek-ai/dsh-session": ">=0.3.0-0 <1.0.0",
+    "@deepseek-ai/dsh-host-webserver": ">=0.3.0-0 <1.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-tools": { "optional": true },
+    "@deepseek-ai/dsh-agent": { "optional": true },
+    "@deepseek-ai/dsh-agent-default-model": { "optional": true },
+    "@deepseek-ai/dsh-llm": { "optional": true },
+    "@deepseek-ai/dsh-session": { "optional": true },
+    "@deepseek-ai/dsh-host-webserver": { "optional": true }
+  },
+  "devDependencies": {
+    "@tailagent/core": "workspace:*",
+    "@deepseek-ai/cordis": "~4.2.1",
+    "@deepseek-ai/schemastery": "~3.20.1",
+    "@deepseek-ai/dsh-agent": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-agent-default-model": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-brand": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-error": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-home-paths": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-host-webserver": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-llm": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-session": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.3",
+    "@types/node": "^24.0.0",
+    "@types/ws": "^8.18.1",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3"
+  }
+}

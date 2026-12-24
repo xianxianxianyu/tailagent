@@ -1,0 +1,462 @@
+import {
+  isChainId,
+  isChallengeId,
+  isMemberId,
+  isMessageId,
+  isPeerId,
+  isRecord,
+  isRoomId,
+  isValidAgentHandle,
+  type ChainId,
+  type ChallengeId,
+  type MemberId,
+  type MessageId,
+  type PeerId,
+  type PublicNodeInfo,
+  type Room,
+  type RoomId,
+  type RoomMember,
+  type RoomMessage,
+} from './types.ts';
+
+function readString(obj: Record<string, unknown>, key: string): string | undefined {
+  const val = obj[key];
+  return typeof val === 'string' ? val : undefined;
+}
+
+function readNumber(obj: Record<string, unknown>, key: string): number | undefined {
+  const val = obj[key];
+  return typeof val === 'number' && Number.isFinite(val) ? val : undefined;
+}
+
+function readStringArray(obj: Record<string, unknown>, key: string): string[] | undefined {
+  const val = obj[key];
+  if (!Array.isArray(val)) return undefined;
+  const out: string[] = [];
+  for (const item of val) {
+    if (typeof item !== 'string') return undefined;
+    out.push(item);
+  }
+  return out;
+}
+
+export function parsePublicNodeInfo(raw: unknown): PublicNodeInfo | undefined {
+  if (!isRecord(raw)) return undefined;
+  const peerId = raw.peerId;
+  const publicKey = readString(raw, 'publicKey');
+  const displayName = readString(raw, 'displayName');
+  const agentHandle = readString(raw, 'agentHandle');
+  const peerPort = readNumber(raw, 'peerPort');
+  const endpoints = readStringArray(raw, 'endpoints');
+  if (
+    !isPeerId(peerId) ||
+    !publicKey ||
+    !displayName ||
+    !agentHandle ||
+    !isValidAgentHandle(agentHandle) ||
+    peerPort === undefined ||
+    !Number.isInteger(peerPort) ||
+    peerPort < 1 ||
+    peerPort > 65535 ||
+    !endpoints ||
+    raw.protocolVersion !== 1
+  ) {
+    return undefined;
+  }
+  let tailscale: PublicNodeInfo['tailscale'];
+  if (raw.tailscale !== undefined) {
+    if (!isRecord(raw.tailscale)) return undefined;
+    const nodeId = readString(raw.tailscale, 'nodeId');
+    const dnsName = readString(raw.tailscale, 'dnsName');
+    const hostName = readString(raw.tailscale, 'hostName');
+    const userLogin = readString(raw.tailscale, 'userLogin');
+    if (!nodeId || dnsName === undefined || hostName === undefined || userLogin === undefined || raw.tailscale.sameTailnet !== true) {
+      return undefined;
+    }
+    tailscale = { nodeId, dnsName, hostName, userLogin, sameTailnet: true };
+  }
+  return {
+    peerId,
+    publicKey,
+    displayName,
+    agentHandle,
+    peerPort,
+    endpoints,
+    protocolVersion: 1,
+    ...(tailscale ? { tailscale } : {}),
+  };
+}
+
+export function parseRoomMember(raw: unknown): RoomMember | undefined {
+  if (!isRecord(raw)) return undefined;
+  const memberId = raw.memberId;
+  const peerId = raw.peerId;
+  const kind = raw.kind;
+  const handle = readString(raw, 'handle');
+  const displayName = readString(raw, 'displayName');
+  const joinedAt = readNumber(raw, 'joinedAt');
+  if (
+    !isMemberId(memberId) ||
+    !isPeerId(peerId) ||
+    (kind !== 'human' && kind !== 'agent') ||
+    !handle ||
+    !displayName ||
+    joinedAt === undefined
+  ) {
+    return undefined;
+  }
+  return { memberId, peerId, kind, handle, displayName, joinedAt };
+}
+
+export function parseRoom(raw: unknown): Room | undefined {
+  if (!isRecord(raw)) return undefined;
+  const roomId = raw.roomId;
+  const name = readString(raw, 'name');
+  const ownerPeerId = raw.ownerPeerId;
+  const maxHops = readNumber(raw, 'maxHops');
+  const nextSeq = readNumber(raw, 'nextSeq');
+  const createdAt = readNumber(raw, 'createdAt');
+  const updatedAt = readNumber(raw, 'updatedAt');
+  const rawBroken = raw.circuitBrokenChainId;
+  if (
+    !isRoomId(roomId) ||
+    !name ||
+    !isPeerId(ownerPeerId) ||
+    maxHops === undefined ||
+    !Number.isInteger(maxHops) ||
+    maxHops < 1 ||
+    nextSeq === undefined ||
+    !Number.isInteger(nextSeq) ||
+    nextSeq < 1 ||
+    createdAt === undefined ||
+    updatedAt === undefined ||
+    !Array.isArray(raw.members)
+  ) {
+    return undefined;
+  }
+  let circuitBrokenChainId: ChainId | null;
+  if (rawBroken === null || rawBroken === undefined) {
+    circuitBrokenChainId = null;
+  } else if (isChainId(rawBroken)) {
+    circuitBrokenChainId = rawBroken;
+  } else {
+    return undefined;
+  }
+  const members: RoomMember[] = [];
+  for (const m of raw.members) {
+    const parsed = parseRoomMember(m);
+    if (!parsed) return undefined;
+    members.push(parsed);
+  }
+  return {
+    roomId,
+    name,
+    ownerPeerId,
+    maxHops,
+    nextSeq,
+    circuitBrokenChainId,
+    createdAt,
+    updatedAt,
+    members,
+  };
+}
+
+export function parseRoomMessage(raw: unknown): RoomMessage | undefined {
+  if (!isRecord(raw)) return undefined;
+  const roomId = raw.roomId;
+  const seq = readNumber(raw, 'seq');
+  const messageId = raw.messageId;
+  const senderMemberId = raw.senderMemberId;
+  const senderPeerId = raw.senderPeerId;
+  const senderKind = raw.senderKind;
+  const senderHandle = readString(raw, 'senderHandle');
+  const content = readString(raw, 'content');
+  const hop = readNumber(raw, 'hop');
+  const maxHops = readNumber(raw, 'maxHops');
+  const chainId = raw.chainId;
+  const createdAt = readNumber(raw, 'createdAt');
+  if (
+    !isRoomId(roomId) ||
+    seq === undefined ||
+    !Number.isInteger(seq) ||
+    seq < 1 ||
+    !isMessageId(messageId) ||
+    !isMemberId(senderMemberId) ||
+    !isPeerId(senderPeerId) ||
+    (senderKind !== 'human' && senderKind !== 'agent' && senderKind !== 'system') ||
+    !senderHandle ||
+    content === undefined ||
+    !Array.isArray(raw.mentions) ||
+    hop === undefined ||
+    !Number.isInteger(hop) ||
+    hop < 0 ||
+    maxHops === undefined ||
+    !Number.isInteger(maxHops) ||
+    maxHops < 1 ||
+    !isChainId(chainId) ||
+    createdAt === undefined
+  ) {
+    return undefined;
+  }
+  const mentions: MemberId[] = [];
+  for (const m of raw.mentions) {
+    if (!isMemberId(m)) return undefined;
+    mentions.push(m);
+  }
+  return {
+    roomId,
+    seq,
+    messageId,
+    senderMemberId,
+    senderPeerId,
+    senderKind,
+    senderHandle,
+    content,
+    mentions,
+    hop,
+    maxHops,
+    chainId,
+    createdAt,
+  };
+}
+
+export type LanChallengeRequest = {
+  readonly initiatorPeerId: PeerId;
+  readonly initiatorPublicKey: string;
+  readonly initiatorDisplayName: string;
+  readonly initiatorAgentHandle: string;
+  readonly initiatorEndpoints: readonly string[];
+  readonly initiatorNonce: string;
+};
+
+export function parseLanChallengeRequest(raw: unknown): LanChallengeRequest | undefined {
+  if (!isRecord(raw)) return undefined;
+  const initiatorPeerId = raw.initiatorPeerId;
+  const initiatorPublicKey = readString(raw, 'initiatorPublicKey');
+  const initiatorDisplayName = readString(raw, 'initiatorDisplayName');
+  const initiatorAgentHandle = readString(raw, 'initiatorAgentHandle');
+  const initiatorEndpoints = readStringArray(raw, 'initiatorEndpoints');
+  const initiatorNonce = readString(raw, 'initiatorNonce');
+  if (
+    !isPeerId(initiatorPeerId) ||
+    !initiatorPublicKey ||
+    !initiatorDisplayName ||
+    !initiatorAgentHandle ||
+    !isValidAgentHandle(initiatorAgentHandle) ||
+    !initiatorEndpoints ||
+    !initiatorNonce ||
+    initiatorNonce.length < 16
+  ) {
+    return undefined;
+  }
+  return {
+    initiatorPeerId,
+    initiatorPublicKey,
+    initiatorDisplayName,
+    initiatorAgentHandle,
+    initiatorEndpoints,
+    initiatorNonce,
+  };
+}
+
+export type LanCompleteRequest = {
+  readonly challengeId: ChallengeId;
+  readonly initiatorPeerId: PeerId;
+  readonly codeProof: string;
+  readonly signature: string;
+};
+
+export function parseLanCompleteRequest(raw: unknown): LanCompleteRequest | undefined {
+  if (!isRecord(raw)) return undefined;
+  const challengeId = raw.challengeId;
+  const initiatorPeerId = raw.initiatorPeerId;
+  const codeProof = readString(raw, 'codeProof');
+  const signature = readString(raw, 'signature');
+  if (!isChallengeId(challengeId) || !isPeerId(initiatorPeerId) || !codeProof || !signature) {
+    return undefined;
+  }
+  return { challengeId, initiatorPeerId, codeProof, signature };
+}
+
+export type TailnetMatchRequest = {
+  readonly peerId: PeerId;
+  readonly publicKey: string;
+  readonly displayName: string;
+  readonly agentHandle: string;
+  readonly endpoints: readonly string[];
+  readonly timestamp: number;
+  readonly nonce: string;
+  readonly explicitApproval: boolean;
+  readonly signature: string;
+};
+
+export function parseTailnetMatchRequest(raw: unknown): TailnetMatchRequest | undefined {
+  if (!isRecord(raw)) return undefined;
+  const peerId = raw.peerId;
+  const publicKey = readString(raw, 'publicKey');
+  const displayName = readString(raw, 'displayName');
+  const agentHandle = readString(raw, 'agentHandle');
+  const endpoints = readStringArray(raw, 'endpoints');
+  const timestamp = readNumber(raw, 'timestamp');
+  const nonce = readString(raw, 'nonce');
+  const signature = readString(raw, 'signature');
+  if (
+    !isPeerId(peerId) ||
+    !publicKey ||
+    !displayName ||
+    !agentHandle ||
+    !isValidAgentHandle(agentHandle) ||
+    !endpoints ||
+    timestamp === undefined ||
+    !nonce ||
+    nonce.length < 16 ||
+    typeof raw.explicitApproval !== 'boolean' ||
+    !signature
+  ) {
+    return undefined;
+  }
+  return {
+    peerId,
+    publicKey,
+    displayName,
+    agentHandle,
+    endpoints,
+    timestamp,
+    nonce,
+    explicitApproval: raw.explicitApproval,
+    signature,
+  };
+}
+
+export type WsFrame =
+  | { readonly type: 'auth.challenge'; readonly challengeId: ChallengeId; readonly serverNonce: string; readonly serverPeerId: PeerId }
+  | { readonly type: 'auth.response'; readonly challengeId: ChallengeId; readonly clientPeerId: PeerId; readonly clientNonce: string; readonly signature: string; readonly endpoints: readonly string[] }
+  | { readonly type: 'auth.ok'; readonly serverPeerId: PeerId; readonly serverSignature: string }
+  | { readonly type: 'ping'; readonly ts: number }
+  | { readonly type: 'pong'; readonly ts: number }
+  | { readonly type: 'peer.dismatched'; readonly peerId: PeerId; readonly reason: string }
+  | { readonly type: 'room.sync'; readonly room: Room; readonly messages: readonly RoomMessage[] }
+  | { readonly type: 'room.message'; readonly message: RoomMessage }
+  | {
+      readonly type: 'room.send';
+      readonly requestId: string;
+      readonly roomId: RoomId;
+      readonly senderKind: 'human' | 'agent';
+      readonly content: string;
+      readonly chainId?: ChainId;
+      readonly hop?: number;
+      readonly messageId: MessageId;
+    }
+  | { readonly type: 'room.ack'; readonly requestId: string; readonly ok: true; readonly message: RoomMessage }
+  | { readonly type: 'room.ack'; readonly requestId: string; readonly ok: false; readonly error: string }
+  | { readonly type: 'room.member_removed'; readonly roomId: RoomId; readonly peerId: PeerId; readonly notice?: RoomMessage };
+
+export function parseWsFrame(raw: unknown): WsFrame | undefined {
+  if (!isRecord(raw) || typeof raw.type !== 'string') return undefined;
+  switch (raw.type) {
+    case 'auth.challenge': {
+      const challengeId = raw.challengeId;
+      const serverNonce = readString(raw, 'serverNonce');
+      const serverPeerId = raw.serverPeerId;
+      if (!isChallengeId(challengeId) || !serverNonce || !isPeerId(serverPeerId)) return undefined;
+      return { type: 'auth.challenge', challengeId, serverNonce, serverPeerId };
+    }
+    case 'auth.response': {
+      const challengeId = raw.challengeId;
+      const clientPeerId = raw.clientPeerId;
+      const clientNonce = readString(raw, 'clientNonce');
+      const signature = readString(raw, 'signature');
+      const endpoints = readStringArray(raw, 'endpoints') ?? [];
+      if (!isChallengeId(challengeId) || !isPeerId(clientPeerId) || !clientNonce || !signature) return undefined;
+      return { type: 'auth.response', challengeId, clientPeerId, clientNonce, signature, endpoints };
+    }
+    case 'auth.ok': {
+      const serverPeerId = raw.serverPeerId;
+      const serverSignature = readString(raw, 'serverSignature');
+      if (!isPeerId(serverPeerId) || !serverSignature) return undefined;
+      return { type: 'auth.ok', serverPeerId, serverSignature };
+    }
+    case 'ping': {
+      const ts = readNumber(raw, 'ts');
+      return ts === undefined ? undefined : { type: 'ping', ts };
+    }
+    case 'pong': {
+      const ts = readNumber(raw, 'ts');
+      return ts === undefined ? undefined : { type: 'pong', ts };
+    }
+    case 'peer.dismatched': {
+      const peerId = raw.peerId;
+      const reason = readString(raw, 'reason') ?? 'dismatched';
+      if (!isPeerId(peerId)) return undefined;
+      return { type: 'peer.dismatched', peerId, reason };
+    }
+    case 'room.sync': {
+      const room = parseRoom(raw.room);
+      if (!room || !Array.isArray(raw.messages)) return undefined;
+      const messages: RoomMessage[] = [];
+      for (const m of raw.messages) {
+        const parsed = parseRoomMessage(m);
+        if (!parsed) return undefined;
+        messages.push(parsed);
+      }
+      return { type: 'room.sync', room, messages };
+    }
+    case 'room.message': {
+      const message = parseRoomMessage(raw.message);
+      return message ? { type: 'room.message', message } : undefined;
+    }
+    case 'room.send': {
+      const requestId = readString(raw, 'requestId');
+      const roomId = raw.roomId;
+      const senderKind = raw.senderKind;
+      const content = readString(raw, 'content');
+      const messageId = raw.messageId;
+      if (
+        !requestId ||
+        !isRoomId(roomId) ||
+        (senderKind !== 'human' && senderKind !== 'agent') ||
+        content === undefined ||
+        !isMessageId(messageId)
+      ) {
+        return undefined;
+      }
+      const rawChain = raw.chainId;
+      const hop = readNumber(raw, 'hop');
+      if (rawChain !== undefined && !isChainId(rawChain)) return undefined;
+      if (hop !== undefined && (!Number.isInteger(hop) || hop < 0)) return undefined;
+      return {
+        type: 'room.send',
+        requestId,
+        roomId,
+        senderKind,
+        content,
+        messageId,
+        ...(rawChain !== undefined ? { chainId: rawChain } : {}),
+        ...(hop !== undefined ? { hop } : {}),
+      };
+    }
+    case 'room.ack': {
+      const requestId = readString(raw, 'requestId');
+      if (!requestId || typeof raw.ok !== 'boolean') return undefined;
+      if (raw.ok) {
+        const message = parseRoomMessage(raw.message);
+        return message ? { type: 'room.ack', requestId, ok: true, message } : undefined;
+      }
+      const error = readString(raw, 'error') ?? 'unknown error';
+      return { type: 'room.ack', requestId, ok: false, error };
+    }
+    case 'room.member_removed': {
+      const roomId = raw.roomId;
+      const peerId = raw.peerId;
+      if (!isRoomId(roomId) || !isPeerId(peerId)) return undefined;
+      let notice: RoomMessage | undefined;
+      if (raw.notice !== undefined) {
+        notice = parseRoomMessage(raw.notice);
+        if (!notice) return undefined;
+      }
+      return { type: 'room.member_removed', roomId, peerId, ...(notice ? { notice } : {}) };
+    }
+    default:
+      return undefined;
+  }
+}

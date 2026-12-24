@@ -1,0 +1,112 @@
+import { Context, Service } from '@deepseek-ai/cordis';
+import { dshHomePath } from '@deepseek-ai/dsh-home-paths';
+import Schema from '@deepseek-ai/schemastery';
+import { TailAgentNode, type Logger } from '@tailagent/core';
+import { registerTailAgentTools } from './tools.ts';
+import { DshAgentWakeBridge } from './wake.ts';
+import { mountTailAgentWebUi } from './web-ui.ts';
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    tailagent: TailAgentService;
+  }
+}
+
+export const name = 'tailagent';
+
+export interface Config {
+  dataDir?: string;
+  displayName?: string;
+  agentHandle?: string;
+  peerHost: string;
+  peerPort: number;
+  enableMdns: boolean;
+  enableTailnet: boolean;
+  tailnetAutoMatchSameAccount: boolean;
+  defaultMaxHops: number;
+  pairingCodeTtlMs: number;
+  uiPath: string;
+  wakeTimeoutMs: number;
+  tailscaleBin?: string;
+}
+
+export const Config: Schema<Config> = Schema.object({
+  dataDir: Schema.string().description('Data directory for Ed25519 identity and SQLite room storage (defaults to $DSH_HOME/tailagent).'),
+  displayName: Schema.string().description('Human-readable display name advertised to peers.'),
+  agentHandle: Schema.string().description('Agent @mention handle (lowercase letters, numbers, -, _).'),
+  peerHost: Schema.string().default('0.0.0.0').description('Bind address for the dedicated authenticated peer port.'),
+  peerPort: Schema.number().default(7420).description('TCP port for peer pairing and WebSocket messaging (0 = OS-assigned).'),
+  enableMdns: Schema.boolean().default(true).description('Enable pure-JS mDNS discovery (_tailagent._tcp.local).'),
+  enableTailnet: Schema.boolean().default(true).description('Enable Tailnet peer discovery and WhoIs verification.'),
+  tailnetAutoMatchSameAccount: Schema.boolean().default(false).description('Automatically match non-tombstoned same-account Tailnet peers.'),
+  defaultMaxHops: Schema.number().default(6).description('Default A2A hop circuit-breaker limit for new rooms.'),
+  pairingCodeTtlMs: Schema.number().default(60_000).description('TTL for single-use 6-digit LAN pairing codes.'),
+  uiPath: Schema.string().default('/tailagent').description('Path mounted on the dsh local web server.'),
+  wakeTimeoutMs: Schema.number().default(120_000).description('Maximum wait time for an in-process agent turn.'),
+  tailscaleBin: Schema.string().description('Optional explicit path to the tailscale CLI binary.'),
+});
+
+function createCordisLogger(ctx: Context): Logger {
+  const logger = ctx.logger('tailagent');
+  return {
+    debug: (msg, meta) => logger.debug(meta ? `${msg} ${JSON.stringify(meta)}` : msg),
+    info: (msg, meta) => logger.info(meta ? `${msg} ${JSON.stringify(meta)}` : msg),
+    warn: (msg, meta) => logger.warn(meta ? `${msg} ${JSON.stringify(meta)}` : msg),
+    error: (msg, meta) => logger.error(meta ? `${msg} ${JSON.stringify(meta)}` : msg),
+  };
+}
+
+export class TailAgentService extends Service {
+  static Config = Config;
+
+  readonly node: TailAgentNode;
+  private readonly pluginConfig: Config;
+
+  constructor(ctx: Context, config: Config) {
+    super(ctx, 'tailagent');
+    this.pluginConfig = config;
+    const dataDir = config.dataDir?.trim() || dshHomePath('tailagent');
+
+    this.node = new TailAgentNode({
+      dataDir,
+      ...(config.displayName?.trim() ? { displayName: config.displayName.trim() } : {}),
+      ...(config.agentHandle?.trim() ? { agentHandle: config.agentHandle.trim() } : {}),
+      peerHost: config.peerHost,
+      peerPort: config.peerPort,
+      enableMdns: config.enableMdns,
+      enableTailnet: config.enableTailnet,
+      tailnetAutoMatchSameAccount: config.tailnetAutoMatchSameAccount,
+      defaultMaxHops: config.defaultMaxHops,
+      pairingCodeTtlMs: config.pairingCodeTtlMs,
+      ...(config.tailscaleBin?.trim() ? { tailscaleBin: config.tailscaleBin.trim() } : {}),
+      logger: createCordisLogger(ctx),
+    });
+  }
+
+  protected async [Service.init](): Promise<void> {
+    await this.node.start();
+
+    this.ctx.effect(() => async () => {
+      await this.node.stop();
+    }, 'tailagent: core node lifecycle');
+
+    this.ctx.inject(['tools'], (toolsCtx) => {
+      toolsCtx.effect(() => registerTailAgentTools(toolsCtx, this.node), 'tailagent: agent tools');
+    });
+
+    this.ctx.inject(['webServer'], (webCtx) => {
+      webCtx.effect(() => mountTailAgentWebUi(webCtx, this.node, this.pluginConfig.uiPath), 'tailagent: web UI');
+    });
+
+    this.ctx.inject(['agents', 'sessions'], (agentCtx) => {
+      const bridge = new DshAgentWakeBridge(agentCtx, this.node, this.pluginConfig.wakeTimeoutMs);
+      this.node.setAgentWakeHandler((req) => bridge.handleWake(req));
+      agentCtx.effect(() => async () => {
+        this.node.setAgentWakeHandler(null);
+        await bridge.dispose();
+      }, 'tailagent: agent wake bridge');
+    });
+  }
+}
+
+export default TailAgentService;
