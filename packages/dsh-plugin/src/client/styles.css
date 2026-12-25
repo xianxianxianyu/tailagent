@@ -1,4 +1,4 @@
-/* TailAgent v0.2.2 — Discord-style 3-column chatroom built natively on dsh --dsw-* tokens. */
+/* TailAgent v0.3.0 — Discord-style 3-column chatroom built natively on dsh --dsw-* tokens. */
 
 .ta-shell {
   container-type: inline-size;
@@ -1262,6 +1262,245 @@
 
 .ta-backdrop {
   display: none;
+}
+
+/* v0.3.0: LAN Stealth, Room-Scoped Invites, Knock-to-Join, Guest Sandbox & @agent Guardrails */
+.ta-join-lan-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 8px;
+  margin-bottom: 2px;
+  border: 1px dashed var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 100ms ease, color 100ms ease, border-color 100ms ease;
+}
+
+.ta-join-lan-btn:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+  border-color: var(--dsw-alias-state-business-primary);
+}
+
+.ta-room-pending-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--dsw-alias-state-business-primary);
+  flex: none;
+}
+
+.ta-policy-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 100ms ease, color 100ms ease, border-color 100ms ease;
+}
+
+.ta-policy-pill:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.ta-policy-pill.ta-policy-h2h_only {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 42%, transparent);
+  color: var(--dsw-alias-state-success-primary);
+}
+
+.ta-policy-pill.ta-policy-approve_on_mention {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, transparent);
+  color: var(--dsw-alias-state-warn-label);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-tertiary) 45%, transparent);
+}
+
+.ta-policy-pill.ta-policy-open_a2a {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 45%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.ta-invite-banner,
+.ta-action-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 16px;
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+  font-size: 12px;
+  flex: none;
+}
+
+.ta-invite-banner {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-tertiary) 35%, transparent);
+  color: var(--dsw-alias-label-primary);
+}
+
+.ta-action-banner {
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-tertiary) 55%, transparent);
+  color: var(--dsw-alias-state-warn-label);
+}
+
+.ta-action-banner.ta-approval {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-tertiary) 55%, transparent);
+  color: var(--dsw-alias-label-primary);
+}
+
+.ta-invite-banner-text,
+.ta-action-banner-text {
+  min-width: 0;
+  flex: 1 1 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+
+.ta-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.ta-invite-config-grid,
+.ta-invite-active-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ta-form-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.ta-seg-row {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-layer-2);
+}
+
+.ta-seg-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: var(--dsw-radius-xs);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ta-seg-btn.ta-active {
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+}
+
+.ta-invite-link-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.ta-share-link-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-layer-1);
+  min-width: 0;
+}
+
+.ta-share-link-chip code {
+  font-family: var(--ds-font-family-code);
+  font-size: 12px;
+  color: var(--dsw-alias-label-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ta-qr-wrap {
+  flex: none;
+  padding: 6px;
+  border-radius: var(--dsw-radius-sm);
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ta-qr-svg {
+  display: block;
+}
+
+.ta-knock-waiting {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 16px;
+  border-radius: var(--dsw-radius-md);
+  border: 1px dashed var(--dsw-alias-state-business-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-tertiary) 35%, transparent);
+  text-align: center;
+}
+
+.ta-discovered-invite-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--dsw-radius-xs);
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ta-discovered-invite-row:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.ta-discovered-invite-row.ta-selected {
+  border-color: var(--dsw-alias-state-business-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-tertiary) 45%, transparent);
 }
 
 /* Narrow-pane responsiveness via CSS container queries */

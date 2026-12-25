@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { listLocalLanIpv4s, MdnsDiscovery } from './discovery/mdns.ts';
 import { SystemTailscaleClient, TailnetDiscovery, type TailscaleClient } from './discovery/tailscale.ts';
@@ -9,31 +9,47 @@ import {
   type LocalIdentity,
 } from './identity.ts';
 import {
+  buildKnockStatusPayload,
   buildLanBindingMaterial,
+  buildRoomInviteBindingMaterial,
   buildTailnetMatchPayload,
   computeLanCodeProof,
   computeLanHostProof,
+  computeRoomInviteCodeProof,
+  computeRoomInviteHostProof,
   PairingManager,
 } from './pairing.ts';
-import { parsePublicNodeInfo } from './protocol.ts';
+import { parsePublicNodeInfo, parseStealthHelloInfo, type WsPromotedHostPeer } from './protocol.ts';
 import { RoomEngine } from './rooms.ts';
 import { RoomRouter } from './router.ts';
 import { TailAgentStorage } from './storage.ts';
 import { PeerTransport } from './transport.ts';
 import {
   formatEndpoint,
-  isPeerId,
   isChallengeId,
+  isInviteId,
+  isKnockId,
+  isPeerId,
   isRecord,
+  isRoomId,
   isTaggedTailscaleLogin,
   isValidAgentHandle,
   noopLogger,
   normalizeTailscaleLogin,
   parseEndpoint,
+  parseKnockId,
+  parseLanJoinInput,
+  sanitizePublicAlias,
   TailAgentError,
+  type AgentWakeApprovalRecord,
   type AgentWakeHandler,
+  type ApprovalId,
   type ChainId,
+  type DiscoveredLanInvite,
   type DiscoveredPeer,
+  type GuestAgentPolicy,
+  type InviteId,
+  type KnockId,
   type Logger,
   type MatchedPeer,
   type PairingCodeRecord,
@@ -41,8 +57,13 @@ import {
   type PendingMatchRequest,
   type PublicNodeInfo,
   type Room,
+  type RoomGrantRecord,
   type RoomId,
+  type RoomInviteRecord,
+  type RoomKnockRecord,
+  type RoomKnockStatus,
   type RoomMessage,
+  type StealthHelloInfo,
   type TailAgentEvent,
   type TailAgentNodeConfig,
   type TailAgentStateSnapshot,
@@ -52,6 +73,13 @@ import {
 export interface ExtendedTailAgentNodeConfig extends TailAgentNodeConfig {
   readonly tailscaleClient?: TailscaleClient;
 }
+
+export type JoinLanRoomResult =
+  | { readonly status: 'admitted'; readonly roomId: RoomId; readonly roomName: string; readonly hostAlias: string }
+  | { readonly status: 'pending_knock'; readonly knockId: KnockId; readonly roomAlias: string; readonly hostAlias: string };
+
+const KNOCK_TTL_MS = 5 * 60_000;
+const KNOCK_TIMESTAMP_WINDOW_MS = 60_000;
 
 export class TailAgentNode {
   private readonly config: ExtendedTailAgentNodeConfig;
@@ -69,6 +97,9 @@ export class TailAgentNode {
   private readonly subscribers = new Set<(event: TailAgentEvent) => void>();
   private readonly tailnetAutoMatchSameAccount: boolean;
   private readonly pluginVersion?: string;
+  private readonly knockWaiters = new Map<KnockId, Set<() => void>>();
+  private readonly activeKnockPollers = new Map<KnockId, AbortController>();
+  private inviteExpiryTimer: NodeJS.Timeout | null = null;
   private started = false;
   private stopped = false;
 
@@ -117,7 +148,15 @@ export class TailAgentNode {
       logger: this.logger,
       now: this.now,
       handlers: {
-        getSelfInfo: () => this.getSelfInfo(),
+        onHello: async (remoteIp, remotePort) => {
+          if (this.config.enableTailnet !== false) {
+            const whoIs = await this.tailscaleClient.whoIs(remoteIp, remotePort);
+            if (whoIs) {
+              return this.getSelfInfo();
+            }
+          }
+          return this.getStealthHelloInfo();
+        },
         onLanChallenge: (req) => this.pairing.issueLanChallenge(req),
         onLanComplete: (req, fallbackEndpoint) => {
           const result = this.pairing.completeLanChallenge({ ...req, fallbackEndpoint });
@@ -135,6 +174,138 @@ export class TailAgentNode {
             hostProof: result.hostProof,
             hostSignature: result.hostSignature,
           };
+        },
+        onRoomInviteChallenge: (req) => this.pairing.issueRoomInviteChallenge(req),
+        onRoomInviteComplete: (req, fallbackEndpoint) => {
+          let result;
+          try {
+            result = this.pairing.completeRoomInviteChallenge({ ...req, fallbackEndpoint });
+          } catch (err) {
+            if (err instanceof TailAgentError && err.code === 'INVALID_INVITE_CODE') {
+              this.syncMdnsInviteAdvertising();
+              this.emitInvitesUpdated();
+            }
+            throw err;
+          }
+          const { invite, room, binding, hostProof, hostSignature } = result;
+          if (!invite.requireKnock) {
+            this.storage.incrementRoomInviteUsed(invite.inviteId);
+            const updatedRoom = this.rooms.admitRoomGuest({
+              roomId: room.roomId,
+              invite,
+              guestPeerId: result.guestPeerId,
+              guestPublicKey: result.guestPublicKey,
+              guestDisplayName: result.guestDisplayName,
+              guestAgentHandle: result.guestAgentHandle,
+              guestEndpoints: result.guestEndpoints,
+            });
+            this.syncMdnsInviteAdvertising();
+            this.emitInvitesUpdated();
+            return {
+              status: 'admitted',
+              roomId: updatedRoom.roomId,
+              roomName: invite.roomAlias,
+              hostAlias: invite.hostAlias,
+              hostAgentHandle: this.identity.agentHandle,
+              hostProof,
+              hostSignature,
+            };
+          }
+
+          const nowMs = this.now();
+          const knockId = parseKnockId(`knk_${randomBytes(12).toString('base64url')}`);
+          const storedKnock = this.storage.insertRoomKnock({
+            knockId,
+            roomId: room.roomId,
+            inviteId: invite.inviteId,
+            guestPeerId: result.guestPeerId,
+            guestPublicKey: result.guestPublicKey,
+            guestDisplayName: result.guestDisplayName,
+            guestAgentHandle: result.guestAgentHandle,
+            guestEndpoints: result.guestEndpoints,
+            bindingMaterial: binding,
+            hostProof,
+            createdAt: nowMs,
+            expiresAt: Math.min(invite.expiresAt, nowMs + KNOCK_TTL_MS),
+          });
+          const { bindingMaterial: _bm, hostProof: _hp, ...pubKnock } = storedKnock;
+          this.emit({ type: 'room.knock', knock: pubKnock });
+          return {
+            status: 'pending_knock',
+            knockId,
+            roomAlias: invite.roomAlias,
+            hostAlias: invite.hostAlias,
+            hostProof,
+            hostSignature,
+          };
+        },
+        onRoomKnockStatus: async (req) => {
+          const knock = this.storage.getRoomKnock(req.knockId);
+          if (!knock) {
+            throw new TailAgentError('KNOCK_NOT_FOUND', 'Knock request not found', 404);
+          }
+          if (knock.guestPeerId !== req.guestPeerId) {
+            throw new TailAgentError('PEER_ID_MISMATCH', 'Knock belongs to another guest', 403);
+          }
+          const nowMs = this.now();
+          if (Math.abs(nowMs - req.timestamp) > KNOCK_TIMESTAMP_WINDOW_MS) {
+            throw new TailAgentError('TIMESTAMP_OUT_OF_WINDOW', 'Knock status timestamp expired', 403);
+          }
+          const payload = buildKnockStatusPayload({
+            knockId: req.knockId,
+            guestPeerId: req.guestPeerId,
+            timestamp: req.timestamp,
+          });
+          if (!verifyEd25519Signature(knock.guestPublicKey, payload, req.signature)) {
+            throw new TailAgentError('INVALID_SIGNATURE', 'Invalid knock status signature', 403);
+          }
+
+          let current = knock;
+          if (current.status === 'pending' && current.expiresAt <= this.now()) {
+            current = this.storage.updateRoomKnockStatus(current.knockId, 'expired', this.now()) ?? current;
+          }
+          if (current.status === 'pending' && req.waitMs && req.waitMs > 0) {
+            const waitDuration = Math.min(req.waitMs, Math.max(0, current.expiresAt - this.now()), 25_000);
+            if (waitDuration > 0) {
+              await new Promise<void>((resolve) => {
+                const done = () => {
+                  clearTimeout(timer);
+                  const set = this.knockWaiters.get(req.knockId);
+                  set?.delete(done);
+                  if (set && set.size === 0) this.knockWaiters.delete(req.knockId);
+                  resolve();
+                };
+                const timer = setTimeout(done, waitDuration);
+                timer.unref();
+                let set = this.knockWaiters.get(req.knockId);
+                if (!set) {
+                  set = new Set();
+                  this.knockWaiters.set(req.knockId, set);
+                }
+                set.add(done);
+              });
+              current = this.storage.getRoomKnock(req.knockId) ?? current;
+              if (current.status === 'pending' && current.expiresAt <= this.now()) {
+                current = this.storage.updateRoomKnockStatus(current.knockId, 'expired', this.now()) ?? current;
+              }
+            }
+          }
+
+          if (current.status === 'approved') {
+            const invite = this.storage.getRoomInvite(current.inviteId);
+            const roomName = invite?.roomAlias ?? current.roomName;
+            const hostAlias = invite?.hostAlias ?? sanitizePublicAlias(this.identity.displayName, 'Host');
+            const approvalSig = this.identity.sign(`${current.bindingMaterial}:approved:${current.roomId}`);
+            return {
+              status: 'approved',
+              roomId: current.roomId,
+              roomName,
+              hostAlias,
+              hostAgentHandle: this.identity.agentHandle,
+              approvalSignature: approvalSig,
+            };
+          }
+          return { status: current.status };
         },
         onTailnetMatch: async (req, remoteIp, remotePort) => {
           const whoIs = await this.tailscaleClient.whoIs(remoteIp, remotePort);
@@ -160,19 +331,36 @@ export class TailAgentNode {
             host: this.getSelfInfo(),
           };
         },
-        onWsAuthenticated: (peerId) => {
-          this.emit({ type: 'peer.connection', peerId, connected: true });
-          this.rooms.syncRoomsToPeer(peerId);
-        },
-        onWsDisconnected: (peerId) => {
-          this.emit({ type: 'peer.connection', peerId, connected: false });
-        },
-        onWsFrame: (peerId, frame) => {
-          if (frame.type === 'peer.dismatched') {
-            this.handleRemoteDismatched(peerId, frame.reason);
+        onWsAuthenticated: (auth) => {
+          if (auth.kind === 'room-guest') {
+            if (this.storage.getActiveRoomGrant(auth.scopedRoomId, auth.peerId, 'guest')) {
+              this.rooms.syncRoomToGuest(auth.scopedRoomId, auth.peerId);
+            }
             return;
           }
-          this.rooms.handleIncomingFrame(peerId, frame);
+          this.emit({ type: 'peer.connection', peerId: auth.peerId, connected: true });
+          this.rooms.syncRoomsToPeer(auth.peerId);
+        },
+        onWsDisconnected: (auth) => {
+          if (auth.kind === 'room-guest') {
+            if (!this.storage.getActiveRoomGrant(auth.scopedRoomId, auth.peerId, 'host')) {
+              this.emit({
+                type: 'room.guest_revoked',
+                roomId: auth.scopedRoomId,
+                peerId: auth.peerId,
+                reason: 'disconnected-revoked',
+              });
+            }
+            return;
+          }
+          this.emit({ type: 'peer.connection', peerId: auth.peerId, connected: false });
+        },
+        onWsFrame: (auth, frame) => {
+          if (auth.kind === 'trusted' && frame.type === 'peer.dismatched') {
+            this.handleRemoteDismatched(auth.peerId, frame.reason);
+            return;
+          }
+          this.rooms.handleIncomingFrame(auth, frame);
         },
       },
     });
@@ -202,6 +390,24 @@ export class TailAgentNode {
         onRoomMessage: (message) => this.emit({ type: 'room.message', message }),
         onCircuitBreaker: (roomId, chainId, hop, maxHops) =>
           this.emit({ type: 'room.circuit_breaker', roomId, chainId, hop, maxHops }),
+        onAgentApprovalCreated: (approval) =>
+          this.emit({ type: 'room.agent_approval', approval }),
+        onAgentApprovalResolved: (approvalId, roomId, status) =>
+          this.emit({ type: 'room.agent_approval_resolved', approvalId, roomId, status }),
+        onRoomGuestRevoked: (roomId, peerId, reason) =>
+          this.emit({ type: 'room.guest_revoked', roomId, peerId, reason }),
+        onGuestPromotedByHost: (_roomId, hostPeer: WsPromotedHostPeer) => {
+          const peer = this.pairing.pinMatchedPeer({
+            peerId: hostPeer.peerId,
+            publicKey: hostPeer.publicKey,
+            displayName: hostPeer.displayName,
+            agentHandle: isValidAgentHandle(hostPeer.agentHandle) ? hostPeer.agentHandle : 'agent',
+            trustSource: 'lan-code',
+            endpoints: hostPeer.endpoints,
+          });
+          this.emit({ type: 'peer.matched', peer });
+          this.transport.connectToPeer(peer.peerId);
+        },
       },
     });
 
@@ -237,6 +443,9 @@ export class TailAgentNode {
           onUpdate: () => {
             this.emit({ type: 'discovery.updated', discovered: this.listDiscoveredPeers() });
           },
+          onInviteUpdate: (invites) => {
+            this.emit({ type: 'lan_invites.discovered', invites });
+          },
         });
   }
 
@@ -264,6 +473,65 @@ export class TailAgentNode {
       }
     }
     return [...new Set(hosts.map((host) => formatEndpoint(host, port)))];
+  }
+
+  getLocalLanShareHost(): string {
+    if (this.config.advertisedHosts && this.config.advertisedHosts.length > 0) {
+      return this.config.advertisedHosts[0]!;
+    }
+    if (this.config.peerHost && this.config.peerHost !== '0.0.0.0' && this.config.peerHost !== '::') {
+      return this.config.peerHost;
+    }
+    const lanIps = listLocalLanIpv4s();
+    if (lanIps.length > 0) return lanIps[0]!;
+    return '127.0.0.1';
+  }
+
+  getStealthHelloInfo(): StealthHelloInfo {
+    const active = this.listActiveRoomInvites();
+    return {
+      protocolVersion: 1,
+      ...(this.pluginVersion ? { pluginVersion: this.pluginVersion } : {}),
+      lanInviteOpen: active.length > 0,
+      ...(active.length > 0
+        ? {
+            invites: active.map((inv) => ({
+              inviteId: inv.inviteId,
+              roomAlias: inv.roomAlias,
+              hostAlias: inv.hostAlias,
+              expiresAt: inv.expiresAt,
+              fingerprint: createHash('sha256').update(inv.inviteId).digest('hex').slice(0, 12),
+            })),
+          }
+        : {}),
+    };
+  }
+
+  isMdnsAdvertising(): boolean {
+    return this.mdnsDiscovery?.isAdvertising() ?? false;
+  }
+
+  listActiveRoomInvites(): RoomInviteRecord[] {
+    return this.storage.listRoomInvites({ activeOnly: true, nowMs: this.now() });
+  }
+
+  listDiscoveredLanInvites(): DiscoveredLanInvite[] {
+    return this.mdnsDiscovery?.getDiscoveredInvites() ?? [];
+  }
+
+  listPendingRoomKnocks(roomId?: RoomId): RoomKnockRecord[] {
+    return this.storage.listPendingRoomKnocks(roomId, this.now());
+  }
+
+  listPendingAgentWakeApprovals(roomId?: RoomId): AgentWakeApprovalRecord[] {
+    return this.storage.listPendingAgentWakeApprovals(roomId);
+  }
+
+  listRoomGrants(): RoomGrantRecord[] {
+    return this.storage.listRoomGrants({ activeOnly: true }).map((grant) => ({
+      ...grant,
+      connected: this.transport.isRoomGuestConnected(grant.roomId, grant.peerId),
+    }));
   }
 
   getSelfInfo(): PublicNodeInfo {
@@ -378,7 +646,9 @@ export class TailAgentNode {
     for (const room of this.rooms.normalizeAllRooms()) {
       this.emit({ type: 'room.updated', room });
     }
+    this.syncMdnsInviteAdvertising();
     this.transport.connectAllMatchedPeers();
+    this.transport.connectAllRoomHostGrants();
     this.started = true;
     this.logger.info('TailAgent node started', {
       peerId: this.identity.peerId,
@@ -390,6 +660,18 @@ export class TailAgentNode {
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    if (this.inviteExpiryTimer) {
+      clearTimeout(this.inviteExpiryTimer);
+      this.inviteExpiryTimer = null;
+    }
+    for (const ac of this.activeKnockPollers.values()) {
+      ac.abort();
+    }
+    this.activeKnockPollers.clear();
+    for (const waiters of this.knockWaiters.values()) {
+      for (const resolve of [...waiters]) resolve();
+    }
+    this.knockWaiters.clear();
     this.router.stop();
     this.rooms.stop();
     await Promise.all([
@@ -407,6 +689,7 @@ export class TailAgentNode {
       backendState: 'disabled',
       peers: [],
     };
+    const roomInvites = this.listActiveRoomInvites();
     return {
       self: this.getSelfInfo(),
       tailnet: {
@@ -415,11 +698,17 @@ export class TailAgentNode {
         ...(tsStatus.error ? { error: tsStatus.error } : {}),
         autoMatchSameAccount: this.tailnetAutoMatchSameAccount,
       },
+      lanStealth: roomInvites.length === 0,
       discovered: this.listDiscoveredPeers(),
       pendingMatches: this.listPendingMatches(),
       peers: this.listMatchedPeers(),
       tombstones: this.storage.listTombstones(),
       activeCodes: this.pairing.listActiveCodes(),
+      roomInvites,
+      discoveredLanInvites: this.listDiscoveredLanInvites(),
+      pendingKnocks: this.listPendingRoomKnocks(),
+      pendingAgentApprovals: this.listPendingAgentWakeApprovals(),
+      roomGuests: this.listRoomGrants(),
       rooms: this.rooms.listRooms(),
     };
   }
@@ -561,12 +850,14 @@ export class TailAgentNode {
     if (!helloRes.ok) {
       throw new TailAgentError('PEER_UNREACHABLE', `Failed to fetch peer hello from ${input.endpoint}`, 502);
     }
-    const hello = parsePublicNodeInfo(await helloRes.json());
-    if (!hello) {
+    const helloRaw: unknown = await helloRes.json();
+    const hello = parsePublicNodeInfo(helloRaw);
+    const stealthHello = !hello ? parseStealthHelloInfo(helloRaw) : undefined;
+    if (!hello && !stealthHello) {
       throw new TailAgentError('INVALID_PEER_RESPONSE', 'Invalid hello payload from peer', 502);
     }
 
-    if (explicitApproval) {
+    if (explicitApproval && hello) {
       this.pairing.recordLocalTailnetIntent(hello.peerId);
       if (hello.tailscale?.nodeId) {
         this.pairing.recordLocalTailnetIntent(hello.tailscale.nodeId);
@@ -610,6 +901,9 @@ export class TailAgentNode {
     }
 
     const remoteHost = parsePublicNodeInfo(body.host) ?? hello;
+    if (!remoteHost) {
+      throw new TailAgentError('INVALID_PEER_RESPONSE', 'Missing remote Tailnet host metadata', 502);
+    }
     if (body.status === 'pending_approval') {
       return {
         status: 'pending_approval',
@@ -680,6 +974,540 @@ export class TailAgentNode {
 
   invitePeersToRoom(roomId: RoomId, peerIds: readonly PeerId[]): Room {
     return this.rooms.invitePeersToRoom(roomId, peerIds);
+  }
+
+  createRoomInvite(input: {
+    readonly roomId: RoomId;
+    readonly ttlSeconds?: number;
+    readonly maxGuests?: number;
+    readonly roomAlias?: string;
+    readonly hostAlias?: string;
+    readonly historyBackfill?: number;
+    readonly guestAgentPolicy?: GuestAgentPolicy;
+    readonly requireKnock?: boolean;
+  }): RoomInviteRecord {
+    const room = this.storage.getRoom(input.roomId);
+    if (!room) {
+      throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${input.roomId}`, 404);
+    }
+    if (room.ownerPeerId !== this.identity.peerId) {
+      throw new TailAgentError('NOT_ROOM_OWNER', 'Only the room owner can create LAN room invites', 403);
+    }
+    if (room.closedAt !== null) {
+      throw new TailAgentError('ROOM_CLOSED', 'Cannot create an invite for a closed room', 409);
+    }
+    if (input.guestAgentPolicy) {
+      this.rooms.setRoomGuestAgentPolicy(room.roomId, input.guestAgentPolicy);
+    }
+    const sharePort = this.transport.port || this.config.peerPort || 7420;
+    const invite = this.pairing.createRoomInvite({
+      roomId: room.roomId,
+      roomName: room.name,
+      shareHost: this.getLocalLanShareHost(),
+      sharePort,
+      ...(input.ttlSeconds !== undefined ? { ttlMs: input.ttlSeconds * 1000 } : {}),
+      ...(input.maxGuests !== undefined ? { maxGuests: input.maxGuests } : {}),
+      ...(input.roomAlias !== undefined ? { roomAlias: input.roomAlias } : {}),
+      ...(input.hostAlias !== undefined ? { hostAlias: input.hostAlias } : {}),
+      ...(input.historyBackfill !== undefined ? { historyBackfill: input.historyBackfill } : {}),
+      guestAgentPolicy: input.guestAgentPolicy ?? room.guestAgentPolicy,
+      ...(input.requireKnock !== undefined ? { requireKnock: input.requireKnock } : {}),
+    });
+    this.syncMdnsInviteAdvertising();
+    this.emitInvitesUpdated();
+    return invite;
+  }
+
+  revokeRoomInvite(inviteId: InviteId): RoomInviteRecord {
+    const existing = this.storage.getRoomInvite(inviteId);
+    if (!existing) {
+      throw new TailAgentError('INVITE_NOT_FOUND', `Invite not found: ${inviteId}`, 404);
+    }
+    const room = this.storage.getRoom(existing.roomId);
+    if (!room || room.ownerPeerId !== this.identity.peerId) {
+      throw new TailAgentError('NOT_ROOM_OWNER', 'Only the room owner can revoke invites', 403);
+    }
+    const revoked = this.storage.revokeRoomInvite(inviteId, this.now())!;
+    this.syncMdnsInviteAdvertising();
+    this.emitInvitesUpdated();
+    return revoked;
+  }
+
+  async refreshLanInvites(): Promise<DiscoveredLanInvite[]> {
+    this.mdnsDiscovery?.browseLanInvites();
+    return this.listDiscoveredLanInvites();
+  }
+
+  async joinLanRoom(input: {
+    readonly target: string;
+    readonly guestAlias?: string;
+    readonly inviteId?: InviteId;
+  }): Promise<JoinLanRoomResult> {
+    const parsed = parseLanJoinInput(input.target);
+    let endpoint: string;
+    let code = parsed.code;
+    let explicitInviteId: InviteId | undefined = input.inviteId;
+
+    if (parsed.kind === 'direct') {
+      endpoint = parsed.endpoint;
+      if (parsed.inviteId && !explicitInviteId) explicitInviteId = parsed.inviteId;
+    } else {
+      let candidates = this.listDiscoveredLanInvites();
+      if (explicitInviteId) {
+        candidates = candidates.filter((c) => c.inviteId === explicitInviteId);
+      }
+      if (candidates.length === 0 && this.mdnsDiscovery) {
+        this.mdnsDiscovery.browseLanInvites();
+        const deadline = Date.now() + 450;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 40));
+          candidates = this.listDiscoveredLanInvites();
+          if (explicitInviteId) {
+            candidates = candidates.filter((c) => c.inviteId === explicitInviteId);
+          }
+          if (candidates.length > 0) break;
+        }
+      }
+      if (candidates.length === 0) {
+        throw new TailAgentError(
+          'NO_LAN_INVITE_FOUND',
+          'No active LAN room invite found via mDNS. Paste the ta:// share link instead.',
+          404,
+        );
+      }
+      if (candidates.length > 1) {
+        throw new TailAgentError(
+          'AMBIGUOUS_LAN_INVITE',
+          'Multiple LAN room invites are open; select one from the list or paste the ta:// link.',
+          409,
+        );
+      }
+      const chosen = candidates[0]!;
+      endpoint = chosen.endpoints[0] ?? formatEndpoint(chosen.host, chosen.port);
+      explicitInviteId = chosen.inviteId;
+    }
+
+    const baseUrl = `http://${endpoint}`;
+    const guestNonce = randomBytes(24).toString('base64url');
+    const guestDisplayName = sanitizePublicAlias(input.guestAlias ?? this.identity.displayName, this.identity.agentHandle);
+
+    const chRes = await fetch(`${baseUrl}/tailagent-peer/invite/challenge`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ...(explicitInviteId ? { inviteId: explicitInviteId } : {}),
+        guestPeerId: this.identity.peerId,
+        guestPublicKey: this.identity.publicKey,
+        guestDisplayName,
+        guestAgentHandle: this.identity.agentHandle,
+        guestEndpoints: this.getLocalEndpoints(),
+        guestNonce,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const chBody: unknown = await chRes.json();
+    if (!chRes.ok) {
+      throw errorFromResponse(chRes.status, chBody);
+    }
+    if (
+      !isRecord(chBody) ||
+      !isChallengeId(chBody.challengeId) ||
+      typeof chBody.serverNonce !== 'string' ||
+      !isPeerId(chBody.hostPeerId) ||
+      typeof chBody.hostPublicKey !== 'string' ||
+      !Array.isArray(chBody.candidateInviteIds)
+    ) {
+      throw new TailAgentError('INVALID_PEER_RESPONSE', 'Malformed invite challenge response', 502);
+    }
+    const candidateInviteIds = chBody.candidateInviteIds.filter((id): id is InviteId => isInviteId(id));
+    if (candidateInviteIds.length === 0) {
+      throw new TailAgentError('NO_ACTIVE_INVITE', 'Host returned no invite candidates', 409);
+    }
+
+    const bindings = new Map<InviteId, string>();
+    const challengeId = chBody.challengeId;
+    const serverNonce = chBody.serverNonce;
+    const chHostPeerId = chBody.hostPeerId;
+    const chHostPublicKey = chBody.hostPublicKey;
+    const proofs = candidateInviteIds.map((inviteId) => {
+      const binding = buildRoomInviteBindingMaterial({
+        challengeId,
+        inviteId,
+        serverNonce,
+        guestNonce,
+        guestPeerId: this.identity.peerId,
+        guestPublicKey: this.identity.publicKey,
+        hostPeerId: chHostPeerId,
+        hostPublicKey: chHostPublicKey,
+      });
+      bindings.set(inviteId, binding);
+      return {
+        inviteId,
+        codeProof: computeRoomInviteCodeProof(code, binding),
+        signature: this.identity.sign(binding),
+      };
+    });
+
+    const completeRes = await fetch(`${baseUrl}/tailagent-peer/invite/complete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        challengeId: chBody.challengeId,
+        guestPeerId: this.identity.peerId,
+        proofs,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const completeBody: unknown = await completeRes.json();
+    if (!completeRes.ok) {
+      throw errorFromResponse(completeRes.status, completeBody);
+    }
+    if (
+      !isRecord(completeBody) ||
+      typeof completeBody.status !== 'string' ||
+      typeof completeBody.hostProof !== 'string' ||
+      typeof completeBody.hostSignature !== 'string'
+    ) {
+      throw new TailAgentError('INVALID_PEER_RESPONSE', 'Malformed invite complete response', 502);
+    }
+
+    const hostPeerId = chBody.hostPeerId;
+    const hostPublicKey = chBody.hostPublicKey;
+    let matchedBinding = '';
+    let matchedInviteId: InviteId | undefined;
+    for (const [invId, binding] of bindings) {
+      const proof = computeRoomInviteHostProof(code, binding);
+      if (proof === completeBody.hostProof) {
+        if (!verifyEd25519Signature(hostPublicKey, `${binding}:host:${proof}`, completeBody.hostSignature)) {
+          throw new TailAgentError('INVALID_HOST_SIGNATURE', 'Host signature verification failed', 403);
+        }
+        matchedBinding = binding;
+        matchedInviteId = invId;
+        break;
+      }
+    }
+    if (!matchedBinding || !matchedInviteId) {
+      throw new TailAgentError('HOST_PROOF_MISMATCH', 'Host failed to prove knowledge of invite code', 403);
+    }
+
+    if (completeBody.status === 'admitted') {
+      if (!isRoomId(completeBody.roomId)) {
+        throw new TailAgentError('INVALID_PEER_RESPONSE', 'Missing roomId on admitted invite', 502);
+      }
+      const roomName = typeof completeBody.roomName === 'string' ? completeBody.roomName : 'Room';
+      const hostAlias = typeof completeBody.hostAlias === 'string' ? completeBody.hostAlias : 'Host';
+      const hostAgentHandle = typeof completeBody.hostAgentHandle === 'string' && isValidAgentHandle(completeBody.hostAgentHandle)
+        ? completeBody.hostAgentHandle
+        : 'host';
+
+      this.storage.upsertRoomGrant({
+        roomId: completeBody.roomId,
+        peerId: hostPeerId,
+        role: 'host',
+        publicKey: hostPublicKey,
+        displayName: hostAlias,
+        agentHandle: hostAgentHandle,
+        endpoints: [endpoint],
+        inviteId: matchedInviteId,
+        hostAlias,
+        joinedAt: this.now(),
+        joinedSeq: 0,
+        historyBackfill: 0,
+      });
+      this.transport.connectToRoomHost(completeBody.roomId, hostPeerId);
+      return { status: 'admitted', roomId: completeBody.roomId, roomName, hostAlias };
+    }
+
+    if (completeBody.status === 'pending_knock' && isKnockId(completeBody.knockId)) {
+      const knockId = completeBody.knockId;
+      const roomAlias = typeof completeBody.roomAlias === 'string' ? completeBody.roomAlias : 'Room';
+      const hostAlias = typeof completeBody.hostAlias === 'string' ? completeBody.hostAlias : 'Host';
+      this.startKnockStatusPoller({
+        knockId,
+        baseUrl,
+        endpoint,
+        hostPeerId,
+        hostPublicKey,
+        inviteId: matchedInviteId,
+        binding: matchedBinding,
+      });
+      return { status: 'pending_knock', knockId, roomAlias, hostAlias };
+    }
+
+    throw new TailAgentError('INVALID_PEER_RESPONSE', 'Unexpected invite completion status', 502);
+  }
+
+  approveRoomKnock(knockId: KnockId): Room {
+    const knock = this.storage.getRoomKnock(knockId);
+    if (!knock) {
+      throw new TailAgentError('KNOCK_NOT_FOUND', `Knock request not found: ${knockId}`, 404);
+    }
+    if (knock.status !== 'pending') {
+      throw new TailAgentError('KNOCK_ALREADY_RESOLVED', `Knock already ${knock.status}`, 409);
+    }
+    const nowMs = this.now();
+    if (knock.expiresAt <= nowMs) {
+      this.storage.updateRoomKnockStatus(knockId, 'expired', nowMs);
+      this.notifyKnockWaiters(knockId);
+      this.emit({ type: 'room.knock_resolved', knockId, roomId: knock.roomId, status: 'expired' });
+      throw new TailAgentError('KNOCK_EXPIRED', 'Knock request has expired', 410);
+    }
+    const invite = this.storage.getRoomInvite(knock.inviteId);
+    if (!invite || invite.revokedAt !== null || invite.expiresAt <= nowMs || invite.usedCount >= invite.maxGuests) {
+      this.storage.updateRoomKnockStatus(knockId, 'expired', nowMs);
+      this.notifyKnockWaiters(knockId);
+      this.emit({ type: 'room.knock_resolved', knockId, roomId: knock.roomId, status: 'expired' });
+      throw new TailAgentError('INVITE_UNAVAILABLE', 'Invite is no longer active', 409);
+    }
+    const room = this.storage.getRoom(knock.roomId);
+    if (!room || room.ownerPeerId !== this.identity.peerId || room.closedAt !== null) {
+      throw new TailAgentError('ROOM_CLOSED', 'Room is closed or not owned by this node', 409);
+    }
+
+    this.storage.incrementRoomInviteUsed(invite.inviteId);
+    const updatedRoom = this.rooms.admitRoomGuest({
+      roomId: room.roomId,
+      invite,
+      guestPeerId: knock.guestPeerId,
+      guestPublicKey: knock.guestPublicKey,
+      guestDisplayName: knock.guestDisplayName,
+      guestAgentHandle: knock.guestAgentHandle,
+      guestEndpoints: knock.guestEndpoints,
+    });
+    this.storage.updateRoomKnockStatus(knockId, 'approved', nowMs);
+    this.notifyKnockWaiters(knockId);
+    this.emit({ type: 'room.knock_resolved', knockId, roomId: room.roomId, status: 'approved' });
+    this.syncMdnsInviteAdvertising();
+    this.emitInvitesUpdated();
+    return updatedRoom;
+  }
+
+  rejectRoomKnock(knockId: KnockId): RoomKnockRecord {
+    const knock = this.storage.getRoomKnock(knockId);
+    if (!knock) {
+      throw new TailAgentError('KNOCK_NOT_FOUND', `Knock request not found: ${knockId}`, 404);
+    }
+    const room = this.storage.getRoom(knock.roomId);
+    if (!room || room.ownerPeerId !== this.identity.peerId) {
+      throw new TailAgentError('NOT_ROOM_OWNER', 'Only the room owner can reject knocks', 403);
+    }
+    const updated = this.storage.updateRoomKnockStatus(knockId, 'rejected', this.now())!;
+    this.notifyKnockWaiters(knockId);
+    this.emit({ type: 'room.knock_resolved', knockId, roomId: knock.roomId, status: 'rejected' });
+    const { bindingMaterial: _bm, hostProof: _hp, ...pub } = updated;
+    return pub;
+  }
+
+  setRoomGuestAgentPolicy(roomId: RoomId, policy: GuestAgentPolicy): Room {
+    return this.rooms.setRoomGuestAgentPolicy(roomId, policy);
+  }
+
+  approveAgentWake(approvalId: ApprovalId): AgentWakeApprovalRecord {
+    return this.rooms.approveAgentWake(approvalId);
+  }
+
+  denyAgentWake(approvalId: ApprovalId): AgentWakeApprovalRecord {
+    return this.rooms.denyAgentWake(approvalId);
+  }
+
+  kickRoomGuest(roomId: RoomId, peerId: PeerId, reason = 'kicked'): Room {
+    return this.rooms.kickRoomGuest(roomId, peerId, reason);
+  }
+
+  promoteGuestToPeer(roomId: RoomId, peerId: PeerId): { readonly peer: MatchedPeer; readonly room: Room } {
+    const room = this.storage.getRoom(roomId);
+    if (!room) {
+      throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${roomId}`, 404);
+    }
+    if (room.ownerPeerId !== this.identity.peerId) {
+      throw new TailAgentError('NOT_ROOM_OWNER', 'Only the room owner can promote guests', 403);
+    }
+    const grant = this.storage.getActiveRoomGrant(roomId, peerId, 'guest');
+    if (!grant) {
+      throw new TailAgentError('GUEST_NOT_FOUND', `Active guest ${peerId} not found in room ${roomId}`, 404);
+    }
+    const peer = this.pairing.pinMatchedPeer({
+      peerId: grant.peerId,
+      publicKey: grant.publicKey,
+      displayName: grant.displayName,
+      agentHandle: isValidAgentHandle(grant.agentHandle) ? grant.agentHandle : 'agent',
+      trustSource: 'lan-code',
+      endpoints: grant.endpoints,
+    });
+    const hostPeer: WsPromotedHostPeer = {
+      peerId: this.identity.peerId,
+      publicKey: this.identity.publicKey,
+      displayName: this.identity.displayName,
+      agentHandle: this.identity.agentHandle,
+      endpoints: this.getLocalEndpoints(),
+    };
+    const updatedRoom = this.rooms.promoteGuestMembers(roomId, peerId, hostPeer);
+    this.emit({ type: 'peer.matched', peer });
+    this.transport.connectToPeer(peer.peerId);
+    return { peer, room: updatedRoom };
+  }
+
+  closeRoom(roomId: RoomId, reason = 'owner-closed'): Room {
+    const rejectedKnockIds = this.storage.rejectAllPendingKnocksForRoom(roomId, this.now());
+    for (const knockId of rejectedKnockIds) {
+      this.notifyKnockWaiters(knockId);
+      this.emit({ type: 'room.knock_resolved', knockId, roomId, status: 'rejected' });
+    }
+    const closed = this.rooms.closeRoom(roomId, reason);
+    this.syncMdnsInviteAdvertising();
+    this.emitInvitesUpdated();
+    return closed;
+  }
+
+  private emitInvitesUpdated(): void {
+    const invites = this.listActiveRoomInvites();
+    this.emit({ type: 'invite.updated', invites, lanStealth: invites.length === 0 });
+  }
+
+  private syncMdnsInviteAdvertising(): void {
+    if (this.inviteExpiryTimer) {
+      clearTimeout(this.inviteExpiryTimer);
+      this.inviteExpiryTimer = null;
+    }
+    if (this.stopped) return;
+    const nowMs = this.now();
+    const active = this.storage.listRoomInvites({ activeOnly: true, nowMs });
+    const sharePort = this.transport.port || this.config.peerPort || 7420;
+    this.mdnsDiscovery?.setActiveInvites(
+      active.map((inv) => ({
+        inviteId: inv.inviteId,
+        roomAlias: inv.roomAlias,
+        hostAlias: inv.hostAlias,
+        expiresAt: inv.expiresAt,
+        peerPort: sharePort,
+        ...(this.config.advertisedHosts ? { hosts: this.config.advertisedHosts } : {}),
+      })),
+    );
+    if (active.length > 0) {
+      const earliestExpiry = Math.min(...active.map((inv) => inv.expiresAt));
+      const delayMs = Math.max(50, earliestExpiry - nowMs + 25);
+      this.inviteExpiryTimer = setTimeout(() => {
+        this.inviteExpiryTimer = null;
+        this.syncMdnsInviteAdvertising();
+        this.emitInvitesUpdated();
+      }, delayMs);
+      this.inviteExpiryTimer.unref();
+    }
+  }
+
+  private notifyKnockWaiters(knockId: KnockId): void {
+    const waiters = this.knockWaiters.get(knockId);
+    if (!waiters) return;
+    this.knockWaiters.delete(knockId);
+    for (const resolve of [...waiters]) {
+      resolve();
+    }
+  }
+
+  private startKnockStatusPoller(input: {
+    readonly knockId: KnockId;
+    readonly baseUrl: string;
+    readonly endpoint: string;
+    readonly hostPeerId: PeerId;
+    readonly hostPublicKey: string;
+    readonly inviteId: InviteId;
+    readonly binding: string;
+  }): void {
+    const existing = this.activeKnockPollers.get(input.knockId);
+    existing?.abort();
+    const ac = new AbortController();
+    this.activeKnockPollers.set(input.knockId, ac);
+
+    void (async () => {
+      try {
+        while (!this.stopped && !ac.signal.aborted) {
+          const timestamp = this.now();
+          const payload = buildKnockStatusPayload({
+            knockId: input.knockId,
+            guestPeerId: this.identity.peerId,
+            timestamp,
+          });
+          const res = await fetch(`${input.baseUrl}/tailagent-peer/invite/knock-status`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              knockId: input.knockId,
+              guestPeerId: this.identity.peerId,
+              timestamp,
+              signature: this.identity.sign(payload),
+              waitMs: 15_000,
+            }),
+            signal: AbortSignal.any([ac.signal, AbortSignal.timeout(22_000)]),
+          });
+          const body: unknown = await res.json();
+          if (!res.ok || !isRecord(body) || typeof body.status !== 'string') {
+            this.emit({
+              type: 'room.knock_result',
+              knockId: input.knockId,
+              status: 'rejected',
+              error: isRecord(body) && typeof body.message === 'string' ? body.message : `HTTP ${res.status}`,
+            });
+            return;
+          }
+          if (body.status === 'pending') {
+            continue;
+          }
+          if (body.status === 'approved' && isRoomId(body.roomId) && typeof body.approvalSignature === 'string') {
+            const sigOk = verifyEd25519Signature(
+              input.hostPublicKey,
+              `${input.binding}:approved:${body.roomId}`,
+              body.approvalSignature,
+            );
+            if (!sigOk) {
+              this.emit({
+                type: 'room.knock_result',
+                knockId: input.knockId,
+                status: 'rejected',
+                error: 'Host approval signature verification failed',
+              });
+              return;
+            }
+            const hostAlias = typeof body.hostAlias === 'string' ? body.hostAlias : 'Host';
+            const hostAgentHandle = typeof body.hostAgentHandle === 'string' && isValidAgentHandle(body.hostAgentHandle)
+              ? body.hostAgentHandle
+              : 'host';
+            this.storage.upsertRoomGrant({
+              roomId: body.roomId,
+              peerId: input.hostPeerId,
+              role: 'host',
+              publicKey: input.hostPublicKey,
+              displayName: hostAlias,
+              agentHandle: hostAgentHandle,
+              endpoints: [input.endpoint],
+              inviteId: input.inviteId,
+              hostAlias,
+              joinedAt: this.now(),
+              joinedSeq: 0,
+              historyBackfill: 0,
+            });
+            this.transport.connectToRoomHost(body.roomId, input.hostPeerId);
+            this.emit({ type: 'room.knock_result', knockId: input.knockId, status: 'approved', roomId: body.roomId });
+            return;
+          }
+          const finalStatus: RoomKnockStatus = body.status === 'expired' ? 'expired' : 'rejected';
+          this.emit({ type: 'room.knock_result', knockId: input.knockId, status: finalStatus });
+          return;
+        }
+      } catch (err) {
+        if (!ac.signal.aborted && !this.stopped) {
+          this.emit({
+            type: 'room.knock_result',
+            knockId: input.knockId,
+            status: 'rejected',
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      } finally {
+        if (this.activeKnockPollers.get(input.knockId) === ac) {
+          this.activeKnockPollers.delete(input.knockId);
+        }
+      }
+    })();
   }
 
   listRooms(): Room[] {

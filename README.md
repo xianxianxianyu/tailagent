@@ -10,6 +10,10 @@
   1. **H2H = 0 Token**: Messages with no `@agent` mention deliver to humans with zero agent wakeups, shown clearly both pre-send and on message rows.
   2. **Mention-only incremental wake**: Only explicitly `@mentioned` agents wake, receiving only delta messages since their `last_read_seq`.
   3. **Hop circuit breaker + human takeover**: A2A chains track `hop / max_hops` (default `6`), replies without `@agent` terminate cleanly, hitting `max_hops` posts a visible circuit-breaker notice, and any human message interrupts and resets the loop.
+- **LAN Stealth & Room-Scoped Privacy Invites (`v0.3.0`)**:
+  - **Stealth by default on LAN**: No continuous `_tailagent._tcp.local` mDNS advertising on startup, and unauthenticated non-Tailnet `/tailagent-peer/hello` requests return minimal anonymous metadata (`protocolVersion`, `pluginVersion`, `lanInviteOpen`, optional sanitized alias hint) — never leaking email, Tailnet DNS, hostname, or interface IPs.
+  - **1-step LAN room invite**: Host opens a time-limited invite inside any room (default 5m, 1–10 guests, optional `hostAlias`, history backfill default `0`, knock-to-join default `true`) producing both a **6-digit code** (ephemeral `v=2` mDNS invite record) and a **`ta://<ip>:<port>/<code>` short link** with a zero-dependency inline SVG QR code.
+  - **Room-scoped guest sandbox & 3-tier `@agent` guardrails**: Guests never become global trusted peers, are strictly confined to a single `roomId` on WS and HTTP (`4403` on cross-room access, instant revoke on Kick / Close Room), respect `historyBackfill`, and honor per-room `guestAgentPolicy` (`h2h_only` / `approve_on_mention` default / `open_a2a`). Owners can explicitly promote a guest to a trusted peer at any time.
 
 ## Architecture
 
@@ -26,7 +30,7 @@ packages/core (@tailagent/core)       # Framework-agnostic pure TS core (bundled
 
 packages/dsh-plugin (dsh-tailagent)   # Dual-face dsh Cordis bundle wrapper (published .tgz)
   - src/index.ts                      # Service lifecycle + optional injects (tools, connection, webServer, agents)
-  - src/tools.ts                      # 8 compact Agent tools (tailagent_*)
+  - src/tools.ts                      # 10 compact Agent tools (tailagent_*, incl. LAN invite create/revoke)
   - src/api-routes.ts                 # Owner-authenticated /api/tailagent.{rpc,events} (Web + Desktop dsh-app://)
   - src/web-ui.ts                     # Legacy /tailagent redirect + /tailagent/api/* compatibility endpoints
   - src/wake.ts                       # In-process ctx.agents wakeup bridge (MessageSource kind: 'tailagent')
@@ -45,12 +49,12 @@ packages/dsh-plugin (dsh-tailagent)   # Dual-face dsh Cordis bundle wrapper (pub
 
 ## Install
 
-No compiler, `node-gyp`, or macOS binaries are required. `dsh-tailagent-0.2.2.tgz` contains both the Node Host bundle (`lib/index.js`) and the browser Client bundle (`lib/client.js`) with zero native dependencies.
+No compiler, `node-gyp`, or macOS binaries are required. `dsh-tailagent-0.3.0.tgz` contains both the Node Host bundle (`lib/index.js`) and the browser Client bundle (`lib/client.js`) with zero native dependencies.
 
 ### `dsh web` profile (Ubuntu Linux & macOS)
 
 ```sh
-dsh plugin --profile web add https://github.com/xianxianxianyu/tailagent/releases/download/v0.2.2/dsh-tailagent-0.2.2.tgz
+dsh plugin --profile web add https://github.com/xianxianxianyu/tailagent/releases/download/v0.3.0/dsh-tailagent-0.3.0.tgz
 ```
 
 Or using the helper script:
@@ -73,7 +77,7 @@ The `dsh` CLI intentionally reserves the `desktop` profile for the Electron app 
 2. Go to **Plugins** in the left sidebar → **Add plugin**.
 3. Paste the release tarball URL (or a local `.tgz` path):
    ```text
-   https://github.com/xianxianxianyu/tailagent/releases/download/v0.2.2/dsh-tailagent-0.2.2.tgz
+   https://github.com/xianxianxianyu/tailagent/releases/download/v0.3.0/dsh-tailagent-0.3.0.tgz
    ```
 4. Enable **TailAgent** — it appears immediately in the left sidebar next to Plugins and Tasks.
 
@@ -84,7 +88,7 @@ git clone https://github.com/xianxianxianyu/tailagent.git
 cd tailagent
 pnpm install
 pnpm run pack:plugin
-dsh plugin --profile web add ./dist/dsh-tailagent-0.2.2.tgz
+dsh plugin --profile web add ./dist/dsh-tailagent-0.3.0.tgz
 ```
 
 ## Open the In-App Chatroom
@@ -158,7 +162,7 @@ When `ctx.tools` is available, TailAgent registers 8 tools:
 
 ## Two-Node Verification (`mac-mini` ↔ `moyu`)
 
-1. Install `dsh-tailagent-0.2.2.tgz` on both `mac-mini` (macOS Desktop or Web) and `moyu` (Ubuntu Linux `dsh web` / Desktop).
+1. Install `dsh-tailagent-0.3.0.tgz` on both `mac-mini` (macOS Desktop or Web) and `moyu` (Ubuntu Linux `dsh web` / Desktop).
 2. Ensure TCP port `7420` (or your configured `TAILAGENT_PORT`) is reachable over Tailnet or LAN (`sudo ufw allow in on tailscale0 to any port 7420 proto tcp` if `ufw` is active on Ubuntu).
 3. Start `dsh` on both machines with distinct handles, e.g.:
    - Mac mini: `TAILAGENT_AGENT_HANDLE=mac-mini dsh web` (or launch Desktop)

@@ -1,6 +1,10 @@
 import type { Context } from '@deepseek-ai/cordis';
 import '@deepseek-ai/dsh-client-connection';
 import {
+  isApprovalId,
+  isGuestAgentPolicy,
+  isInviteId,
+  isKnockId,
   isPeerId,
   isRecord,
   isRoomId,
@@ -139,6 +143,127 @@ async function dispatchRpc(node: TailAgentNode, action: TailAgentRpcAction, payl
       });
     }
 
+    case 'createRoomInvite': {
+      if (!isRoomId(input.roomId)) {
+        throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+      }
+      const ttlSeconds = typeof input.ttlSeconds === 'number' && Number.isFinite(input.ttlSeconds)
+        ? Math.max(5, Math.min(3600, Math.floor(input.ttlSeconds)))
+        : undefined;
+      const maxGuests = typeof input.maxGuests === 'number' && Number.isInteger(input.maxGuests)
+        ? Math.max(1, Math.min(10, input.maxGuests))
+        : undefined;
+      const historyBackfill = typeof input.historyBackfill === 'number' && Number.isInteger(input.historyBackfill)
+        ? Math.max(0, Math.min(200, input.historyBackfill))
+        : undefined;
+      const guestAgentPolicy = input.guestAgentPolicy !== undefined
+        ? (isGuestAgentPolicy(input.guestAgentPolicy)
+            ? input.guestAgentPolicy
+            : (() => { throw new TailAgentError('INVALID_POLICY', 'Invalid guestAgentPolicy', 400); })())
+        : undefined;
+      return node.createRoomInvite({
+        roomId: input.roomId,
+        ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
+        ...(maxGuests !== undefined ? { maxGuests } : {}),
+        ...(typeof input.roomAlias === 'string' && input.roomAlias.trim() ? { roomAlias: input.roomAlias } : {}),
+        ...(typeof input.hostAlias === 'string' && input.hostAlias.trim() ? { hostAlias: input.hostAlias } : {}),
+        ...(historyBackfill !== undefined ? { historyBackfill } : {}),
+        ...(guestAgentPolicy !== undefined ? { guestAgentPolicy } : {}),
+        ...(typeof input.requireKnock === 'boolean' ? { requireKnock: input.requireKnock } : {}),
+      });
+    }
+
+    case 'revokeRoomInvite': {
+      if (!isInviteId(input.inviteId)) {
+        throw new TailAgentError('INVALID_INVITE_ID', `Invalid inviteId: ${String(input.inviteId)}`, 400);
+      }
+      return node.revokeRoomInvite(input.inviteId);
+    }
+
+    case 'refreshLanInvites':
+      return { invites: await node.refreshLanInvites() };
+
+    case 'joinLanRoom': {
+      if (typeof input.target !== 'string') {
+        throw new TailAgentError('INVALID_REQUEST', 'target code or ta:// link is required', 400);
+      }
+      if (input.inviteId !== undefined && !isInviteId(input.inviteId)) {
+        throw new TailAgentError('INVALID_INVITE_ID', `Invalid inviteId: ${String(input.inviteId)}`, 400);
+      }
+      return node.joinLanRoom({
+        target: input.target,
+        ...(typeof input.guestAlias === 'string' && input.guestAlias.trim() ? { guestAlias: input.guestAlias } : {}),
+        ...(input.inviteId !== undefined ? { inviteId: input.inviteId } : {}),
+      });
+    }
+
+    case 'approveRoomKnock': {
+      if (!isKnockId(input.knockId)) {
+        throw new TailAgentError('INVALID_KNOCK_ID', `Invalid knockId: ${String(input.knockId)}`, 400);
+      }
+      return node.approveRoomKnock(input.knockId);
+    }
+
+    case 'rejectRoomKnock': {
+      if (!isKnockId(input.knockId)) {
+        throw new TailAgentError('INVALID_KNOCK_ID', `Invalid knockId: ${String(input.knockId)}`, 400);
+      }
+      return node.rejectRoomKnock(input.knockId);
+    }
+
+    case 'setRoomGuestAgentPolicy': {
+      if (!isRoomId(input.roomId)) {
+        throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+      }
+      if (!isGuestAgentPolicy(input.policy)) {
+        throw new TailAgentError('INVALID_POLICY', 'Valid guestAgentPolicy is required', 400);
+      }
+      return node.setRoomGuestAgentPolicy(input.roomId, input.policy);
+    }
+
+    case 'approveAgentWake': {
+      if (!isApprovalId(input.approvalId)) {
+        throw new TailAgentError('INVALID_APPROVAL_ID', `Invalid approvalId: ${String(input.approvalId)}`, 400);
+      }
+      return node.approveAgentWake(input.approvalId);
+    }
+
+    case 'denyAgentWake': {
+      if (!isApprovalId(input.approvalId)) {
+        throw new TailAgentError('INVALID_APPROVAL_ID', `Invalid approvalId: ${String(input.approvalId)}`, 400);
+      }
+      return node.denyAgentWake(input.approvalId);
+    }
+
+    case 'kickRoomGuest': {
+      if (!isRoomId(input.roomId)) {
+        throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+      }
+      if (!isPeerId(input.peerId)) {
+        throw new TailAgentError('INVALID_PEER_ID', `Invalid peerId: ${String(input.peerId)}`, 400);
+      }
+      const reason = typeof input.reason === 'string' && input.reason.trim() ? input.reason.trim() : 'kicked';
+      return node.kickRoomGuest(input.roomId, input.peerId, reason);
+    }
+
+    case 'promoteGuestToPeer': {
+      if (!isRoomId(input.roomId)) {
+        throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+      }
+      if (!isPeerId(input.peerId)) {
+        throw new TailAgentError('INVALID_PEER_ID', `Invalid peerId: ${String(input.peerId)}`, 400);
+      }
+      return node.promoteGuestToPeer(input.roomId, input.peerId);
+    }
+
+    case 'closeRoom': {
+      if (!isRoomId(input.roomId)) {
+        throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+      }
+      const reason = typeof input.reason === 'string' && input.reason.trim() ? input.reason.trim() : 'owner-closed';
+      return node.closeRoom(input.roomId, reason);
+    }
+
     default:
       throw new TailAgentError('UNKNOWN_ACTION', `Unknown TailAgent RPC action: ${String(action)}`, 404);
   }
@@ -157,6 +282,18 @@ const VALID_ACTIONS = new Set<string>([
   'roomMessages',
   'sendMessage',
   'updateProfile',
+  'createRoomInvite',
+  'revokeRoomInvite',
+  'refreshLanInvites',
+  'joinLanRoom',
+  'approveRoomKnock',
+  'rejectRoomKnock',
+  'setRoomGuestAgentPolicy',
+  'approveAgentWake',
+  'denyAgentWake',
+  'kickRoomGuest',
+  'promoteGuestToPeer',
+  'closeRoom',
 ]);
 
 /**

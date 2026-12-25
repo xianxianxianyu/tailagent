@@ -1,11 +1,17 @@
 import type {
+  AgentWakeApprovalRecord,
+  DiscoveredLanInvite,
   DiscoveredPeer,
   DismatchTombstone,
+  GuestAgentPolicy,
   MatchedPeer,
   PairingCodeRecord,
   PendingMatchRequest,
   PublicNodeInfo,
   Room,
+  RoomGrantRecord,
+  RoomInviteRecord,
+  RoomKnockRecord,
   RoomMember,
   RoomMessage,
   TailAgentEvent,
@@ -13,13 +19,19 @@ import type {
 } from '@tailagent/core';
 
 export type {
+  AgentWakeApprovalRecord,
+  DiscoveredLanInvite,
   DiscoveredPeer,
   DismatchTombstone,
+  GuestAgentPolicy,
   MatchedPeer,
   PairingCodeRecord,
   PendingMatchRequest,
   PublicNodeInfo,
   Room,
+  RoomGrantRecord,
+  RoomInviteRecord,
+  RoomKnockRecord,
   RoomMember,
   RoomMessage,
   TailAgentEvent,
@@ -37,6 +49,10 @@ export const TAILAGENT_EVENTS_ROUTE = TAILAGENT_EVENTS_PATH.slice(1);
 export type TailnetMatchResponse =
   | { readonly status: 'matched'; readonly peer: MatchedPeer }
   | { readonly status: 'pending_approval'; readonly peerId: string; readonly tombstoned: boolean };
+
+export type JoinLanRoomResponse =
+  | { readonly status: 'admitted'; readonly roomId: string; readonly roomName: string; readonly hostAlias: string }
+  | { readonly status: 'pending_knock'; readonly knockId: string; readonly roomAlias: string; readonly hostAlias: string };
 
 export interface TailAgentRpcMap {
   state: {
@@ -86,6 +102,63 @@ export interface TailAgentRpcMap {
   updateProfile: {
     input: { readonly displayName: string; readonly agentHandle: string };
     output: PublicNodeInfo;
+  };
+  createRoomInvite: {
+    input: {
+      readonly roomId: string;
+      readonly ttlSeconds?: number;
+      readonly maxGuests?: number;
+      readonly roomAlias?: string;
+      readonly hostAlias?: string;
+      readonly historyBackfill?: number;
+      readonly guestAgentPolicy?: GuestAgentPolicy;
+      readonly requireKnock?: boolean;
+    };
+    output: RoomInviteRecord;
+  };
+  revokeRoomInvite: {
+    input: { readonly inviteId: string };
+    output: RoomInviteRecord;
+  };
+  refreshLanInvites: {
+    input: Record<string, never>;
+    output: { readonly invites: readonly DiscoveredLanInvite[] };
+  };
+  joinLanRoom: {
+    input: { readonly target: string; readonly guestAlias?: string; readonly inviteId?: string };
+    output: JoinLanRoomResponse;
+  };
+  approveRoomKnock: {
+    input: { readonly knockId: string };
+    output: Room;
+  };
+  rejectRoomKnock: {
+    input: { readonly knockId: string };
+    output: RoomKnockRecord;
+  };
+  setRoomGuestAgentPolicy: {
+    input: { readonly roomId: string; readonly policy: GuestAgentPolicy };
+    output: Room;
+  };
+  approveAgentWake: {
+    input: { readonly approvalId: string };
+    output: AgentWakeApprovalRecord;
+  };
+  denyAgentWake: {
+    input: { readonly approvalId: string };
+    output: AgentWakeApprovalRecord;
+  };
+  kickRoomGuest: {
+    input: { readonly roomId: string; readonly peerId: string; readonly reason?: string };
+    output: Room;
+  };
+  promoteGuestToPeer: {
+    input: { readonly roomId: string; readonly peerId: string };
+    output: { readonly peer: MatchedPeer; readonly room: Room };
+  };
+  closeRoom: {
+    input: { readonly roomId: string; readonly reason?: string };
+    output: Room;
   };
 }
 

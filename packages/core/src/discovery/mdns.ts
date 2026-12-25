@@ -3,11 +3,13 @@ import { networkInterfaces } from 'node:os';
 import {
   formatEndpoint,
   isBenchmarkOrFakeProxyIp,
-  isPeerId,
+  isInviteId,
   isTailscaleIp,
-  isValidAgentHandle,
   noopLogger,
+  sanitizePublicAlias,
+  type DiscoveredLanInvite,
   type DiscoveredPeer,
+  type InviteId,
   type Logger,
   type PeerId,
 } from '../types.ts';
@@ -306,12 +308,84 @@ export interface MdnsAdvertiseInfo {
   readonly hosts?: readonly string[];
 }
 
+export interface MdnsInviteAdvert {
+  readonly inviteId: InviteId;
+  readonly roomAlias: string;
+  readonly hostAlias: string;
+  readonly expiresAt: number;
+  readonly peerPort: number;
+  readonly hosts?: readonly string[];
+}
+
+export function buildInviteAnnouncementPacket(invite: MdnsInviteAdvert, ttl: number): Buffer {
+  const instance = `${invite.inviteId}.${TAILAGENT_SERVICE_TYPE}`;
+  const target = `${invite.inviteId}.local`;
+  const ips = invite.hosts && invite.hosts.length > 0 ? invite.hosts : listLocalLanIpv4s();
+  const roomAlias = sanitizePublicAlias(invite.roomAlias, 'Room').slice(0, 40);
+  const hostAlias = sanitizePublicAlias(invite.hostAlias, 'Host').slice(0, 32);
+  const additionals: DnsResourceRecord[] = [
+    {
+      name: instance,
+      type: DNS_TYPE_SRV,
+      classCode: DNS_CLASS_FLUSH,
+      ttl,
+      data: { kind: 'srv', priority: 0, weight: 0, port: invite.peerPort, target },
+    },
+    {
+      name: instance,
+      type: DNS_TYPE_TXT,
+      classCode: DNS_CLASS_FLUSH,
+      ttl,
+      data: {
+        kind: 'txt',
+        entries: [
+          'v=2',
+          'kind=invite',
+          `inv=${invite.inviteId}`,
+          `room=${roomAlias}`,
+          `host=${hostAlias}`,
+          `exp=${Math.floor(invite.expiresAt / 1000)}`,
+          `port=${invite.peerPort}`,
+        ],
+      },
+    },
+    ...ips.map((ip): DnsResourceRecord => ({
+      name: target,
+      type: DNS_TYPE_A,
+      classCode: DNS_CLASS_FLUSH,
+      ttl,
+      data: { kind: 'a', address: ip },
+    })),
+  ];
+
+  return encodeDnsPacket({
+    id: 0,
+    flags: 0x8400,
+    questions: [],
+    answers: [
+      {
+        name: TAILAGENT_SERVICE_TYPE,
+        type: DNS_TYPE_PTR,
+        classCode: DNS_CLASS_IN,
+        ttl,
+        data: { kind: 'ptr', target: instance },
+      },
+    ],
+    additionals,
+  });
+}
+
 export class MdnsDiscovery {
   private readonly logger: Logger;
   private readonly refreshIntervalMs: number;
   private readonly now: () => number;
-  private readonly onUpdate: (peers: readonly DiscoveredPeer[]) => void;
+  private readonly onUpdate?: (peers: readonly DiscoveredPeer[]) => void;
+  private readonly onInviteUpdate?: (invites: readonly DiscoveredLanInvite[]) => void;
+  private readonly onOutgoingPacket?: (packet: DnsPacket) => void;
+  private readonly bindSocket: boolean;
   private readonly discovered = new Map<PeerId, DiscoveredPeer>();
+  private readonly discoveredInvites = new Map<InviteId, DiscoveredLanInvite>();
+  private readonly activeInvites = new Map<InviteId, MdnsInviteAdvert>();
   private socket: dgram.Socket | null = null;
   private timer: NodeJS.Timeout | null = null;
   private info: MdnsAdvertiseInfo;
@@ -322,36 +396,117 @@ export class MdnsDiscovery {
     readonly refreshIntervalMs?: number;
     readonly logger?: Logger;
     readonly now?: () => number;
-    readonly onUpdate: (peers: readonly DiscoveredPeer[]) => void;
+    readonly onUpdate?: (peers: readonly DiscoveredPeer[]) => void;
+    readonly onInviteUpdate?: (invites: readonly DiscoveredLanInvite[]) => void;
+    readonly onOutgoingPacket?: (packet: DnsPacket) => void;
+    readonly bindSocket?: boolean;
   }) {
     this.info = options.info;
     this.refreshIntervalMs = options.refreshIntervalMs ?? 15_000;
     this.logger = options.logger ?? noopLogger;
     this.now = options.now ?? Date.now;
-    this.onUpdate = options.onUpdate;
+    if (options.onUpdate) this.onUpdate = options.onUpdate;
+    if (options.onInviteUpdate) this.onInviteUpdate = options.onInviteUpdate;
+    if (options.onOutgoingPacket) this.onOutgoingPacket = options.onOutgoingPacket;
+    this.bindSocket = options.bindSocket ?? true;
   }
 
   getPeers(): DiscoveredPeer[] {
     return [...this.discovered.values()];
   }
 
+  getDiscoveredInvites(): DiscoveredLanInvite[] {
+    const nowMs = this.now();
+    let pruned = false;
+    for (const [id, inv] of this.discoveredInvites) {
+      if (inv.expiresAt <= nowMs) {
+        this.discoveredInvites.delete(id);
+        pruned = true;
+      }
+    }
+    if (pruned) {
+      this.onInviteUpdate?.([...this.discoveredInvites.values()]);
+    }
+    return [...this.discoveredInvites.values()];
+  }
+
+  isAdvertising(): boolean {
+    const nowMs = this.now();
+    for (const invite of this.activeInvites.values()) {
+      if (invite.expiresAt > nowMs) return true;
+    }
+    return false;
+  }
+
   updatePort(peerPort: number): void {
     this.info = { ...this.info, peerPort };
+    for (const [id, invite] of this.activeInvites) {
+      this.activeInvites.set(id, { ...invite, peerPort });
+    }
   }
 
   updateProfile(input: { readonly displayName: string; readonly agentHandle: string }): void {
+    // Stealth mode: never broadcast continuous profile/hostname updates over LAN mDNS.
     this.info = {
       ...this.info,
       displayName: input.displayName,
       agentHandle: input.agentHandle,
     };
-    if (this.socket && !this.stopped) {
-      this.sendAnnouncement(120);
+  }
+
+  setActiveInvites(invites: readonly MdnsInviteAdvert[]): void {
+    const nowMs = this.now();
+    const nextMap = new Map<InviteId, MdnsInviteAdvert>();
+    for (const inv of invites) {
+      if (inv.expiresAt > nowMs) {
+        nextMap.set(inv.inviteId, {
+          ...inv,
+          peerPort: inv.peerPort || this.info.peerPort,
+        });
+      }
     }
+
+    // Send goodbye (ttl=0) for removed or expired invites.
+    for (const [id, prevInv] of this.activeInvites) {
+      if (!nextMap.has(id)) {
+        this.sendInvitePacket(prevInv, 0);
+      }
+    }
+
+    // Send initial announcement for newly opened invites.
+    const added: MdnsInviteAdvert[] = [];
+    for (const [id, nextInv] of nextMap) {
+      if (!this.activeInvites.has(id)) {
+        added.push(nextInv);
+      }
+    }
+
+    this.activeInvites.clear();
+    for (const [id, nextInv] of nextMap) {
+      this.activeInvites.set(id, nextInv);
+    }
+
+    for (const nextInv of added) {
+      const ttl = Math.max(1, Math.min(120, Math.ceil((nextInv.expiresAt - nowMs) / 1000)));
+      this.sendInvitePacket(nextInv, ttl);
+    }
+
+    this.syncAdvertiseTimer();
+  }
+
+  browseLanInvites(): void {
+    if (this.stopped) return;
+    this.pruneStale();
+    this.sendQuery();
+  }
+
+  /** Test/codec entry point for feeding decoded/wire mDNS messages without a real multicast LAN. */
+  ingestPacket(msg: Buffer, senderIp: string): void {
+    this.handleMessage(msg, senderIp);
   }
 
   async start(): Promise<void> {
-    if (this.socket || this.stopped) return;
+    if (this.socket || this.stopped || !this.bindSocket) return;
     const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
 
     socket.on('error', (err) => {
@@ -379,21 +534,18 @@ export class MdnsDiscovery {
         });
       });
       this.socket = socket;
-      this.sendAnnouncement(120);
-      this.sendQuery();
-      this.timer = setInterval(() => {
-        this.pruneStale();
-        this.sendAnnouncement(120);
-        this.sendQuery();
-      }, this.refreshIntervalMs);
-      this.timer.unref();
+      // Stealth by default: bind passively for listening only; emit ZERO packets until an invite opens or user browses.
+      if (this.activeInvites.size > 0) {
+        this.announceAllActiveInvites();
+        this.syncAdvertiseTimer();
+      }
     } catch (err) {
       try {
         socket.close();
       } catch {
         // Ignore close failure during fallback.
       }
-      this.logger.warn('mDNS unavailable on this host; manual LAN host:port remains enabled', {
+      this.logger.warn('mDNS unavailable on this host; manual ta:// links remain enabled', {
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -405,14 +557,18 @@ export class MdnsDiscovery {
       clearInterval(this.timer);
       this.timer = null;
     }
+    const invitesToClear = [...this.activeInvites.values()];
+    this.activeInvites.clear();
     const socket = this.socket;
     this.socket = null;
-    if (!socket) return;
-    try {
-      this.sendAnnouncementWithSocket(socket, 0);
-    } catch {
-      // Best-effort goodbye packet.
+    for (const inv of invitesToClear) {
+      try {
+        this.sendInvitePacketWithSocket(socket, inv, 0);
+      } catch {
+        // Best-effort goodbye packet.
+      }
     }
+    if (!socket) return;
     await new Promise<void>((resolve) => {
       try {
         socket.close(() => resolve());
@@ -422,80 +578,58 @@ export class MdnsDiscovery {
     });
   }
 
-  private instanceName(): string {
-    return `${this.info.peerId}.${TAILAGENT_SERVICE_TYPE}`;
+  private syncAdvertiseTimer(): void {
+    if (this.activeInvites.size === 0 || this.stopped) {
+      if (this.timer) {
+        clearInterval(this.timer);
+        this.timer = null;
+      }
+      return;
+    }
+    if (!this.timer) {
+      this.timer = setInterval(() => {
+        this.pruneStale();
+        this.announceAllActiveInvites();
+      }, this.refreshIntervalMs);
+      this.timer.unref();
+    }
   }
 
-  private hostName(): string {
-    return `${this.info.peerId}.local`;
+  private announceAllActiveInvites(): void {
+    const nowMs = this.now();
+    for (const [id, inv] of [...this.activeInvites]) {
+      if (inv.expiresAt <= nowMs) {
+        this.activeInvites.delete(id);
+        this.sendInvitePacket(inv, 0);
+        continue;
+      }
+      const ttl = Math.max(1, Math.min(120, Math.ceil((inv.expiresAt - nowMs) / 1000)));
+      this.sendInvitePacket(inv, ttl);
+    }
+    if (this.activeInvites.size === 0) {
+      this.syncAdvertiseTimer();
+    }
   }
 
-  private buildAnnouncementPacket(ttl: number): Buffer {
-    const instance = this.instanceName();
-    const target = this.hostName();
-    const ips = this.info.hosts && this.info.hosts.length > 0 ? this.info.hosts : listLocalLanIpv4s();
-    const additionals: DnsResourceRecord[] = [
-      {
-        name: instance,
-        type: DNS_TYPE_SRV,
-        classCode: DNS_CLASS_FLUSH,
-        ttl,
-        data: { kind: 'srv', priority: 0, weight: 0, port: this.info.peerPort, target },
-      },
-      {
-        name: instance,
-        type: DNS_TYPE_TXT,
-        classCode: DNS_CLASS_FLUSH,
-        ttl,
-        data: {
-          kind: 'txt',
-          entries: [
-            'v=1',
-            `id=${this.info.peerId}`,
-            `name=${this.info.displayName.slice(0, 64)}`,
-            `agent=${this.info.agentHandle}`,
-            `port=${this.info.peerPort}`,
-          ],
-        },
-      },
-      ...ips.map((ip): DnsResourceRecord => ({
-        name: target,
-        type: DNS_TYPE_A,
-        classCode: DNS_CLASS_FLUSH,
-        ttl,
-        data: { kind: 'a', address: ip },
-      })),
-    ];
-
-    return encodeDnsPacket({
-      id: 0,
-      flags: 0x8400,
-      questions: [],
-      answers: [
-        {
-          name: TAILAGENT_SERVICE_TYPE,
-          type: DNS_TYPE_PTR,
-          classCode: DNS_CLASS_IN,
-          ttl,
-          data: { kind: 'ptr', target: instance },
-        },
-      ],
-      additionals,
-    });
+  private sendInvitePacket(invite: MdnsInviteAdvert, ttl: number): void {
+    this.sendInvitePacketWithSocket(this.socket, invite, ttl);
   }
 
-  private sendAnnouncement(ttl: number): void {
-    if (!this.socket) return;
-    this.sendAnnouncementWithSocket(this.socket, ttl);
-  }
-
-  private sendAnnouncementWithSocket(socket: dgram.Socket, ttl: number): void {
-    const packet = this.buildAnnouncementPacket(ttl);
-    socket.send(packet, MDNS_PORT, MDNS_MULTICAST_ADDR);
+  private sendInvitePacketWithSocket(socket: dgram.Socket | null, invite: MdnsInviteAdvert, ttl: number): void {
+    const packet = buildInviteAnnouncementPacket(invite, ttl);
+    if (this.onOutgoingPacket) {
+      try {
+        this.onOutgoingPacket(decodeDnsPacket(packet));
+      } catch {
+        // Ignore observer errors.
+      }
+    }
+    if (socket) {
+      socket.send(packet, MDNS_PORT, MDNS_MULTICAST_ADDR);
+    }
   }
 
   private sendQuery(): void {
-    if (!this.socket) return;
     const packet = encodeDnsPacket({
       id: 0,
       flags: 0,
@@ -503,7 +637,16 @@ export class MdnsDiscovery {
       answers: [],
       additionals: [],
     });
-    this.socket.send(packet, MDNS_PORT, MDNS_MULTICAST_ADDR);
+    if (this.onOutgoingPacket) {
+      try {
+        this.onOutgoingPacket(decodeDnsPacket(packet));
+      } catch {
+        // Ignore observer errors.
+      }
+    }
+    if (this.socket) {
+      this.socket.send(packet, MDNS_PORT, MDNS_MULTICAST_ADDR);
+    }
   }
 
   private handleMessage(msg: Buffer, senderIp: string): void {
@@ -520,7 +663,10 @@ export class MdnsDiscovery {
         (q.type === DNS_TYPE_PTR || q.type === 255),
     );
     if (wantsTailAgent && (packet.flags & 0x8000) === 0) {
-      this.sendAnnouncement(120);
+      // Stealth by default: ONLY reply when at least one active invite window is open!
+      if (this.activeInvites.size > 0) {
+        this.announceAllActiveInvites();
+      }
     }
 
     const allRecords = [...packet.answers, ...packet.additionals];
@@ -548,59 +694,75 @@ export class MdnsDiscovery {
       }
     }
 
-    let changed = false;
+    let invitesChanged = false;
     const nowMs = this.now();
     for (const [instance, ptrTtl] of ptrInstances) {
       const txt = txtByName.get(instance);
-      const rawId = txt?.get('id');
-      if (!isPeerId(rawId) || rawId === this.info.peerId) continue;
+      const version = txt?.get('v');
+      const kind = txt?.get('kind');
+      if (version === '2' && kind === 'invite') {
+        const rawInvId = txt?.get('inv');
+        if (!isInviteId(rawInvId) || this.activeInvites.has(rawInvId)) continue;
 
-      if (ptrTtl === 0) {
-        if (this.discovered.delete(rawId)) changed = true;
-        continue;
+        const expSec = Number(txt?.get('exp') ?? '0');
+        const expiresAt = Number.isFinite(expSec) && expSec > 0 ? expSec * 1000 : nowMs + 60_000;
+        if (ptrTtl === 0 || expiresAt <= nowMs) {
+          if (this.discoveredInvites.delete(rawInvId)) invitesChanged = true;
+          continue;
+        }
+
+        const srv = srvByName.get(instance);
+        const port = srv?.port ?? Number(txt?.get('port') ?? 0);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
+
+        const ips = srv ? (addrsByHost.get(srv.target) ?? []) : [];
+        const safeIps = ips.filter((ip) => !isTailscaleIp(ip) && !isBenchmarkOrFakeProxyIp(ip));
+        const host = safeIps[0] ?? senderIp;
+        const allHosts = safeIps.length > 0 ? [...new Set(safeIps)] : [senderIp];
+        const roomAlias = sanitizePublicAlias(txt?.get('room'), 'Room');
+        const hostAlias = sanitizePublicAlias(txt?.get('host'), 'Host');
+
+        this.discoveredInvites.set(rawInvId, {
+          inviteId: rawInvId,
+          roomAlias,
+          hostAlias,
+          host,
+          port,
+          endpoints: allHosts.map((h) => formatEndpoint(h, port)),
+          expiresAt,
+          lastSeenAt: nowMs,
+        });
+        invitesChanged = true;
       }
-
-      const srv = srvByName.get(instance);
-      const port = srv?.port ?? Number(txt?.get('port') ?? 0);
-      if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
-
-      const ips = srv ? (addrsByHost.get(srv.target) ?? []) : [];
-      const host = ips[0] ?? senderIp;
-      const allHosts = ips.length > 0 ? [...new Set(ips)] : [senderIp];
-      const rawAgent = txt?.get('agent');
-      const agentHandle = rawAgent && isValidAgentHandle(rawAgent) ? rawAgent : 'agent';
-      const displayName = txt?.get('name')?.trim() || agentHandle;
-
-      this.discovered.set(rawId, {
-        source: 'lan-mdns',
-        key: `lan:${rawId}`,
-        peerId: rawId,
-        displayName,
-        agentHandle,
-        host,
-        port,
-        endpoints: allHosts.map((h) => formatEndpoint(h, port)),
-        lastSeenAt: nowMs,
-      });
-      changed = true;
     }
 
-    if (changed) {
-      this.onUpdate(this.getPeers());
+    if (invitesChanged) {
+      this.onInviteUpdate?.(this.getDiscoveredInvites());
     }
   }
 
   private pruneStale(): void {
-    const cutoff = this.now() - Math.max(this.refreshIntervalMs * 4, 60_000);
+    const nowMs = this.now();
     let changed = false;
-    for (const [peerId, peer] of this.discovered) {
-      if (peer.lastSeenAt < cutoff) {
-        this.discovered.delete(peerId);
+    for (const [invId, inv] of this.discoveredInvites) {
+      if (inv.expiresAt <= nowMs) {
+        this.discoveredInvites.delete(invId);
         changed = true;
       }
     }
     if (changed) {
-      this.onUpdate(this.getPeers());
+      this.onInviteUpdate?.([...this.discoveredInvites.values()]);
+    }
+    const cutoff = nowMs - Math.max(this.refreshIntervalMs * 4, 60_000);
+    let peerChanged = false;
+    for (const [peerId, peer] of this.discovered) {
+      if (peer.lastSeenAt < cutoff) {
+        this.discovered.delete(peerId);
+        peerChanged = true;
+      }
+    }
+    if (peerChanged) {
+      this.onUpdate?.(this.getPeers());
     }
   }
 }

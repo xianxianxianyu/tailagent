@@ -2,6 +2,8 @@ import type { Context } from '@deepseek-ai/cordis';
 import { HarnessError } from '@deepseek-ai/dsh-error';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import {
+  isGuestAgentPolicy,
+  isInviteId,
   isPeerId,
   isRoomId,
   TailAgentError,
@@ -234,6 +236,73 @@ export function registerTailAgentTools(ctx: Context, node: TailAgentNode): () =>
               ...(args.afterSeq !== undefined ? { afterSeq: args.afterSeq } : {}),
               limit: args.limit ?? 100,
             }));
+          } catch (err) {
+            rethrowToolError(err);
+          }
+        },
+      }),
+    ),
+
+    ctx.tools.register(
+      defineTool({
+        name: 'tailagent_room_invite_lan',
+        description: 'Open an ephemeral privacy-minimal LAN Room Invite (6-digit code + ta:// short link) for a room you own. Automatically stops mDNS advertising when expired, exhausted, or revoked.',
+        host: 'independent',
+        parameters: {
+          roomId: { type: 'string', required: true, description: 'Room ID you own.' },
+          ttlSeconds: { type: 'integer', description: 'Invite window lifetime in seconds (default 300).' },
+          maxGuests: { type: 'integer', description: 'Maximum guests allowed via this invite (1..10, default 1).' },
+          hostAlias: { type: 'string', description: 'Optional public alias for the host inside this invite.' },
+          historyBackfill: { type: 'integer', description: 'Number of recent messages guests may see (default 0).' },
+          guestAgentPolicy: { type: 'string', enum: ['h2h_only', 'approve_on_mention', 'open_a2a'], description: 'Guest @agent guardrail policy (default approve_on_mention).' },
+          requireKnock: { type: 'boolean', description: 'Require host approval when a guest submits the valid code (default true).' },
+        },
+        output: {
+          schema: { type: 'json' },
+          render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        async execute(args) {
+          try {
+            if (!isRoomId(args.roomId)) {
+              throw new TailAgentToolError('INVALID_ROOM_ID', `Invalid roomId: ${args.roomId}`);
+            }
+            if (args.guestAgentPolicy !== undefined && !isGuestAgentPolicy(args.guestAgentPolicy)) {
+              throw new TailAgentToolError('INVALID_POLICY', `Invalid guestAgentPolicy: ${args.guestAgentPolicy}`);
+            }
+            return toJsonValue(node.createRoomInvite({
+              roomId: args.roomId,
+              ...(args.ttlSeconds !== undefined ? { ttlSeconds: args.ttlSeconds } : {}),
+              ...(args.maxGuests !== undefined ? { maxGuests: args.maxGuests } : {}),
+              ...(args.hostAlias !== undefined ? { hostAlias: args.hostAlias } : {}),
+              ...(args.historyBackfill !== undefined ? { historyBackfill: args.historyBackfill } : {}),
+              ...(args.guestAgentPolicy !== undefined ? { guestAgentPolicy: args.guestAgentPolicy } : {}),
+              ...(args.requireKnock !== undefined ? { requireKnock: args.requireKnock } : {}),
+            }));
+          } catch (err) {
+            rethrowToolError(err);
+          }
+        },
+      }),
+    ),
+
+    ctx.tools.register(
+      defineTool({
+        name: 'tailagent_room_invite_revoke',
+        description: 'Revoke an active LAN Room Invite and immediately stop advertising it on LAN mDNS.',
+        host: 'independent',
+        parameters: {
+          inviteId: { type: 'string', required: true, description: 'Invite ID to revoke.' },
+        },
+        output: {
+          schema: { type: 'json' },
+          render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        async execute(args) {
+          try {
+            if (!isInviteId(args.inviteId)) {
+              throw new TailAgentToolError('INVALID_INVITE_ID', `Invalid inviteId: ${args.inviteId}`);
+            }
+            return toJsonValue(node.revokeRoomInvite(args.inviteId));
           } catch (err) {
             rethrowToolError(err);
           }

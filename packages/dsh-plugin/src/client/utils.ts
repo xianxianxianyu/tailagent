@@ -83,6 +83,19 @@ export function resolveMessageMember(msg: RoomMessage, room: Room | null): RoomM
   return undefined;
 }
 
+export function formatDurationMMSS(totalSeconds: number): string {
+  const clamped = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+export function formatSixDigitSpaced(code: string): string {
+  const clean = code.replace(/\D/g, '');
+  if (clean.length === 6) return `${clean.slice(0, 3)} ${clean.slice(3)}`;
+  return code;
+}
+
 export function resolveHumanDevicesInfo(
   member: RoomMember,
   snapshot: TailAgentStateSnapshot | null,
@@ -93,7 +106,7 @@ export function resolveHumanDevicesInfo(
   readonly hasLocal: boolean;
   readonly allLocal: boolean;
   readonly primaryLabel: string;
-  readonly primaryTrust: 'local' | 'tailnet' | 'shared' | 'lan';
+  readonly primaryTrust: 'local' | 'tailnet' | 'shared' | 'lan' | 'guest';
 } {
   const deviceIds = getMemberDevicePeerIds(member);
   const infos = deviceIds.map((id) => peerBadgeInfo(id, snapshot));
@@ -103,6 +116,17 @@ export function resolveHumanDevicesInfo(
   const anyOnline = infos.some((info) => info.online);
   const deviceNames = infos.map((info) => info.machine);
   const primary = infos[0] ?? { label: 'LAN', trust: 'lan' as const };
+  if (member.isGuest) {
+    return {
+      deviceIds,
+      deviceNames: [member.displayName],
+      anyOnline,
+      hasLocal,
+      allLocal,
+      primaryLabel: 'GUEST',
+      primaryTrust: 'guest',
+    };
+  }
   const primaryTrust = hasLocal ? 'local' : primary.trust;
   const primaryLabel = hasLocal ? 'Local' : primary.label;
   return {
@@ -135,7 +159,7 @@ export function shouldGroupMessage(prev: RoomMessage | undefined, curr: RoomMess
 export function peerBadgeInfo(
   peerId: string,
   snapshot: TailAgentStateSnapshot | null,
-): { readonly label: string; readonly machine: string; readonly online: boolean; readonly trust: 'local' | 'tailnet' | 'shared' | 'lan'; readonly peer: MatchedPeer | null } {
+): { readonly label: string; readonly machine: string; readonly online: boolean; readonly trust: 'local' | 'tailnet' | 'shared' | 'lan' | 'guest'; readonly peer: MatchedPeer | null } {
   if (!snapshot || peerId === snapshot.self.peerId) {
     return {
       label: 'Local',
@@ -147,6 +171,16 @@ export function peerBadgeInfo(
   }
   const peer = snapshot.peers.find((p) => p.peerId === peerId) ?? null;
   if (!peer) {
+    const grant = snapshot.roomGuests?.find((g) => g.peerId === peerId) ?? null;
+    if (grant) {
+      return {
+        label: grant.role === 'guest' ? 'GUEST' : 'Host',
+        machine: grant.displayName,
+        online: Boolean(grant.connected),
+        trust: grant.role === 'guest' ? 'guest' : 'lan',
+        peer: null,
+      };
+    }
     return {
       label: peerId.slice(0, 8),
       machine: peerId.slice(0, 10),

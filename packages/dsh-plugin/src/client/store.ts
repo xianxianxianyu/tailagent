@@ -1,9 +1,15 @@
 import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store';
 import type {
+  AgentWakeApprovalRecord,
+  DiscoveredLanInvite,
+  GuestAgentPolicy,
+  JoinLanRoomResponse,
   MatchedPeer,
   PairingCodeRecord,
   PublicNodeInfo,
   Room,
+  RoomInviteRecord,
+  RoomKnockRecord,
   RoomMessage,
   TailAgentEvent,
   TailAgentStateSnapshot,
@@ -20,6 +26,15 @@ export interface ToastNotice {
   readonly tone: 'success' | 'info' | 'warning' | 'error';
 }
 
+export interface PendingKnockClientState {
+  readonly knockId: string;
+  readonly roomAlias: string;
+  readonly hostAlias: string;
+  readonly status: 'pending' | 'approved' | 'rejected' | 'expired';
+  readonly roomId?: string;
+  readonly error?: string;
+}
+
 export interface TailAgentClientState {
   readonly snapshot: TailAgentStateSnapshot | null;
   readonly loading: boolean;
@@ -32,6 +47,7 @@ export interface TailAgentClientState {
   readonly unreadByRoom: Readonly<Record<string, number>>;
   readonly isPanelActive: boolean;
   readonly memberDrawerOpen: boolean;
+  readonly pendingKnockClient: PendingKnockClientState | null;
   readonly toast: ToastNotice | null;
 }
 
@@ -129,6 +145,7 @@ export class TailAgentClientStore {
     unreadByRoom: {},
     isPanelActive: false,
     memberDrawerOpen: readMemberDrawerPreference(),
+    pendingKnockClient: null,
     toast: null,
   });
 
@@ -454,6 +471,90 @@ export class TailAgentClientStore {
           this.showToast(event.remote ? 'Peer dismatched (remote)' : 'Peer dismatched and tombstoned', 'warning');
         }
         return;
+
+      case 'invite.updated':
+        if (snap) {
+          this.patch({
+            snapshot: { ...snap, roomInvites: event.invites, lanStealth: event.lanStealth },
+          });
+        }
+        return;
+
+      case 'lan_invites.discovered':
+        if (snap) {
+          this.patch({ snapshot: { ...snap, discoveredLanInvites: event.invites } });
+        }
+        return;
+
+      case 'room.knock':
+        if (snap) {
+          const exists = snap.pendingKnocks.some((k) => k.knockId === event.knock.knockId);
+          const pendingKnocks = exists
+            ? snap.pendingKnocks
+            : [event.knock, ...snap.pendingKnocks];
+          this.patch({ snapshot: { ...snap, pendingKnocks } });
+        } else {
+          void this.refresh();
+        }
+        return;
+
+      case 'room.knock_resolved':
+        if (snap) {
+          this.patch({
+            snapshot: {
+              ...snap,
+              pendingKnocks: snap.pendingKnocks.filter((k) => k.knockId !== event.knockId),
+            },
+          });
+        }
+        return;
+
+      case 'room.knock_result': {
+        const current = prev.pendingKnockClient;
+        if (current && current.knockId === event.knockId) {
+          this.patch({
+            pendingKnockClient: {
+              ...current,
+              status: event.status,
+              ...(event.roomId ? { roomId: event.roomId } : {}),
+              ...(event.error ? { error: event.error } : {}),
+            },
+          });
+        }
+        if (event.status === 'approved' && event.roomId) {
+          void this.refresh({ reloadActiveMessages: true }).then(() => {
+            this.selectRoom(event.roomId!);
+          });
+        }
+        return;
+      }
+
+      case 'room.agent_approval':
+        if (snap) {
+          const exists = snap.pendingAgentApprovals.some((a) => a.approvalId === event.approval.approvalId);
+          const pendingAgentApprovals = exists
+            ? snap.pendingAgentApprovals
+            : [event.approval, ...snap.pendingAgentApprovals];
+          this.patch({ snapshot: { ...snap, pendingAgentApprovals } });
+        } else {
+          void this.refresh();
+        }
+        return;
+
+      case 'room.agent_approval_resolved':
+        if (snap) {
+          this.patch({
+            snapshot: {
+              ...snap,
+              pendingAgentApprovals: snap.pendingAgentApprovals.filter((a) => a.approvalId !== event.approvalId),
+            },
+          });
+        }
+        return;
+
+      case 'room.guest_revoked':
+        void this.refresh({ reloadActiveMessages: true });
+        return;
     }
   }
 
@@ -532,5 +633,111 @@ export class TailAgentClientStore {
     const self = await rpcCall('updateProfile', { displayName, agentHandle }, this.abort.signal);
     await this.refresh();
     return self;
+  };
+
+  clearPendingKnockClient = (): void => {
+    if (this.state.getSnapshot().pendingKnockClient !== null) {
+      this.patch({ pendingKnockClient: null });
+    }
+  };
+
+  createRoomInvite = async (input: {
+    readonly roomId: string;
+    readonly ttlSeconds?: number;
+    readonly maxGuests?: number;
+    readonly roomAlias?: string;
+    readonly hostAlias?: string;
+    readonly historyBackfill?: number;
+    readonly guestAgentPolicy?: GuestAgentPolicy;
+    readonly requireKnock?: boolean;
+  }): Promise<RoomInviteRecord> => {
+    const invite = await rpcCall('createRoomInvite', input, this.abort.signal);
+    await this.refresh();
+    return invite;
+  };
+
+  revokeRoomInvite = async (inviteId: string): Promise<RoomInviteRecord> => {
+    const invite = await rpcCall('revokeRoomInvite', { inviteId }, this.abort.signal);
+    await this.refresh();
+    return invite;
+  };
+
+  refreshLanInvites = async (): Promise<readonly DiscoveredLanInvite[]> => {
+    const { invites } = await rpcCall('refreshLanInvites', {}, this.abort.signal);
+    const snap = this.state.getSnapshot().snapshot;
+    if (snap) {
+      this.patch({ snapshot: { ...snap, discoveredLanInvites: invites } });
+    }
+    return invites;
+  };
+
+  joinLanRoom = async (input: {
+    readonly target: string;
+    readonly guestAlias?: string;
+    readonly inviteId?: string;
+  }): Promise<JoinLanRoomResponse> => {
+    const res = await rpcCall('joinLanRoom', input, this.abort.signal);
+    if (res.status === 'pending_knock') {
+      this.patch({
+        pendingKnockClient: {
+          knockId: res.knockId,
+          roomAlias: res.roomAlias,
+          hostAlias: res.hostAlias,
+          status: 'pending',
+        },
+      });
+    } else {
+      await this.refresh({ reloadActiveMessages: true });
+      this.selectRoom(res.roomId);
+    }
+    return res;
+  };
+
+  approveRoomKnock = async (knockId: string): Promise<Room> => {
+    const room = await rpcCall('approveRoomKnock', { knockId }, this.abort.signal);
+    await this.refresh({ reloadActiveMessages: true });
+    return room;
+  };
+
+  rejectRoomKnock = async (knockId: string): Promise<RoomKnockRecord> => {
+    const knock = await rpcCall('rejectRoomKnock', { knockId }, this.abort.signal);
+    await this.refresh();
+    return knock;
+  };
+
+  setRoomGuestAgentPolicy = async (roomId: string, policy: GuestAgentPolicy): Promise<Room> => {
+    const room = await rpcCall('setRoomGuestAgentPolicy', { roomId, policy }, this.abort.signal);
+    await this.refresh();
+    return room;
+  };
+
+  approveAgentWake = async (approvalId: string): Promise<AgentWakeApprovalRecord> => {
+    const approval = await rpcCall('approveAgentWake', { approvalId }, this.abort.signal);
+    await this.refresh({ reloadActiveMessages: true });
+    return approval;
+  };
+
+  denyAgentWake = async (approvalId: string): Promise<AgentWakeApprovalRecord> => {
+    const approval = await rpcCall('denyAgentWake', { approvalId }, this.abort.signal);
+    await this.refresh({ reloadActiveMessages: true });
+    return approval;
+  };
+
+  kickRoomGuest = async (roomId: string, peerId: string, reason = 'kicked'): Promise<Room> => {
+    const room = await rpcCall('kickRoomGuest', { roomId, peerId, reason }, this.abort.signal);
+    await this.refresh({ reloadActiveMessages: true });
+    return room;
+  };
+
+  promoteGuestToPeer = async (roomId: string, peerId: string): Promise<{ readonly peer: MatchedPeer; readonly room: Room }> => {
+    const res = await rpcCall('promoteGuestToPeer', { roomId, peerId }, this.abort.signal);
+    await this.refresh({ reloadActiveMessages: true });
+    return res;
+  };
+
+  closeRoom = async (roomId: string, reason = 'owner-closed'): Promise<Room> => {
+    const room = await rpcCall('closeRoom', { roomId, reason }, this.abort.signal);
+    await this.refresh({ reloadActiveMessages: true });
+    return room;
   };
 }

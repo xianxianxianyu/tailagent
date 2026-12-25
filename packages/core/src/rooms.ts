@@ -4,7 +4,7 @@ import {
   deriveHumanHandleFromLogin,
   type LocalIdentity,
 } from './identity.ts';
-import type { WsFrame } from './protocol.ts';
+import type { WsFrame, WsPromotedHostPeer } from './protocol.ts';
 import { resolveMentionedAgents, type RoomRouter } from './router.ts';
 import type { TailAgentStorage } from './storage.ts';
 import type { PeerTransport } from './transport.ts';
@@ -15,18 +15,25 @@ import {
   isTaggedTailscaleLogin,
   memberHasDevice,
   noopLogger,
+  parseApprovalId,
   parseChainId,
   parseMemberId,
   parseMessageId,
   parseRoomId,
   TailAgentError,
+  type AgentWakeApprovalRecord,
+  type ApprovalId,
   type ChainId,
+  type GuestAgentPolicy,
   type Logger,
   type MemberId,
   type MessageId,
+  type PeerConnectionAuth,
   type PeerId,
   type Room,
+  type RoomGrantRecord,
   type RoomId,
+  type RoomInviteRecord,
   type RoomMember,
   type RoomMessage,
 } from './types.ts';
@@ -53,6 +60,10 @@ function makeMessageId(): MessageId {
 
 function makeChainId(): ChainId {
   return parseChainId(`ch_${randomBytes(10).toString('base64url')}`);
+}
+
+function makeApprovalId(): ApprovalId {
+  return parseApprovalId(`apr_${randomBytes(10).toString('base64url')}`);
 }
 
 function pickUniqueHandle(base: string, used: Set<string>): string {
@@ -135,6 +146,8 @@ function areMemberListsEqual(a: readonly RoomMember[], b: readonly RoomMember[])
       ma.displayName !== mb.displayName ||
       ma.joinedAt !== mb.joinedAt ||
       ma.accountKey !== mb.accountKey ||
+      Boolean(ma.isGuest) !== Boolean(mb.isGuest) ||
+      ma.guestInviteId !== mb.guestInviteId ||
       !areStringArraysEqual(ma.devicePeerIds, mb.devicePeerIds)
     ) {
       return false;
@@ -147,6 +160,10 @@ export interface RoomEventCallbacks {
   readonly onRoomUpdated: (room: Room) => void;
   readonly onRoomMessage: (message: RoomMessage) => void;
   readonly onCircuitBreaker: (roomId: RoomId, chainId: ChainId, hop: number, maxHops: number) => void;
+  readonly onAgentApprovalCreated?: (approval: AgentWakeApprovalRecord) => void;
+  readonly onAgentApprovalResolved?: (approvalId: ApprovalId, roomId: RoomId, status: 'approved' | 'denied') => void;
+  readonly onRoomGuestRevoked?: (roomId: RoomId, peerId: PeerId, reason: string) => void;
+  readonly onGuestPromotedByHost?: (roomId: RoomId, hostPeer: WsPromotedHostPeer) => void;
 }
 
 export class RoomEngine {
@@ -199,7 +216,11 @@ export class RoomEngine {
 
   normalizeRoom(room: Room, options?: { readonly persist?: boolean }): { readonly room: Room; readonly changed: boolean } {
     const agents = room.members.filter((m) => m.kind === 'agent');
-    const usedHandles = new Set<string>(agents.map((a) => a.handle.toLowerCase()));
+    const guestHumans = room.members.filter((m) => m.kind === 'human' && m.isGuest);
+    const usedHandles = new Set<string>([
+      ...agents.map((a) => a.handle.toLowerCase()),
+      ...guestHumans.map((g) => g.handle.toLowerCase()),
+    ]);
 
     interface HumanGroup {
       readonly accountKey: string;
@@ -215,7 +236,7 @@ export class RoomEngine {
     const groupOrder: string[] = [];
 
     for (const member of room.members) {
-      if (member.kind !== 'human') continue;
+      if (member.kind !== 'human' || member.isGuest) continue;
 
       if (member.accountKey) {
         if (member.accountKey.startsWith('ts:') && isTaggedTailscaleLogin(member.accountKey.slice(3))) {
@@ -328,7 +349,14 @@ export class RoomEngine {
       });
     }
 
-    const nextMembers: RoomMember[] = [...normalizedHumans, ...agents];
+    const normalizedGuestHumans: RoomMember[] = guestHumans.map((g) => ({
+      ...g,
+      accountKey: `peer:${g.peerId}`,
+      devicePeerIds: [g.peerId],
+      isGuest: true,
+    }));
+
+    const nextMembers: RoomMember[] = [...normalizedHumans, ...normalizedGuestHumans, ...agents];
     const changed = !areMemberListsEqual(room.members, nextMembers);
     if (!changed) {
       return { room, changed: false };
@@ -533,6 +561,8 @@ export class RoomEngine {
       maxHops,
       nextSeq: 1,
       circuitBrokenChainId: null,
+      guestAgentPolicy: 'approve_on_mention',
+      closedAt: null,
       createdAt: nowMs,
       updatedAt: nowMs,
       members: [...humanMembers, ...agentMembers],
@@ -547,6 +577,9 @@ export class RoomEngine {
     const rawRoom = this.storage.getRoom(roomId);
     if (!rawRoom) {
       throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${roomId}`, 404);
+    }
+    if (rawRoom.closedAt !== null) {
+      throw new TailAgentError('ROOM_CLOSED', 'Cannot invite peers to a closed room', 409);
     }
     const { room } = this.normalizeRoom(rawRoom, { persist: true });
     if (room.ownerPeerId !== this.identity.peerId) {
@@ -754,12 +787,477 @@ export class RoomEngine {
     for (const rawRoom of hosted) {
       const { room } = this.normalizeRoom(rawRoom, { persist: true });
       if (!getRoomPeerIds(room).has(peerId)) continue;
+      if (this.storage.getActiveRoomGrant(room.roomId, peerId, 'guest')) continue;
       const messages = this.storage.getRoomMessages(room.roomId, { afterSeq: 0, limit: 1000 });
       this.transport.sendFrame(peerId, { type: 'room.sync', room, messages });
     }
   }
 
-  handleIncomingFrame(fromPeerId: PeerId, frame: WsFrame): void {
+  syncRoomToGuest(roomId: RoomId, guestPeerId: PeerId): void {
+    const rawRoom = this.storage.getRoom(roomId);
+    if (!rawRoom || rawRoom.ownerPeerId !== this.identity.peerId || rawRoom.closedAt !== null) return;
+    const grant = this.storage.getActiveRoomGrant(roomId, guestPeerId, 'guest');
+    if (!grant) return;
+    const { room } = this.normalizeRoom(rawRoom, { persist: true });
+    const messages = this.storage.getGuestVisibleMessages(roomId, grant.joinedSeq, grant.historyBackfill, 1000);
+    this.transport.sendFrameToRoomGuest(roomId, guestPeerId, {
+      type: 'room.sync',
+      room: this.projectRoomForGuest(room, grant),
+      messages: messages.map((m) => this.projectMessageForGuest(m, room, grant)),
+    });
+  }
+
+  admitRoomGuest(input: {
+    readonly roomId: RoomId;
+    readonly invite: RoomInviteRecord;
+    readonly guestPeerId: PeerId;
+    readonly guestPublicKey: string;
+    readonly guestDisplayName: string;
+    readonly guestAgentHandle: string;
+    readonly guestEndpoints: readonly string[];
+  }): Room {
+    const rawRoom = this.storage.getRoom(input.roomId);
+    if (!rawRoom) {
+      throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${input.roomId}`, 404);
+    }
+    if (rawRoom.ownerPeerId !== this.identity.peerId) {
+      throw new TailAgentError('NOT_ROOM_OWNER', 'Only the room owner can admit guests', 403);
+    }
+    if (rawRoom.closedAt !== null) {
+      throw new TailAgentError('ROOM_CLOSED', 'Room is closed', 409);
+    }
+    const { room } = this.normalizeRoom(rawRoom, { persist: true });
+    const nowMs = this.now();
+    const joinedSeq = Math.max(0, room.nextSeq - 1);
+
+    this.storage.upsertRoomGrant({
+      roomId: room.roomId,
+      peerId: input.guestPeerId,
+      role: 'guest',
+      publicKey: input.guestPublicKey,
+      displayName: input.guestDisplayName,
+      agentHandle: input.guestAgentHandle,
+      endpoints: input.guestEndpoints,
+      inviteId: input.invite.inviteId,
+      hostAlias: input.invite.hostAlias,
+      joinedAt: nowMs,
+      joinedSeq,
+      historyBackfill: input.invite.historyBackfill,
+    });
+
+    const filteredMembers = room.members.filter((m) => m.peerId !== input.guestPeerId);
+    const usedHandles = new Set(filteredMembers.map((m) => m.handle.toLowerCase()));
+    const guestHumanHandle = pickUniqueHumanHandle(input.guestAgentHandle, usedHandles);
+    const guestAgentHandle = pickUniqueHandle(`${input.guestAgentHandle}-agent`, usedHandles);
+
+    const nextMembers: RoomMember[] = [
+      ...filteredMembers,
+      {
+        memberId: makeAccountHumanMemberId(`peer:${input.guestPeerId}`),
+        peerId: input.guestPeerId,
+        kind: 'human',
+        handle: guestHumanHandle,
+        displayName: input.guestDisplayName,
+        joinedAt: nowMs,
+        accountKey: `peer:${input.guestPeerId}`,
+        devicePeerIds: [input.guestPeerId],
+        isGuest: true,
+        guestInviteId: input.invite.inviteId,
+      },
+      {
+        memberId: makeAgentMemberId(input.guestPeerId),
+        peerId: input.guestPeerId,
+        kind: 'agent',
+        handle: guestAgentHandle,
+        displayName: input.guestDisplayName,
+        joinedAt: nowMs,
+        isGuest: true,
+        guestInviteId: input.invite.inviteId,
+      },
+    ];
+
+    const savedRoom = this.storage.upsertRoom({
+      ...room,
+      updatedAt: nowMs,
+      members: nextMembers,
+    });
+
+    const { message: notice, room: updatedRoom } = this.storage.appendPrimaryMessage({
+      roomId: savedRoom.roomId,
+      messageId: makeMessageId(),
+      senderMemberId: this.findLocalSystemSenderMemberId(savedRoom),
+      senderPeerId: this.identity.peerId,
+      senderKind: 'system',
+      senderHandle: 'system',
+      content: `Guest ${input.guestDisplayName} joined the room.`,
+      mentions: [],
+      hop: 0,
+      maxHops: savedRoom.maxHops,
+      chainId: makeChainId(),
+      createdAt: nowMs,
+    });
+
+    this.callbacks.onRoomUpdated(updatedRoom);
+    this.callbacks.onRoomMessage(notice);
+    this.broadcastRoomSync(updatedRoom);
+    return updatedRoom;
+  }
+
+  setRoomGuestAgentPolicy(roomId: RoomId, policy: GuestAgentPolicy): Room {
+    const rawRoom = this.storage.getRoom(roomId);
+    if (!rawRoom) {
+      throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${roomId}`, 404);
+    }
+    if (rawRoom.ownerPeerId !== this.identity.peerId) {
+      throw new TailAgentError('NOT_ROOM_OWNER', 'Only the room owner can change guest @agent policy', 403);
+    }
+    const updated = this.storage.setRoomGuestAgentPolicy(roomId, policy, this.now());
+    if (!updated) {
+      throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${roomId}`, 404);
+    }
+    this.callbacks.onRoomUpdated(updated);
+    this.broadcastRoomSync(updated);
+    return updated;
+  }
+
+  approveAgentWake(approvalId: ApprovalId): AgentWakeApprovalRecord {
+    const approval = this.storage.getAgentWakeApproval(approvalId);
+    if (!approval) {
+      throw new TailAgentError('APPROVAL_NOT_FOUND', `Approval not found: ${approvalId}`, 404);
+    }
+    if (approval.status !== 'pending') {
+      throw new TailAgentError('APPROVAL_ALREADY_RESOLVED', `Approval already ${approval.status}`, 409);
+    }
+    const room = this.storage.getRoom(approval.roomId);
+    if (!room || room.ownerPeerId !== this.identity.peerId) {
+      throw new TailAgentError('NOT_ROOM_OWNER', 'Only the room owner can approve guest @agent wakeups', 403);
+    }
+    if (room.closedAt !== null) {
+      throw new TailAgentError('ROOM_CLOSED', 'Room is closed', 409);
+    }
+    const triggerMessage = this.storage.getRoomMessageById(approval.messageId);
+    if (!triggerMessage) {
+      throw new TailAgentError('MESSAGE_NOT_FOUND', 'Trigger message no longer exists', 404);
+    }
+    const resolved = this.storage.resolveAgentWakeApproval(approvalId, 'approved', this.now())!;
+    this.callbacks.onAgentApprovalResolved?.(approvalId, approval.roomId, 'approved');
+    this.router.triggerApprovedWake(room, triggerMessage, approval.targetAgentMemberId);
+    return resolved;
+  }
+
+  denyAgentWake(approvalId: ApprovalId): AgentWakeApprovalRecord {
+    const approval = this.storage.getAgentWakeApproval(approvalId);
+    if (!approval) {
+      throw new TailAgentError('APPROVAL_NOT_FOUND', `Approval not found: ${approvalId}`, 404);
+    }
+    if (approval.status !== 'pending') {
+      throw new TailAgentError('APPROVAL_ALREADY_RESOLVED', `Approval already ${approval.status}`, 409);
+    }
+    const room = this.storage.getRoom(approval.roomId);
+    if (!room || room.ownerPeerId !== this.identity.peerId) {
+      throw new TailAgentError('NOT_ROOM_OWNER', 'Only the room owner can deny guest @agent wakeups', 403);
+    }
+    const nowMs = this.now();
+    const resolved = this.storage.resolveAgentWakeApproval(approvalId, 'denied', nowMs)!;
+    this.callbacks.onAgentApprovalResolved?.(approvalId, approval.roomId, 'denied');
+    const { message: notice, room: updatedRoom } = this.storage.appendPrimaryMessage({
+      roomId: room.roomId,
+      messageId: makeMessageId(),
+      senderMemberId: this.findLocalSystemSenderMemberId(room),
+      senderPeerId: this.identity.peerId,
+      senderKind: 'system',
+      senderHandle: 'system',
+      content: `Host declined @${approval.targetAgentHandle} request from ${approval.guestDisplayName}.`,
+      mentions: [],
+      hop: 0,
+      maxHops: room.maxHops,
+      chainId: makeChainId(),
+      createdAt: nowMs,
+    });
+    this.callbacks.onRoomUpdated(updatedRoom);
+    this.callbacks.onRoomMessage(notice);
+    this.broadcastRoomMessage(updatedRoom, notice);
+    return resolved;
+  }
+
+  kickRoomGuest(roomId: RoomId, peerId: PeerId, reason = 'kicked'): Room {
+    const rawRoom = this.storage.getRoom(roomId);
+    if (!rawRoom) {
+      throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${roomId}`, 404);
+    }
+    if (rawRoom.ownerPeerId !== this.identity.peerId) {
+      throw new TailAgentError('NOT_ROOM_OWNER', 'Only the room owner can kick guests', 403);
+    }
+    const grant = this.storage.getRoomGrant(roomId, peerId, 'guest');
+    const isGuestMember = rawRoom.members.some((m) => m.peerId === peerId && m.isGuest);
+    if (!grant && !isGuestMember) {
+      throw new TailAgentError('GUEST_NOT_FOUND', `Guest ${peerId} not found in room ${roomId}`, 404);
+    }
+
+    const nowMs = this.now();
+    this.storage.revokeRoomGrant(roomId, peerId, 'guest', nowMs, reason);
+    const deniedIds = this.storage.denyPendingAgentApprovalsForGuest(roomId, peerId, nowMs);
+    for (const approvalId of deniedIds) {
+      this.callbacks.onAgentApprovalResolved?.(approvalId, roomId, 'denied');
+    }
+
+    const { removedMembers, room: afterRemove } = this.storage.removePeerFromRoom(roomId, peerId, nowMs);
+    const targetRoom = afterRemove ?? rawRoom;
+    const label = grant?.displayName ?? removedMembers.find((m) => m.kind === 'human')?.displayName ?? peerId;
+
+    const { message: notice, room: updatedRoom } = this.storage.appendPrimaryMessage({
+      roomId,
+      messageId: makeMessageId(),
+      senderMemberId: this.findLocalSystemSenderMemberId(targetRoom),
+      senderPeerId: this.identity.peerId,
+      senderKind: 'system',
+      senderHandle: 'system',
+      content: `Guest ${label} was removed from the room (${reason}).`,
+      mentions: [],
+      hop: 0,
+      maxHops: targetRoom.maxHops,
+      chainId: makeChainId(),
+      createdAt: nowMs,
+    });
+
+    this.transport.severRoomGuest(
+      roomId,
+      peerId,
+      reason,
+      { type: 'room.member_removed', roomId, peerId, notice },
+      4403,
+    );
+
+    this.callbacks.onRoomUpdated(updatedRoom);
+    this.callbacks.onRoomMessage(notice);
+    this.callbacks.onRoomGuestRevoked?.(roomId, peerId, reason);
+
+    for (const remoteId of this.uniqueRemoteTrustedPeerIds(updatedRoom)) {
+      this.transport.sendFrame(remoteId, { type: 'room.member_removed', roomId, peerId, notice });
+    }
+    for (const otherGuest of this.storage.listRoomGrants({ roomId, role: 'guest', activeOnly: true })) {
+      this.transport.sendFrameToRoomGuest(roomId, otherGuest.peerId, {
+        type: 'room.member_removed',
+        roomId,
+        peerId,
+        notice: this.projectMessageForGuest(notice, updatedRoom, otherGuest),
+      });
+    }
+    return updatedRoom;
+  }
+
+  closeRoom(roomId: RoomId, reason = 'owner-closed'): Room {
+    const rawRoom = this.storage.getRoom(roomId);
+    if (!rawRoom) {
+      throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${roomId}`, 404);
+    }
+    if (rawRoom.ownerPeerId !== this.identity.peerId) {
+      throw new TailAgentError('NOT_ROOM_OWNER', 'Only the room owner can close this room', 403);
+    }
+    if (rawRoom.closedAt !== null) {
+      return rawRoom;
+    }
+
+    const nowMs = this.now();
+    this.storage.revokeAllInvitesForRoom(roomId, nowMs);
+    const revokedGrants = this.storage.revokeAllGuestGrantsForRoom(roomId, nowMs, reason);
+    const deniedApprovalIds = this.storage.denyAllPendingAgentApprovalsForRoom(roomId, nowMs);
+    for (const approvalId of deniedApprovalIds) {
+      this.callbacks.onAgentApprovalResolved?.(approvalId, roomId, 'denied');
+    }
+
+    for (const grant of revokedGrants) {
+      this.storage.removePeerFromRoom(roomId, grant.peerId, nowMs);
+      this.transport.severRoomGuest(
+        roomId,
+        grant.peerId,
+        reason,
+        { type: 'room.closed', roomId, reason },
+        4403,
+      );
+      this.callbacks.onRoomGuestRevoked?.(roomId, grant.peerId, reason);
+    }
+
+    const closedRoom = this.storage.closeRoom(roomId, nowMs)!;
+    const { message: notice, room: updatedRoom } = this.storage.appendPrimaryMessage({
+      roomId,
+      messageId: makeMessageId(),
+      senderMemberId: this.findLocalSystemSenderMemberId(closedRoom),
+      senderPeerId: this.identity.peerId,
+      senderKind: 'system',
+      senderHandle: 'system',
+      content: `Room closed by owner (${reason}). All guest credentials were revoked.`,
+      mentions: [],
+      hop: 0,
+      maxHops: closedRoom.maxHops,
+      chainId: makeChainId(),
+      createdAt: nowMs,
+    });
+
+    this.router.interruptRoom(roomId);
+    this.callbacks.onRoomUpdated(updatedRoom);
+    this.callbacks.onRoomMessage(notice);
+    this.broadcastRoomSync(updatedRoom);
+    return updatedRoom;
+  }
+
+  promoteGuestMembers(roomId: RoomId, peerId: PeerId, hostInfo: WsPromotedHostPeer): Room {
+    const rawRoom = this.storage.getRoom(roomId);
+    if (!rawRoom) {
+      throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${roomId}`, 404);
+    }
+    if (rawRoom.ownerPeerId !== this.identity.peerId) {
+      throw new TailAgentError('NOT_ROOM_OWNER', 'Only the room owner can promote guests', 403);
+    }
+    const nowMs = this.now();
+    const guestGrant = this.storage.getRoomGrant(roomId, peerId, 'guest');
+    const promoted = this.storage.promoteRoomGuestMembers(roomId, peerId, nowMs) ?? rawRoom;
+    const label = guestGrant?.displayName ?? promoted.members.find((m) => m.peerId === peerId)?.displayName ?? peerId;
+
+    this.transport.sendFrameToRoomGuest(roomId, peerId, {
+      type: 'room.guest_promoted',
+      roomId,
+      hostPeer: hostInfo,
+    });
+
+    this.storage.revokeRoomGrant(roomId, peerId, 'guest', nowMs, 'promoted');
+    // Gracefully close the scoped guest socket so the newly trusted peer reconnects over the trusted WS channel.
+    const timer = setTimeout(() => {
+      this.transport.severRoomGuest(roomId, peerId, 'promoted', undefined, 1000);
+    }, 100);
+    timer.unref();
+
+    const { message: notice, room: updatedRoom } = this.storage.appendPrimaryMessage({
+      roomId,
+      messageId: makeMessageId(),
+      senderMemberId: this.findLocalSystemSenderMemberId(promoted),
+      senderPeerId: this.identity.peerId,
+      senderKind: 'system',
+      senderHandle: 'system',
+      content: `Guest ${label} was promoted to a Trusted Peer.`,
+      mentions: [],
+      hop: 0,
+      maxHops: promoted.maxHops,
+      chainId: makeChainId(),
+      createdAt: nowMs,
+    });
+
+    this.callbacks.onRoomUpdated(updatedRoom);
+    this.callbacks.onRoomMessage(notice);
+    this.broadcastRoomSync(updatedRoom);
+    return updatedRoom;
+  }
+
+  handleIncomingFrame(auth: PeerConnectionAuth, frame: WsFrame): void {
+    const fromPeerId = auth.peerId;
+
+    if (auth.kind === 'room-guest') {
+      const scopedRoomId = auth.scopedRoomId;
+      // Guest -> Host: strictly permit room.send targeting scopedRoomId only.
+      if (this.storage.getActiveRoomGrant(scopedRoomId, fromPeerId, 'guest')) {
+        if (frame.type !== 'room.send' || frame.roomId !== scopedRoomId) {
+          if (frame.type === 'room.send') {
+            this.transport.sendFrameToRoomGuest(scopedRoomId, fromPeerId, {
+              type: 'room.ack',
+              requestId: frame.requestId,
+              ok: false,
+              error: 'Room-scoped guest access denied',
+            });
+          }
+          return;
+        }
+        const room = this.storage.getRoom(scopedRoomId);
+        if (!room || room.ownerPeerId !== this.identity.peerId || room.closedAt !== null) {
+          this.transport.sendFrameToRoomGuest(scopedRoomId, fromPeerId, {
+            type: 'room.ack',
+            requestId: frame.requestId,
+            ok: false,
+            error: 'Room is closed or unavailable',
+          });
+          return;
+        }
+        try {
+          const msg = this.commitPrimaryMessage({
+            room,
+            senderPeerId: fromPeerId,
+            senderKind: frame.senderKind,
+            content: frame.content,
+            messageId: frame.messageId,
+            ...(frame.chainId ? { chainId: frame.chainId } : {}),
+            ...(frame.hop !== undefined ? { hop: frame.hop } : {}),
+          });
+          const grant = this.storage.getActiveRoomGrant(scopedRoomId, fromPeerId, 'guest');
+          this.transport.sendFrameToRoomGuest(scopedRoomId, fromPeerId, {
+            type: 'room.ack',
+            requestId: frame.requestId,
+            ok: true,
+            message: grant ? this.projectMessageForGuest(msg, room, grant) : msg,
+          });
+        } catch (err) {
+          this.transport.sendFrameToRoomGuest(scopedRoomId, fromPeerId, {
+            type: 'room.ack',
+            requestId: frame.requestId,
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return;
+      }
+
+      // Host -> Guest: strictly permit frames scoped to scopedRoomId from the granted host.
+      const hostGrant = this.storage.getActiveRoomGrant(scopedRoomId, fromPeerId, 'host');
+      if (!hostGrant) return;
+      switch (frame.type) {
+        case 'room.sync':
+          if (frame.room.roomId !== scopedRoomId || frame.room.ownerPeerId !== fromPeerId) return;
+          break;
+        case 'room.message':
+          if (frame.message.roomId !== scopedRoomId) return;
+          break;
+        case 'room.ack':
+          if (frame.ok && frame.message.roomId !== scopedRoomId) return;
+          break;
+        case 'room.member_removed':
+          if (frame.roomId !== scopedRoomId) return;
+          if (frame.peerId === this.identity.peerId) {
+            const nowMs = this.now();
+            this.storage.revokeRoomGrant(scopedRoomId, fromPeerId, 'host', nowMs, 'kicked');
+            this.storage.closeRoom(scopedRoomId, nowMs);
+            const closed = this.storage.getRoom(scopedRoomId);
+            if (closed) this.callbacks.onRoomUpdated(closed);
+            if (frame.notice) {
+              const { inserted } = this.storage.upsertReplicatedMessage(frame.notice);
+              if (inserted) this.callbacks.onRoomMessage(frame.notice);
+            }
+            this.callbacks.onRoomGuestRevoked?.(scopedRoomId, this.identity.peerId, 'kicked');
+            this.transport.severRoomGuest(scopedRoomId, fromPeerId, 'kicked', undefined, 4403);
+            return;
+          }
+          break;
+        case 'room.closed':
+          if (frame.roomId !== scopedRoomId) return;
+          {
+            const nowMs = this.now();
+            this.storage.revokeRoomGrant(scopedRoomId, fromPeerId, 'host', nowMs, frame.reason);
+            const closed = this.storage.closeRoom(scopedRoomId, nowMs);
+            if (closed) this.callbacks.onRoomUpdated(closed);
+            this.callbacks.onRoomGuestRevoked?.(scopedRoomId, this.identity.peerId, frame.reason);
+            this.transport.severRoomGuest(scopedRoomId, fromPeerId, frame.reason, undefined, 4403);
+          }
+          return;
+        case 'room.guest_promoted':
+          if (frame.roomId !== scopedRoomId) return;
+          if (frame.hostPeer.peerId !== fromPeerId || frame.hostPeer.publicKey !== hostGrant.publicKey) {
+            return;
+          }
+          this.storage.revokeRoomGrant(scopedRoomId, fromPeerId, 'host', this.now(), 'promoted');
+          this.callbacks.onGuestPromotedByHost?.(scopedRoomId, frame.hostPeer);
+          return;
+        default:
+          return;
+      }
+    }
+
     switch (frame.type) {
       case 'room.sync': {
         if (frame.room.ownerPeerId !== fromPeerId) {
@@ -892,6 +1390,9 @@ export class RoomEngine {
     if (!room) {
       throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${input.roomId}`, 404);
     }
+    if (room.closedAt !== null) {
+      throw new TailAgentError('ROOM_CLOSED', 'Room is closed', 409);
+    }
 
     if (room.ownerPeerId === this.identity.peerId) {
       return this.commitPrimaryMessage({
@@ -927,7 +1428,10 @@ export class RoomEngine {
       this.pendingAcks.set(requestId, { resolve, reject, timer });
     });
 
-    const sent = this.transport.sendFrame(room.ownerPeerId, frame);
+    const isHostGrant = this.storage.getActiveRoomGrant(room.roomId, room.ownerPeerId, 'host') !== undefined;
+    const sent = isHostGrant
+      ? this.transport.sendFrameToRoomHost(room.roomId, room.ownerPeerId, frame)
+      : this.transport.sendFrame(room.ownerPeerId, frame);
     if (!sent) {
       const pending = this.pendingAcks.get(requestId);
       if (pending) {
@@ -938,6 +1442,32 @@ export class RoomEngine {
     }
 
     return ackPromise;
+  }
+
+  private isPeerRoomGuest(room: Room, peerId: PeerId): boolean {
+    if (this.storage.getActiveRoomGrant(room.roomId, peerId, 'guest')) return true;
+    return room.members.some((m) => m.peerId === peerId && m.isGuest === true);
+  }
+
+  private projectRoomForGuest(room: Room, grant: RoomGrantRecord): Room {
+    const members: RoomMember[] = room.members.map((m) => {
+      const { accountKey: _strippedAccountKey, ...rest } = m;
+      if (m.kind === 'human' && !m.isGuest && m.peerId === room.ownerPeerId && grant.hostAlias) {
+        return { ...rest, displayName: grant.hostAlias };
+      }
+      if (m.isGuest && m.peerId === grant.peerId) {
+        return m;
+      }
+      return rest;
+    });
+    return { ...room, members };
+  }
+
+  private projectMessageForGuest(message: RoomMessage, room: Room, grant: RoomGrantRecord): RoomMessage {
+    if (grant.hostAlias && message.senderPeerId === room.ownerPeerId && message.senderKind !== 'system') {
+      return { ...message, senderDeviceName: grant.hostAlias };
+    }
+    return message;
   }
 
   private findLocalSystemSenderMemberId(room: Room): MemberId {
@@ -958,6 +1488,9 @@ export class RoomEngine {
     readonly hop?: number;
   }): RoomMessage {
     const { room } = this.normalizeRoom(input.room, { persist: true });
+    if (room.closedAt !== null) {
+      throw new TailAgentError('ROOM_CLOSED', 'Room is closed', 409);
+    }
     const sender = input.senderKind === 'human'
       ? room.members.find((m) => m.kind === 'human' && memberHasDevice(m, input.senderPeerId))
       : room.members.find((m) => m.kind === 'agent' && m.peerId === input.senderPeerId);
@@ -965,10 +1498,12 @@ export class RoomEngine {
       throw new TailAgentError('NOT_ROOM_MEMBER', `Sender is not a ${input.senderKind} member of room ${room.roomId}`, 403);
     }
 
+    const isSenderGuest = this.isPeerRoomGuest(room, input.senderPeerId);
     const mentionedAgents = resolveMentionedAgents(room, input.content, sender.memberId);
     const chainId = input.senderKind === 'human' ? makeChainId() : (input.chainId ?? makeChainId());
     const hop = input.senderKind === 'human' ? 0 : Math.max(1, input.hop ?? 1);
     const senderDeviceName = this.resolvePeerDisplayName(input.senderPeerId);
+    const nowMs = this.now();
 
     const { message, room: updatedRoom } = this.storage.appendPrimaryMessage({
       roomId: room.roomId,
@@ -982,12 +1517,12 @@ export class RoomEngine {
       hop,
       maxHops: room.maxHops,
       chainId,
-      createdAt: this.now(),
+      createdAt: nowMs,
       ...(input.senderKind === 'human'
         ? {
             senderDevicePeerId: input.senderPeerId,
             senderDeviceName,
-            resetCircuitBreaker: true,
+            resetCircuitBreaker: !isSenderGuest || room.guestAgentPolicy === 'open_a2a',
           }
         : {}),
     });
@@ -995,6 +1530,66 @@ export class RoomEngine {
     this.callbacks.onRoomUpdated(updatedRoom);
     this.callbacks.onRoomMessage(message);
     this.broadcastRoomMessage(updatedRoom, message);
+
+    const localMentionedAgents = mentionedAgents.filter((m) => m.peerId === this.identity.peerId);
+    if (isSenderGuest && localMentionedAgents.length > 0) {
+      const policy = updatedRoom.guestAgentPolicy;
+      if (policy === 'h2h_only') {
+        this.router.routeMessage(updatedRoom, message, { skipLocalWake: true, skipHumanInterrupt: true });
+        const { message: notice, room: afterNotice } = this.storage.appendPrimaryMessage({
+          roomId: updatedRoom.roomId,
+          messageId: makeMessageId(),
+          senderMemberId: this.findLocalSystemSenderMemberId(updatedRoom),
+          senderPeerId: this.identity.peerId,
+          senderKind: 'system',
+          senderHandle: 'system',
+          content: 'Guest @agent invocation is disabled in this room (H2H only).',
+          mentions: [],
+          hop: 0,
+          maxHops: updatedRoom.maxHops,
+          chainId: makeChainId(),
+          createdAt: this.now(),
+        });
+        this.callbacks.onRoomUpdated(afterNotice);
+        this.callbacks.onRoomMessage(notice);
+        this.broadcastRoomMessage(afterNotice, notice);
+        return message;
+      }
+
+      if (policy === 'approve_on_mention') {
+        this.router.routeMessage(updatedRoom, message, { skipLocalWake: true, skipHumanInterrupt: true });
+        const snippet = input.content.replace(/\s+/g, ' ').trim().slice(0, 240);
+        for (const targetAgent of localMentionedAgents) {
+          const approval = this.storage.insertAgentWakeApproval({
+            approvalId: makeApprovalId(),
+            roomId: updatedRoom.roomId,
+            messageId: message.messageId,
+            messageSeq: message.seq,
+            guestPeerId: input.senderPeerId,
+            guestDisplayName: sender.displayName,
+            guestHandle: sender.handle,
+            targetAgentMemberId: targetAgent.memberId,
+            targetAgentHandle: targetAgent.handle,
+            promptSnippet: snippet,
+            chainId,
+            hop,
+            createdAt: nowMs,
+          });
+          this.callbacks.onAgentApprovalCreated?.(approval);
+        }
+        return message;
+      }
+
+      // policy === 'open_a2a': wake directly (still bounded by maxHops and human takeover).
+      this.router.routeMessage(updatedRoom, message);
+      return message;
+    }
+
+    if (isSenderGuest && updatedRoom.guestAgentPolicy !== 'open_a2a') {
+      this.router.routeMessage(updatedRoom, message, { skipHumanInterrupt: true });
+      return message;
+    }
+
     this.router.routeMessage(updatedRoom, message);
     return message;
   }
@@ -1005,16 +1600,38 @@ export class RoomEngine {
     return [...ids];
   }
 
+  private uniqueRemoteTrustedPeerIds(room: Room): PeerId[] {
+    const guestIds = new Set(
+      this.storage.listRoomGrants({ roomId: room.roomId, role: 'guest', activeOnly: true }).map((g) => g.peerId),
+    );
+    return this.uniqueRemotePeerIds(room).filter((id) => !guestIds.has(id));
+  }
+
   private broadcastRoomSync(room: Room): void {
     const messages = this.storage.getRoomMessages(room.roomId, { afterSeq: 0, limit: 1000 });
-    for (const peerId of this.uniqueRemotePeerIds(room)) {
+    for (const peerId of this.uniqueRemoteTrustedPeerIds(room)) {
       this.transport.sendFrame(peerId, { type: 'room.sync', room, messages });
+    }
+    for (const grant of this.storage.listRoomGrants({ roomId: room.roomId, role: 'guest', activeOnly: true })) {
+      const guestMessages = this.storage.getGuestVisibleMessages(room.roomId, grant.joinedSeq, grant.historyBackfill, 1000);
+      this.transport.sendFrameToRoomGuest(room.roomId, grant.peerId, {
+        type: 'room.sync',
+        room: this.projectRoomForGuest(room, grant),
+        messages: guestMessages.map((m) => this.projectMessageForGuest(m, room, grant)),
+      });
     }
   }
 
   private broadcastRoomMessage(room: Room, message: RoomMessage): void {
-    for (const peerId of this.uniqueRemotePeerIds(room)) {
+    for (const peerId of this.uniqueRemoteTrustedPeerIds(room)) {
       this.transport.sendFrame(peerId, { type: 'room.message', message });
+    }
+    for (const grant of this.storage.listRoomGrants({ roomId: room.roomId, role: 'guest', activeOnly: true })) {
+      if (message.seq <= grant.joinedSeq) continue;
+      this.transport.sendFrameToRoomGuest(room.roomId, grant.peerId, {
+        type: 'room.message',
+        message: this.projectMessageForGuest(message, room, grant),
+      });
     }
   }
 }

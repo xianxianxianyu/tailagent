@@ -4,6 +4,9 @@ export type MessageId = string & { readonly __brand: 'MessageId' };
 export type MemberId = string & { readonly __brand: 'MemberId' };
 export type ChainId = string & { readonly __brand: 'ChainId' };
 export type ChallengeId = string & { readonly __brand: 'ChallengeId' };
+export type InviteId = string & { readonly __brand: 'InviteId' };
+export type KnockId = string & { readonly __brand: 'KnockId' };
+export type ApprovalId = string & { readonly __brand: 'ApprovalId' };
 
 const PEER_ID_PATTERN = /^ta_[A-Za-z0-9_-]{16,44}$/;
 const ROOM_ID_PATTERN = /^rm_[A-Za-z0-9_-]{8,64}$/;
@@ -11,6 +14,9 @@ const MESSAGE_ID_PATTERN = /^msg_[A-Za-z0-9_-]{8,64}$/;
 const MEMBER_ID_PATTERN = /^mb_[A-Za-z0-9_.:-]{4,96}$/;
 const CHAIN_ID_PATTERN = /^ch_[A-Za-z0-9_-]{8,64}$/;
 const CHALLENGE_ID_PATTERN = /^clg_[A-Za-z0-9_-]{8,64}$/;
+const INVITE_ID_PATTERN = /^inv_[A-Za-z0-9_-]{8,64}$/;
+const KNOCK_ID_PATTERN = /^knk_[A-Za-z0-9_-]{8,64}$/;
+const APPROVAL_ID_PATTERN = /^apr_[A-Za-z0-9_-]{8,64}$/;
 const HANDLE_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 export function isPeerId(value: unknown): value is PeerId {
@@ -35,6 +41,24 @@ export function isChainId(value: unknown): value is ChainId {
 
 export function isChallengeId(value: unknown): value is ChallengeId {
   return typeof value === 'string' && CHALLENGE_ID_PATTERN.test(value);
+}
+
+export function isInviteId(value: unknown): value is InviteId {
+  return typeof value === 'string' && INVITE_ID_PATTERN.test(value);
+}
+
+export function isKnockId(value: unknown): value is KnockId {
+  return typeof value === 'string' && KNOCK_ID_PATTERN.test(value);
+}
+
+export function isApprovalId(value: unknown): value is ApprovalId {
+  return typeof value === 'string' && APPROVAL_ID_PATTERN.test(value);
+}
+
+export type GuestAgentPolicy = 'h2h_only' | 'approve_on_mention' | 'open_a2a';
+
+export function isGuestAgentPolicy(value: unknown): value is GuestAgentPolicy {
+  return value === 'h2h_only' || value === 'approve_on_mention' || value === 'open_a2a';
 }
 
 export function isValidAgentHandle(value: unknown): value is string {
@@ -83,6 +107,27 @@ export function parseChallengeId(value: unknown): ChallengeId {
   return value;
 }
 
+export function parseInviteId(value: unknown): InviteId {
+  if (!isInviteId(value)) {
+    throw new Error(`Invalid InviteId: ${String(value)}`);
+  }
+  return value;
+}
+
+export function parseKnockId(value: unknown): KnockId {
+  if (!isKnockId(value)) {
+    throw new Error(`Invalid KnockId: ${String(value)}`);
+  }
+  return value;
+}
+
+export function parseApprovalId(value: unknown): ApprovalId {
+  if (!isApprovalId(value)) {
+    throw new Error(`Invalid ApprovalId: ${String(value)}`);
+  }
+  return value;
+}
+
 export interface Logger {
   debug(message: string, meta?: Record<string, unknown>): void;
   info(message: string, meta?: Record<string, unknown>): void;
@@ -124,6 +169,114 @@ export interface PublicNodeInfo {
     readonly userLogin: string;
     readonly sameTailnet: true;
   };
+}
+
+export interface StealthHelloInvitePreview {
+  readonly inviteId: InviteId;
+  readonly roomAlias: string;
+  readonly hostAlias: string;
+  readonly expiresAt: number;
+  readonly fingerprint: string;
+}
+
+export interface StealthHelloInfo {
+  readonly protocolVersion: 1;
+  readonly pluginVersion?: string;
+  readonly lanInviteOpen: boolean;
+  readonly invites?: readonly StealthHelloInvitePreview[];
+}
+
+export type PeerConnectionAuth =
+  | { readonly kind: 'trusted'; readonly peerId: PeerId }
+  | { readonly kind: 'room-guest'; readonly peerId: PeerId; readonly scopedRoomId: RoomId };
+
+export interface RoomInviteRecord {
+  readonly inviteId: InviteId;
+  readonly roomId: RoomId;
+  readonly code: string;
+  readonly roomAlias: string;
+  readonly hostAlias: string;
+  readonly shareLink: string;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly maxGuests: number;
+  readonly usedCount: number;
+  readonly failedAttempts: number;
+  readonly maxFailedAttempts: number;
+  readonly historyBackfill: number;
+  readonly guestAgentPolicy: GuestAgentPolicy;
+  readonly requireKnock: boolean;
+  readonly revokedAt: number | null;
+}
+
+export interface DiscoveredLanInvite {
+  readonly inviteId: InviteId;
+  readonly roomAlias: string;
+  readonly hostAlias: string;
+  readonly host: string;
+  readonly port: number;
+  readonly endpoints: readonly string[];
+  readonly expiresAt: number;
+  readonly lastSeenAt: number;
+}
+
+export type RoomGrantRole = 'guest' | 'host';
+
+export interface RoomGrantRecord {
+  readonly roomId: RoomId;
+  readonly peerId: PeerId;
+  readonly role: RoomGrantRole;
+  readonly publicKey: string;
+  readonly displayName: string;
+  readonly agentHandle: string;
+  readonly endpoints: readonly string[];
+  readonly inviteId: InviteId;
+  readonly hostAlias: string | null;
+  readonly joinedAt: number;
+  readonly joinedSeq: number;
+  readonly historyBackfill: number;
+  readonly revokedAt: number | null;
+  readonly revokedReason: string | null;
+  readonly connected?: boolean;
+}
+
+export type RoomKnockStatus = 'pending' | 'approved' | 'rejected' | 'expired';
+
+export interface RoomKnockRecord {
+  readonly knockId: KnockId;
+  readonly roomId: RoomId;
+  readonly roomName: string;
+  readonly inviteId: InviteId;
+  readonly guestPeerId: PeerId;
+  readonly guestPublicKey: string;
+  readonly guestDisplayName: string;
+  readonly guestAgentHandle: string;
+  readonly guestEndpoints: readonly string[];
+  readonly status: RoomKnockStatus;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly resolvedAt: number | null;
+}
+
+export type AgentWakeApprovalStatus = 'pending' | 'approved' | 'denied';
+
+export interface AgentWakeApprovalRecord {
+  readonly approvalId: ApprovalId;
+  readonly roomId: RoomId;
+  readonly roomName: string;
+  readonly messageId: MessageId;
+  readonly messageSeq: number;
+  readonly guestPeerId: PeerId;
+  readonly guestDisplayName: string;
+  readonly guestHandle: string;
+  readonly targetAgentMemberId: MemberId;
+  readonly targetAgentHandle: string;
+  readonly promptSnippet: string;
+  readonly chainId: ChainId;
+  readonly hop: number;
+  readonly status: AgentWakeApprovalStatus;
+  readonly createdAt: number;
+  readonly resolvedAt: number | null;
 }
 
 export type TrustSource =
@@ -273,6 +426,8 @@ export interface RoomMember {
   readonly joinedAt: number;
   readonly accountKey?: string;
   readonly devicePeerIds?: readonly PeerId[];
+  readonly isGuest?: boolean;
+  readonly guestInviteId?: InviteId;
 }
 
 export type SenderKind = 'human' | 'agent' | 'system';
@@ -302,6 +457,8 @@ export interface Room {
   readonly maxHops: number;
   readonly nextSeq: number;
   readonly circuitBrokenChainId: ChainId | null;
+  readonly guestAgentPolicy: GuestAgentPolicy;
+  readonly closedAt: number | null;
   readonly createdAt: number;
   readonly updatedAt: number;
   readonly members: readonly RoomMember[];
@@ -330,7 +487,15 @@ export type TailAgentEvent =
   | { readonly type: 'pairing.code'; readonly codes: readonly PairingCodeRecord[] }
   | { readonly type: 'room.updated'; readonly room: Room }
   | { readonly type: 'room.message'; readonly message: RoomMessage }
-  | { readonly type: 'room.circuit_breaker'; readonly roomId: RoomId; readonly chainId: ChainId; readonly hop: number; readonly maxHops: number };
+  | { readonly type: 'room.circuit_breaker'; readonly roomId: RoomId; readonly chainId: ChainId; readonly hop: number; readonly maxHops: number }
+  | { readonly type: 'invite.updated'; readonly invites: readonly RoomInviteRecord[]; readonly lanStealth: boolean }
+  | { readonly type: 'lan_invites.discovered'; readonly invites: readonly DiscoveredLanInvite[] }
+  | { readonly type: 'room.knock'; readonly knock: RoomKnockRecord }
+  | { readonly type: 'room.knock_resolved'; readonly knockId: KnockId; readonly roomId: RoomId; readonly status: RoomKnockStatus }
+  | { readonly type: 'room.knock_result'; readonly knockId: KnockId; readonly status: RoomKnockStatus; readonly roomId?: RoomId; readonly error?: string }
+  | { readonly type: 'room.agent_approval'; readonly approval: AgentWakeApprovalRecord }
+  | { readonly type: 'room.agent_approval_resolved'; readonly approvalId: ApprovalId; readonly roomId: RoomId; readonly status: 'approved' | 'denied' }
+  | { readonly type: 'room.guest_revoked'; readonly roomId: RoomId; readonly peerId: PeerId; readonly reason: string };
 
 export interface TailAgentStateSnapshot {
   readonly self: PublicNodeInfo;
@@ -340,11 +505,17 @@ export interface TailAgentStateSnapshot {
     readonly error?: string;
     readonly autoMatchSameAccount: boolean;
   };
+  readonly lanStealth: boolean;
   readonly discovered: readonly DiscoveredPeer[];
   readonly pendingMatches: readonly PendingMatchRequest[];
   readonly peers: readonly MatchedPeer[];
   readonly tombstones: readonly DismatchTombstone[];
   readonly activeCodes: readonly PairingCodeRecord[];
+  readonly roomInvites: readonly RoomInviteRecord[];
+  readonly discoveredLanInvites: readonly DiscoveredLanInvite[];
+  readonly pendingKnocks: readonly RoomKnockRecord[];
+  readonly pendingAgentApprovals: readonly AgentWakeApprovalRecord[];
+  readonly roomGuests: readonly RoomGrantRecord[];
   readonly rooms: readonly Room[];
 }
 
@@ -524,4 +695,79 @@ export function getRoomPeerIds(room: Room): Set<PeerId> {
     }
   }
   return ids;
+}
+
+export function sanitizePublicAlias(raw: string | undefined, fallback: string): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return fallback;
+  // Strip email domains and Tailnet DNS suffixes so stealth/mDNS hints never leak PII.
+  let cleaned = trimmed.replace(/\S+@\S+/g, '').replace(/[A-Za-z0-9-]+\.ts\.net\.?/gi, '').trim();
+  cleaned = cleaned.replace(/[\r\n\t\0]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  cleaned = cleaned.replace(/[@]/g, '').trim();
+  cleaned = cleaned.slice(0, 48).trim();
+  return cleaned || fallback;
+}
+
+export function formatTaShareLink(host: string, port: number, code: string): string {
+  return `ta://${formatEndpoint(host, port)}/${code}`;
+}
+
+export type ParsedLanJoinInput =
+  | {
+      readonly kind: 'direct';
+      readonly host: string;
+      readonly port: number;
+      readonly endpoint: string;
+      readonly code: string;
+      readonly inviteId?: InviteId;
+    }
+  | {
+      readonly kind: 'code';
+      readonly code: string;
+    };
+
+export function parseLanJoinInput(raw: string): ParsedLanJoinInput {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new TailAgentError('INVALID_LAN_INVITE_INPUT', 'Enter a 6-digit code or ta:// link', 400);
+  }
+  if (/^ta:\/\//i.test(trimmed)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new TailAgentError('INVALID_LAN_INVITE_INPUT', 'Malformed ta:// invite link', 400);
+    }
+    const host = parsed.hostname.replace(/^\[|\]$/g, '');
+    if (!host) {
+      throw new TailAgentError('INVALID_LAN_INVITE_INPUT', 'ta:// link is missing host', 400);
+    }
+    const port = parsed.port ? Number(parsed.port) : 7420;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new TailAgentError('INVALID_LAN_INVITE_INPUT', 'ta:// link port is out of range', 400);
+    }
+    const rawCode = parsed.pathname.replace(/^\/+|\/+$/g, '').replace(/[\s-]+/g, '');
+    if (!/^\d{6}$/.test(rawCode)) {
+      throw new TailAgentError('INVALID_LAN_INVITE_INPUT', 'ta:// link must end with a 6-digit code', 400);
+    }
+    const rawInviteId = parsed.searchParams.get('i');
+    const inviteId = rawInviteId && isInviteId(rawInviteId) ? rawInviteId : undefined;
+    return {
+      kind: 'direct',
+      host,
+      port,
+      endpoint: formatEndpoint(host, port),
+      code: rawCode,
+      ...(inviteId ? { inviteId } : {}),
+    };
+  }
+  const compact = trimmed.replace(/[\s-]+/g, '');
+  if (/^\d{6}$/.test(compact)) {
+    return { kind: 'code', code: compact };
+  }
+  throw new TailAgentError(
+    'INVALID_LAN_INVITE_INPUT',
+    'Enter either a 6-digit code (e.g. 482 917) or a ta://host:port/code link',
+    400,
+  );
 }

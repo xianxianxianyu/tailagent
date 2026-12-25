@@ -1,6 +1,9 @@
 import {
   isChainId,
   isChallengeId,
+  isGuestAgentPolicy,
+  isInviteId,
+  isKnockId,
   isMemberId,
   isMessageId,
   isPeerId,
@@ -9,6 +12,9 @@ import {
   isValidAgentHandle,
   type ChainId,
   type ChallengeId,
+  type GuestAgentPolicy,
+  type InviteId,
+  type KnockId,
   type MemberId,
   type MessageId,
   type PeerId,
@@ -17,6 +23,8 @@ import {
   type RoomId,
   type RoomMember,
   type RoomMessage,
+  type StealthHelloInfo,
+  type StealthHelloInvitePreview,
 } from './types.ts';
 
 function readString(obj: Record<string, unknown>, key: string): string | undefined {
@@ -97,6 +105,39 @@ export function parsePublicNodeInfo(raw: unknown): PublicNodeInfo | undefined {
   };
 }
 
+export function parseStealthHelloInfo(raw: unknown): StealthHelloInfo | undefined {
+  if (!isRecord(raw) || raw.protocolVersion !== 1 || typeof raw.lanInviteOpen !== 'boolean') {
+    return undefined;
+  }
+  const pluginVersion = raw.pluginVersion;
+  if (pluginVersion !== undefined && typeof pluginVersion !== 'string') {
+    return undefined;
+  }
+  let invites: StealthHelloInvitePreview[] | undefined;
+  if (raw.invites !== undefined) {
+    if (!Array.isArray(raw.invites)) return undefined;
+    invites = [];
+    for (const item of raw.invites) {
+      if (!isRecord(item)) return undefined;
+      const inviteId = item.inviteId;
+      const roomAlias = readString(item, 'roomAlias');
+      const hostAlias = readString(item, 'hostAlias');
+      const expiresAt = readNumber(item, 'expiresAt');
+      const fingerprint = readString(item, 'fingerprint');
+      if (!isInviteId(inviteId) || roomAlias === undefined || hostAlias === undefined || expiresAt === undefined || !fingerprint) {
+        return undefined;
+      }
+      invites.push({ inviteId, roomAlias, hostAlias, expiresAt, fingerprint });
+    }
+  }
+  return {
+    protocolVersion: 1,
+    ...(pluginVersion !== undefined ? { pluginVersion } : {}),
+    lanInviteOpen: raw.lanInviteOpen,
+    ...(invites !== undefined ? { invites } : {}),
+  };
+}
+
 export function parseRoomMember(raw: unknown): RoomMember | undefined {
   if (!isRecord(raw)) return undefined;
   const memberId = raw.memberId;
@@ -128,6 +169,14 @@ export function parseRoomMember(raw: unknown): RoomMember | undefined {
       devicePeerIds.push(item);
     }
   }
+  const isGuest = raw.isGuest;
+  if (isGuest !== undefined && typeof isGuest !== 'boolean') {
+    return undefined;
+  }
+  const guestInviteId = raw.guestInviteId;
+  if (guestInviteId !== undefined && !isInviteId(guestInviteId)) {
+    return undefined;
+  }
   return {
     memberId,
     peerId,
@@ -137,6 +186,8 @@ export function parseRoomMember(raw: unknown): RoomMember | undefined {
     joinedAt,
     ...(rawAccountKey !== undefined ? { accountKey: rawAccountKey } : {}),
     ...(devicePeerIds !== undefined ? { devicePeerIds } : {}),
+    ...(isGuest !== undefined ? { isGuest } : {}),
+    ...(guestInviteId !== undefined ? { guestInviteId } : {}),
   };
 }
 
@@ -174,6 +225,17 @@ export function parseRoom(raw: unknown): Room | undefined {
   } else {
     return undefined;
   }
+  let guestAgentPolicy: GuestAgentPolicy = 'approve_on_mention';
+  if (raw.guestAgentPolicy !== undefined) {
+    if (!isGuestAgentPolicy(raw.guestAgentPolicy)) return undefined;
+    guestAgentPolicy = raw.guestAgentPolicy;
+  }
+  let closedAt: number | null = null;
+  if (raw.closedAt !== undefined && raw.closedAt !== null) {
+    const num = readNumber(raw, 'closedAt');
+    if (num === undefined) return undefined;
+    closedAt = num;
+  }
   const members: RoomMember[] = [];
   for (const m of raw.members) {
     const parsed = parseRoomMember(m);
@@ -187,6 +249,8 @@ export function parseRoom(raw: unknown): Room | undefined {
     maxHops,
     nextSeq,
     circuitBrokenChainId,
+    guestAgentPolicy,
+    closedAt,
     createdAt,
     updatedAt,
     members,
@@ -375,9 +439,127 @@ export function parseTailnetMatchRequest(raw: unknown): TailnetMatchRequest | un
   };
 }
 
+export type RoomInviteChallengeRequest = {
+  readonly inviteId?: InviteId;
+  readonly guestPeerId: PeerId;
+  readonly guestPublicKey: string;
+  readonly guestDisplayName: string;
+  readonly guestAgentHandle: string;
+  readonly guestEndpoints: readonly string[];
+  readonly guestNonce: string;
+};
+
+export function parseRoomInviteChallengeRequest(raw: unknown): RoomInviteChallengeRequest | undefined {
+  if (!isRecord(raw)) return undefined;
+  const rawInviteId = raw.inviteId;
+  if (rawInviteId !== undefined && !isInviteId(rawInviteId)) return undefined;
+  const guestPeerId = raw.guestPeerId;
+  const guestPublicKey = readString(raw, 'guestPublicKey');
+  const guestDisplayName = readString(raw, 'guestDisplayName');
+  const guestAgentHandle = readString(raw, 'guestAgentHandle');
+  const guestEndpoints = readStringArray(raw, 'guestEndpoints');
+  const guestNonce = readString(raw, 'guestNonce');
+  if (
+    !isPeerId(guestPeerId) ||
+    !guestPublicKey ||
+    !guestDisplayName ||
+    !guestAgentHandle ||
+    !isValidAgentHandle(guestAgentHandle) ||
+    !guestEndpoints ||
+    !guestNonce ||
+    guestNonce.length < 16
+  ) {
+    return undefined;
+  }
+  return {
+    ...(rawInviteId !== undefined ? { inviteId: rawInviteId } : {}),
+    guestPeerId,
+    guestPublicKey,
+    guestDisplayName,
+    guestAgentHandle,
+    guestEndpoints,
+    guestNonce,
+  };
+}
+
+export type RoomInviteProofItem = {
+  readonly inviteId: InviteId;
+  readonly codeProof: string;
+  readonly signature: string;
+};
+
+export type RoomInviteCompleteRequest = {
+  readonly challengeId: ChallengeId;
+  readonly guestPeerId: PeerId;
+  readonly proofs: readonly RoomInviteProofItem[];
+};
+
+export function parseRoomInviteCompleteRequest(raw: unknown): RoomInviteCompleteRequest | undefined {
+  if (!isRecord(raw)) return undefined;
+  const challengeId = raw.challengeId;
+  const guestPeerId = raw.guestPeerId;
+  if (!isChallengeId(challengeId) || !isPeerId(guestPeerId) || !Array.isArray(raw.proofs) || raw.proofs.length === 0) {
+    return undefined;
+  }
+  const proofs: RoomInviteProofItem[] = [];
+  for (const item of raw.proofs) {
+    if (!isRecord(item)) return undefined;
+    const inviteId = item.inviteId;
+    const codeProof = readString(item, 'codeProof');
+    const signature = readString(item, 'signature');
+    if (!isInviteId(inviteId) || !codeProof || !signature) return undefined;
+    proofs.push({ inviteId, codeProof, signature });
+  }
+  return { challengeId, guestPeerId, proofs };
+}
+
+export type RoomKnockStatusRequest = {
+  readonly knockId: KnockId;
+  readonly guestPeerId: PeerId;
+  readonly timestamp: number;
+  readonly signature: string;
+  readonly waitMs?: number;
+};
+
+export function parseRoomKnockStatusRequest(raw: unknown): RoomKnockStatusRequest | undefined {
+  if (!isRecord(raw)) return undefined;
+  const knockId = raw.knockId;
+  const guestPeerId = raw.guestPeerId;
+  const timestamp = readNumber(raw, 'timestamp');
+  const signature = readString(raw, 'signature');
+  const waitMs = readNumber(raw, 'waitMs');
+  if (!isKnockId(knockId) || !isPeerId(guestPeerId) || timestamp === undefined || !signature) {
+    return undefined;
+  }
+  return {
+    knockId,
+    guestPeerId,
+    timestamp,
+    signature,
+    ...(waitMs !== undefined && waitMs >= 0 ? { waitMs: Math.min(25_000, waitMs) } : {}),
+  };
+}
+
+export type WsPromotedHostPeer = {
+  readonly peerId: PeerId;
+  readonly publicKey: string;
+  readonly displayName: string;
+  readonly agentHandle: string;
+  readonly endpoints: readonly string[];
+};
+
 export type WsFrame =
   | { readonly type: 'auth.challenge'; readonly challengeId: ChallengeId; readonly serverNonce: string; readonly serverPeerId: PeerId }
-  | { readonly type: 'auth.response'; readonly challengeId: ChallengeId; readonly clientPeerId: PeerId; readonly clientNonce: string; readonly signature: string; readonly endpoints: readonly string[] }
+  | {
+      readonly type: 'auth.response';
+      readonly challengeId: ChallengeId;
+      readonly clientPeerId: PeerId;
+      readonly clientNonce: string;
+      readonly signature: string;
+      readonly endpoints: readonly string[];
+      readonly scope?: 'trusted' | 'room-guest';
+      readonly scopedRoomId?: RoomId;
+    }
   | { readonly type: 'auth.ok'; readonly serverPeerId: PeerId; readonly serverSignature: string }
   | { readonly type: 'ping'; readonly ts: number }
   | { readonly type: 'pong'; readonly ts: number }
@@ -396,7 +578,9 @@ export type WsFrame =
     }
   | { readonly type: 'room.ack'; readonly requestId: string; readonly ok: true; readonly message: RoomMessage }
   | { readonly type: 'room.ack'; readonly requestId: string; readonly ok: false; readonly error: string }
-  | { readonly type: 'room.member_removed'; readonly roomId: RoomId; readonly peerId: PeerId; readonly notice?: RoomMessage };
+  | { readonly type: 'room.member_removed'; readonly roomId: RoomId; readonly peerId: PeerId; readonly notice?: RoomMessage }
+  | { readonly type: 'room.closed'; readonly roomId: RoomId; readonly reason: string }
+  | { readonly type: 'room.guest_promoted'; readonly roomId: RoomId; readonly hostPeer: WsPromotedHostPeer };
 
 export function parseWsFrame(raw: unknown): WsFrame | undefined {
   if (!isRecord(raw) || typeof raw.type !== 'string') return undefined;
@@ -415,7 +599,21 @@ export function parseWsFrame(raw: unknown): WsFrame | undefined {
       const signature = readString(raw, 'signature');
       const endpoints = readStringArray(raw, 'endpoints') ?? [];
       if (!isChallengeId(challengeId) || !isPeerId(clientPeerId) || !clientNonce || !signature) return undefined;
-      return { type: 'auth.response', challengeId, clientPeerId, clientNonce, signature, endpoints };
+      const rawScope = raw.scope;
+      if (rawScope !== undefined && rawScope !== 'trusted' && rawScope !== 'room-guest') return undefined;
+      const rawScopedRoomId = raw.scopedRoomId;
+      if (rawScopedRoomId !== undefined && !isRoomId(rawScopedRoomId)) return undefined;
+      if (rawScope === 'room-guest' && !rawScopedRoomId) return undefined;
+      return {
+        type: 'auth.response',
+        challengeId,
+        clientPeerId,
+        clientNonce,
+        signature,
+        endpoints,
+        ...(rawScope !== undefined ? { scope: rawScope } : {}),
+        ...(rawScopedRoomId !== undefined ? { scopedRoomId: rawScopedRoomId } : {}),
+      };
     }
     case 'auth.ok': {
       const serverPeerId = raw.serverPeerId;
@@ -502,6 +700,37 @@ export function parseWsFrame(raw: unknown): WsFrame | undefined {
         if (!notice) return undefined;
       }
       return { type: 'room.member_removed', roomId, peerId, ...(notice ? { notice } : {}) };
+    }
+    case 'room.closed': {
+      const roomId = raw.roomId;
+      const reason = readString(raw, 'reason') ?? 'closed';
+      if (!isRoomId(roomId)) return undefined;
+      return { type: 'room.closed', roomId, reason };
+    }
+    case 'room.guest_promoted': {
+      const roomId = raw.roomId;
+      const hostPeer = raw.hostPeer;
+      if (!isRoomId(roomId) || !isRecord(hostPeer)) return undefined;
+      const peerId = hostPeer.peerId;
+      const publicKey = readString(hostPeer, 'publicKey');
+      const displayName = readString(hostPeer, 'displayName');
+      const agentHandle = readString(hostPeer, 'agentHandle');
+      const endpoints = readStringArray(hostPeer, 'endpoints');
+      if (
+        !isPeerId(peerId) ||
+        !publicKey ||
+        !displayName ||
+        !agentHandle ||
+        !isValidAgentHandle(agentHandle) ||
+        !endpoints
+      ) {
+        return undefined;
+      }
+      return {
+        type: 'room.guest_promoted',
+        roomId,
+        hostPeer: { peerId, publicKey, displayName, agentHandle, endpoints },
+      };
     }
     default:
       return undefined;

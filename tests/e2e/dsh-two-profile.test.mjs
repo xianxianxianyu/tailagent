@@ -326,20 +326,29 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
     assert.equal(legacyRes.status, 200);
     assert.match(await legacyRes.text(), /dsh App/);
 
-    // 4. Real /tailagent-peer/hello diagnostics and carrier-agnostic /api/tailagent.rpc state check.
+    // 4. Real stealth /tailagent-peer/hello diagnostics and carrier-agnostic /api/tailagent.rpc state check.
     const helloResA = await fetch(`http://127.0.0.1:${peerPortA}/tailagent-peer/hello`);
     assert.equal(helloResA.status, 200);
-    const helloA = await helloResA.json();
+    const helloTextA = await helloResA.text();
+    for (const forbidden of ['@', 'tailscale', 'userLogin', 'dnsName', 'hostName', '100.89.', 'endpoints']) {
+      assert.equal(helloTextA.includes(forbidden), false, `LAN /hello must not leak ${forbidden}`);
+    }
+    const helloA = JSON.parse(helloTextA);
+    assert.equal(helloA.protocolVersion, 1);
     assert.equal(helloA.pluginVersion, pluginPkg.version);
-    assert.equal(helloA.autoMatchSameAccount, true);
+    assert.equal(helloA.lanInviteOpen, false);
 
     const stateA = await nodeA.rpc('state');
     const stateB = await nodeB.rpc('state');
     assert.equal(stateA.status, 200);
     assert.equal(stateA.json.ok, true);
+    assert.equal(stateA.json.data.self.pluginVersion, pluginPkg.version);
+    assert.equal(stateA.json.data.self.autoMatchSameAccount, true);
+    assert.equal(stateA.json.data.lanStealth, true);
     assert.equal(stateA.json.data.tailnet.autoMatchSameAccount, true);
     assert.equal(stateB.status, 200);
     assert.equal(stateB.json.ok, true);
+    assert.equal(stateB.json.data.lanStealth, true);
     assert.equal(stateB.json.data.tailnet.autoMatchSameAccount, true);
     const peerIdA = stateA.json.data.self.peerId;
     const peerIdB = stateB.json.data.self.peerId;
@@ -507,6 +516,87 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
       ws.on('error', () => {});
     });
     assert.equal(reconnectCloseCode, 4403, 'Post-dismatch WS reconnect must be rejected with 4403');
+
+    // 9b. v0.3.0 E2E: LAN room invite (ta:// link) + knock-to-join + zero pre-join history + approve_on_mention + kick/revoke.
+    const guestRoomRes = await nodeA.rpc('createRoom', { name: 'LAN Guest Room', peerIds: [] });
+    assert.equal(guestRoomRes.status, 200);
+    const guestRoomId = guestRoomRes.json.data.roomId;
+    await nodeA.rpc('sendMessage', { roomId: guestRoomId, content: 'secret pre-join message' });
+
+    const inviteResLan = await nodeA.rpc('createRoomInvite', {
+      roomId: guestRoomId,
+      ttlSeconds: 300,
+      maxGuests: 1,
+      hostAlias: 'Host Alias',
+      historyBackfill: 0,
+      guestAgentPolicy: 'approve_on_mention',
+      requireKnock: true,
+    });
+    assert.equal(inviteResLan.status, 200);
+    assert.equal(inviteResLan.json.ok, true);
+    const lanInvite = inviteResLan.json.data;
+    assert.match(lanInvite.shareLink, /^ta:\/\/127\.0\.0\.1:\d+\/\d{6}$/);
+
+    // /hello indicates invite open but STILL leaks zero PII or raw code.
+    const openHelloText = await (await fetch(`http://127.0.0.1:${peerPortA}/tailagent-peer/hello`)).text();
+    assert.equal(JSON.parse(openHelloText).lanInviteOpen, true);
+    for (const forbidden of ['@', 'tailscale', 'userLogin', lanInvite.code]) {
+      assert.equal(openHelloText.includes(forbidden), false, `Open LAN /hello leaked ${forbidden}`);
+    }
+
+    const joinRes = await nodeB.rpc('joinLanRoom', {
+      target: lanInvite.shareLink,
+      guestAlias: 'E2E Guest',
+    });
+    assert.equal(joinRes.status, 200);
+    assert.equal(joinRes.json.data.status, 'pending_knock');
+    const knockId = joinRes.json.data.knockId;
+
+    await waitFor(async () => {
+      const s = await nodeA.rpc('state');
+      return s.json.data.pendingKnocks.some((k) => k.knockId === knockId);
+    }, 'host received knock request', 5000);
+
+    const approveKnockRes = await nodeA.rpc('approveRoomKnock', { knockId });
+    assert.equal(approveKnockRes.status, 200);
+
+    await waitFor(async () => {
+      const s = await nodeB.rpc('state');
+      return s.json.data.rooms.some((r) => r.roomId === guestRoomId);
+    }, 'guest admitted and synced room', 8000);
+
+    const guestInitialMsgs = await nodeB.rpc('roomMessages', { roomId: guestRoomId });
+    assert.equal(
+      guestInitialMsgs.json.data.some((m) => m.content.includes('secret pre-join message')),
+      false,
+      'historyBackfill=0 must not leak pre-join messages',
+    );
+
+    const mockCountABefore = readJsonLines(mockLogA).length;
+    await nodeB.rpc('sendMessage', { roomId: guestRoomId, content: '@node-a guest hello summary' });
+    await waitFor(async () => {
+      const s = await nodeA.rpc('state');
+      return s.json.data.pendingAgentApprovals.some((a) => a.roomId === guestRoomId);
+    }, 'guest @node-a created pending agent approval', 5000);
+    assert.equal(readJsonLines(mockLogA).length, mockCountABefore, 'approve_on_mention must NOT auto-wake LLM');
+
+    const approvalId = (await nodeA.rpc('state')).json.data.pendingAgentApprovals[0].approvalId;
+    const runAprRes = await nodeA.rpc('approveAgentWake', { approvalId });
+    assert.equal(runAprRes.status, 200);
+
+    await waitFor(async () => {
+      const msgsB = await nodeB.rpc('roomMessages', { roomId: guestRoomId });
+      return msgsB.json.data.some((m) => m.senderKind === 'agent' && m.senderHandle === 'node-a');
+    }, 'approved guest @node-a wake replied to room', 10_000);
+    assert.equal(readJsonLines(mockLogA).length, mockCountABefore + 1, 'Host LLM must wake exactly once after approval');
+
+    // Kick guest -> revokes credential immediately & closes room cleanly.
+    const kickRes = await nodeA.rpc('kickRoomGuest', { roomId: guestRoomId, peerId: peerIdB, reason: 'e2e-kick' });
+    assert.equal(kickRes.status, 200);
+    await waitFor(async () => {
+      const s = await nodeB.rpc('state');
+      return s.json.data.rooms.find((r) => r.roomId === guestRoomId)?.closedAt !== null;
+    }, 'guest received kick revocation', 5000);
 
     sseAbort.abort();
     await sseLoop;

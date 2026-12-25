@@ -8,6 +8,7 @@ import {
 } from 'react';
 import {
   Button,
+  IconCopyOutlineRegular,
   IconPanelLeftOutlineRegular,
   IconPlusOutlineRegular,
   IconUsersOutlineRegular,
@@ -15,11 +16,16 @@ import {
   Pill,
   Tag,
   Tooltip,
+  writeClipboard,
   type MarkdownLabels,
 } from '@deepseek-ai/dsh-client-ui-primitives/client';
 import {
   extractMentionHandles,
+  type AgentWakeApprovalRecord,
+  type GuestAgentPolicy,
   type Room,
+  type RoomInviteRecord,
+  type RoomKnockRecord,
   type RoomMember,
   type RoomMessage,
   type TailAgentStateSnapshot,
@@ -28,8 +34,10 @@ import type { TailAgentLocaleKey } from '../locales.ts';
 import {
   avatarBackground,
   avatarInitials,
+  formatDurationMMSS,
   formatGutterTime,
   formatShortTime,
+  formatSixDigitSpaced,
   formatTemplate,
   memberDisplayName,
   peerBadgeInfo,
@@ -50,9 +58,19 @@ interface ChatPaneProps {
   readonly onOpenMobileSidebar: () => void;
   readonly onToggleMemberDrawer: () => void;
   readonly onOpenCreateRoom: () => void;
-  readonly onOpenInvite: () => void;
+  readonly onOpenInvite: (tab?: 'tailnet' | 'lan') => void;
+  readonly onOpenCloseRoom: () => void;
+  readonly onChangeGuestPolicy: (roomId: string, policy: GuestAgentPolicy) => Promise<void>;
+  readonly onRevokeInvite: (inviteId: string) => Promise<void>;
+  readonly onApproveKnock: (knockId: string) => Promise<void>;
+  readonly onRejectKnock: (knockId: string) => Promise<void>;
+  readonly onApproveAgentWake: (approvalId: string) => Promise<void>;
+  readonly onDenyAgentWake: (approvalId: string) => Promise<void>;
+  readonly onCopied: () => void;
   readonly onSendMessage: (roomId: string, content: string) => Promise<void>;
 }
+
+const POLICY_CYCLE: readonly GuestAgentPolicy[] = ['h2h_only', 'approve_on_mention', 'open_a2a'];
 
 interface MentionQueryState {
   readonly start: number;
@@ -82,6 +100,14 @@ export function ChatPane({
   onToggleMemberDrawer,
   onOpenCreateRoom,
   onOpenInvite,
+  onOpenCloseRoom,
+  onChangeGuestPolicy,
+  onRevokeInvite,
+  onApproveKnock,
+  onRejectKnock,
+  onApproveAgentWake,
+  onDenyAgentWake,
+  onCopied,
   onSendMessage,
 }: ChatPaneProps) {
   const [draft, setDraft] = useState('');
@@ -89,6 +115,7 @@ export function ChatPane({
   const [cursorPos, setCursorPos] = useState(0);
   const [mentionIdx, setMentionIdx] = useState(0);
   const [showJumpLatest, setShowJumpLatest] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const feedRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -236,6 +263,41 @@ export function ChatPane({
   const currentHop = latestMessage?.senderKind === 'agent' ? latestMessage.hop : 0;
   const maxHops = room?.maxHops ?? 6;
   const isOwner = Boolean(room && snapshot && room.ownerPeerId === snapshot.self.peerId);
+  const isClosed = Boolean(room && room.closedAt !== null);
+
+  const roomInvites: readonly RoomInviteRecord[] = useMemo(
+    () => (room && snapshot?.roomInvites ? snapshot.roomInvites.filter((inv) => inv.roomId === room.roomId) : []),
+    [room?.roomId, snapshot?.roomInvites],
+  );
+  const activeInvite = roomInvites[0] ?? null;
+  const roomKnocks: readonly RoomKnockRecord[] = useMemo(
+    () => (room && snapshot?.pendingKnocks ? snapshot.pendingKnocks.filter((k) => k.roomId === room.roomId) : []),
+    [room?.roomId, snapshot?.pendingKnocks],
+  );
+  const roomApprovals: readonly AgentWakeApprovalRecord[] = useMemo(
+    () => (room && snapshot?.pendingAgentApprovals ? snapshot.pendingAgentApprovals.filter((a) => a.roomId === room.roomId) : []),
+    [room?.roomId, snapshot?.pendingAgentApprovals],
+  );
+
+  useEffect(() => {
+    if (!activeInvite) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [activeInvite?.inviteId, activeInvite?.expiresAt]);
+
+  const inviteSecsLeft = activeInvite ? Math.max(0, Math.ceil((activeInvite.expiresAt - nowMs) / 1000)) : 0;
+  const policyLabel = (policy: GuestAgentPolicy): string => {
+    if (policy === 'h2h_only') return t('room.policy.h2h_only');
+    if (policy === 'open_a2a') return t('room.policy.open_a2a');
+    return t('room.policy.approve_on_mention');
+  };
+  const cyclePolicy = () => {
+    if (!room || !isOwner) return;
+    const idx = POLICY_CYCLE.indexOf(room.guestAgentPolicy);
+    const next = POLICY_CYCLE[(idx + 1) % POLICY_CYCLE.length]!;
+    void onChangeGuestPolicy(room.roomId, next).catch(() => {});
+  };
 
   const handleSubmit = useCallback(async () => {
     if (!room || sending) return;
@@ -352,18 +414,40 @@ export function ChatPane({
           </div>
         </div>
         <div className="ta-header-right">
+          {isOwner && !isClosed && (
+            <Tooltip label={t('room.policyTooltip')} side="bottom">
+              <button
+                type="button"
+                className={`ta-policy-pill ta-policy-${room.guestAgentPolicy}`}
+                data-testid="ta-guest-policy-select"
+                onClick={cyclePolicy}
+              >
+                {policyLabel(room.guestAgentPolicy)}
+              </button>
+            </Tooltip>
+          )}
           <Pill className={hopClass}>
             {formatTemplate(t('room.hopStatus'), { hop: currentHop, max: maxHops })}
           </Pill>
-          {isOwner && (
+          {isOwner && !isClosed && (
             <Button
               variant="outline"
               size="sm"
               data-testid="ta-invite-btn"
               icon={<IconPlusOutlineRegular size={13} />}
-              onClick={onOpenInvite}
+              onClick={() => onOpenInvite(activeInvite ? 'lan' : 'tailnet')}
             >
-              {t('room.invite')}
+              {activeInvite ? t('room.inviteLan') : t('room.invite')}
+            </Button>
+          )}
+          {isOwner && !isClosed && (
+            <Button
+              variant="ghost"
+              size="sm"
+              data-testid="ta-close-room-btn"
+              onClick={onOpenCloseRoom}
+            >
+              {t('room.closeRoom')}
             </Button>
           )}
           <Tooltip label={t('room.membersToggle')} side="bottom">
@@ -380,6 +464,104 @@ export function ChatPane({
           </Tooltip>
         </div>
       </div>
+
+      {isClosed && (
+        <div className="ta-breaker-banner" data-testid="ta-room-closed-banner">
+          <IconWarningOutlineRegular size={14} />
+          <span>{t('room.closedBanner')}</span>
+        </div>
+      )}
+
+      {!isClosed && isOwner && activeInvite && inviteSecsLeft > 0 && (
+        <div className="ta-invite-banner" data-testid="ta-active-invite-banner">
+          <span className="ta-invite-banner-text">
+            {formatTemplate(t('room.activeInviteBar'), {
+              code: formatSixDigitSpaced(activeInvite.code),
+              time: formatDurationMMSS(inviteSecsLeft),
+              used: activeInvite.usedCount,
+              max: activeInvite.maxGuests,
+            })}
+          </span>
+          <div className="ta-banner-actions">
+            <button
+              type="button"
+              className="ta-mini-btn"
+              onClick={() => {
+                void writeClipboard(activeInvite.shareLink).then((ok) => {
+                  if (ok) onCopied();
+                });
+              }}
+            >
+              <IconCopyOutlineRegular size={11} />
+              <span>{t('room.copyLink')}</span>
+            </button>
+            <button
+              type="button"
+              className="ta-mini-btn ta-danger"
+              data-testid="ta-revoke-invite-banner-btn"
+              onClick={() => void onRevokeInvite(activeInvite.inviteId).catch(() => {})}
+            >
+              {t('room.revokeInvite')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!isClosed && isOwner && roomKnocks.map((knock) => (
+        <div key={knock.knockId} className="ta-action-banner" data-testid={`ta-knock-banner-${knock.knockId}`}>
+          <span className="ta-action-banner-text">
+            {formatTemplate(t('room.knockBanner'), { guest: knock.guestDisplayName, room: room.name })}
+          </span>
+          <div className="ta-banner-actions">
+            <button
+              type="button"
+              className="ta-mini-btn ta-primary"
+              data-testid={`ta-knock-allow-${knock.knockId}`}
+              onClick={() => void onApproveKnock(knock.knockId).catch(() => {})}
+            >
+              {t('room.knockAllow')}
+            </button>
+            <button
+              type="button"
+              className="ta-mini-btn ta-danger"
+              data-testid={`ta-knock-reject-${knock.knockId}`}
+              onClick={() => void onRejectKnock(knock.knockId).catch(() => {})}
+            >
+              {t('room.knockReject')}
+            </button>
+          </div>
+        </div>
+      ))}
+
+      {!isClosed && isOwner && roomApprovals.map((approval) => (
+        <div key={approval.approvalId} className="ta-action-banner ta-approval" data-testid={`ta-approval-banner-${approval.approvalId}`}>
+          <span className="ta-action-banner-text">
+            {formatTemplate(t('room.approvalBanner'), {
+              guest: approval.guestDisplayName,
+              agent: approval.targetAgentHandle,
+              snippet: approval.promptSnippet,
+            })}
+          </span>
+          <div className="ta-banner-actions">
+            <button
+              type="button"
+              className="ta-mini-btn ta-primary"
+              data-testid={`ta-approval-run-${approval.approvalId}`}
+              onClick={() => void onApproveAgentWake(approval.approvalId).catch(() => {})}
+            >
+              {t('room.approvalRun')}
+            </button>
+            <button
+              type="button"
+              className="ta-mini-btn ta-danger"
+              data-testid={`ta-approval-deny-${approval.approvalId}`}
+              onClick={() => void onDenyAgentWake(approval.approvalId).catch(() => {})}
+            >
+              {t('room.approvalDeny')}
+            </button>
+          </div>
+        </div>
+      ))}
 
       {room.circuitBrokenChainId && (
         <div className="ta-breaker-banner">
@@ -452,6 +634,7 @@ export function ChatPane({
                         <Tag tone={isAgent ? 'info' : 'neutral'}>
                           {isAgent ? t('msg.agent') : t('msg.human')}
                         </Tag>
+                        {member?.isGuest && <Tag tone="warning">{t('msg.guest')}</Tag>}
                         <span className="ta-msg-handle">@{effectiveHandle}</span>
                         <span className={isMultiDeviceHuman ? 'ta-msg-via' : 'ta-msg-machine'}>
                           {isMultiDeviceHuman
@@ -566,7 +749,10 @@ export function ChatPane({
               data-testid="ta-composer-input"
               rows={1}
               value={draft}
-              placeholder={formatTemplate(t('composer.placeholder'), { room: room.name })}
+              disabled={isClosed}
+              placeholder={isClosed
+                ? t('room.closedBanner')
+                : formatTemplate(t('composer.placeholder'), { room: room.name })}
               onChange={(e) => {
                 setDraft(e.target.value);
                 setCursorPos(e.target.selectionStart ?? e.target.value.length);
@@ -583,7 +769,7 @@ export function ChatPane({
               variant="primary"
               size="sm"
               data-testid="ta-send-btn"
-              disabled={sending || draft.trim().length === 0}
+              disabled={isClosed || sending || draft.trim().length === 0}
               onClick={() => void handleSubmit()}
             >
               {t('composer.send')}

@@ -2,16 +2,28 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  formatTaShareLink,
   getMemberDevicePeerIds,
+  isGuestAgentPolicy,
+  isInviteId,
   isPeerId,
   isRecord,
+  parseApprovalId,
   parseChainId,
+  parseInviteId,
+  parseKnockId,
   parseMemberId,
   parseMessageId,
   parsePeerId,
   parseRoomId,
+  type AgentWakeApprovalRecord,
+  type AgentWakeApprovalStatus,
+  type ApprovalId,
   type ChainId,
   type DismatchTombstone,
+  type GuestAgentPolicy,
+  type InviteId,
+  type KnockId,
   type MatchedPeer,
   type MemberId,
   type MemberKind,
@@ -19,7 +31,12 @@ import {
   type PeerId,
   type PendingMatchRequest,
   type Room,
+  type RoomGrantRecord,
+  type RoomGrantRole,
   type RoomId,
+  type RoomInviteRecord,
+  type RoomKnockRecord,
+  type RoomKnockStatus,
   type RoomMember,
   type RoomMessage,
   type SenderKind,
@@ -60,6 +77,28 @@ function parseSenderKind(value: unknown): SenderKind {
     return value;
   }
   return 'human';
+}
+
+function parsePolicy(value: unknown): GuestAgentPolicy {
+  return isGuestAgentPolicy(value) ? value : 'approve_on_mention';
+}
+
+function parseGrantRole(value: unknown): RoomGrantRole {
+  return value === 'host' ? 'host' : 'guest';
+}
+
+function parseKnockStatus(value: unknown): RoomKnockStatus {
+  if (value === 'approved' || value === 'rejected' || value === 'expired' || value === 'pending') {
+    return value;
+  }
+  return 'pending';
+}
+
+function parseApprovalStatus(value: unknown): AgentWakeApprovalStatus {
+  if (value === 'approved' || value === 'denied' || value === 'pending') {
+    return value;
+  }
+  return 'pending';
 }
 
 function rowToPeer(row: unknown, connectedPeerIds: ReadonlySet<PeerId>): MatchedPeer {
@@ -124,6 +163,9 @@ function rowToMember(row: unknown): RoomMember {
       devicePeerIds = [...new Set(parsed)];
     }
   }
+  const rawGuestInviteId = asNullableString(row.guest_invite_id);
+  const guestInviteId = rawGuestInviteId && isInviteId(rawGuestInviteId) ? rawGuestInviteId : undefined;
+  const isGuest = asNumber(row.is_guest) === 1;
   return {
     memberId: parseMemberId(row.member_id),
     peerId,
@@ -133,6 +175,8 @@ function rowToMember(row: unknown): RoomMember {
     joinedAt: asNumber(row.joined_at),
     ...(accountKey ? { accountKey } : {}),
     ...(devicePeerIds ? { devicePeerIds } : {}),
+    ...(isGuest ? { isGuest: true } : {}),
+    ...(guestInviteId ? { guestInviteId } : {}),
   };
 }
 
@@ -202,6 +246,159 @@ export interface LocalProfileRecord {
   readonly displayName: string;
   readonly agentHandle: string;
   readonly updatedAt: number;
+}
+
+export interface StoredRoomKnock extends RoomKnockRecord {
+  readonly bindingMaterial: string;
+  readonly hostProof: string;
+}
+
+export interface InsertRoomInviteInput {
+  readonly inviteId: InviteId;
+  readonly roomId: RoomId;
+  readonly code: string;
+  readonly roomAlias: string;
+  readonly hostAlias: string;
+  readonly shareLink: string;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly maxGuests: number;
+  readonly maxFailedAttempts: number;
+  readonly historyBackfill: number;
+  readonly guestAgentPolicy: GuestAgentPolicy;
+  readonly requireKnock: boolean;
+}
+
+export interface UpsertRoomGrantInput {
+  readonly roomId: RoomId;
+  readonly peerId: PeerId;
+  readonly role: RoomGrantRole;
+  readonly publicKey: string;
+  readonly displayName: string;
+  readonly agentHandle: string;
+  readonly endpoints: readonly string[];
+  readonly inviteId: InviteId;
+  readonly hostAlias: string | null;
+  readonly joinedAt: number;
+  readonly joinedSeq: number;
+  readonly historyBackfill: number;
+}
+
+export interface InsertRoomKnockInput {
+  readonly knockId: KnockId;
+  readonly roomId: RoomId;
+  readonly inviteId: InviteId;
+  readonly guestPeerId: PeerId;
+  readonly guestPublicKey: string;
+  readonly guestDisplayName: string;
+  readonly guestAgentHandle: string;
+  readonly guestEndpoints: readonly string[];
+  readonly bindingMaterial: string;
+  readonly hostProof: string;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+}
+
+export interface InsertAgentWakeApprovalInput {
+  readonly approvalId: ApprovalId;
+  readonly roomId: RoomId;
+  readonly messageId: MessageId;
+  readonly messageSeq: number;
+  readonly guestPeerId: PeerId;
+  readonly guestDisplayName: string;
+  readonly guestHandle: string;
+  readonly targetAgentMemberId: MemberId;
+  readonly targetAgentHandle: string;
+  readonly promptSnippet: string;
+  readonly chainId: ChainId;
+  readonly hop: number;
+  readonly createdAt: number;
+}
+
+function rowToRoomInvite(row: unknown): RoomInviteRecord {
+  if (!isRecord(row)) throw new Error('Invalid room_invite row');
+  const shareLink = asString(row.share_link) || formatTaShareLink('127.0.0.1', 7420, asString(row.code));
+  return {
+    inviteId: parseInviteId(row.invite_id),
+    roomId: parseRoomId(row.room_id),
+    code: asString(row.code),
+    roomAlias: asString(row.room_alias),
+    hostAlias: asString(row.host_alias),
+    shareLink,
+    createdAt: asNumber(row.created_at),
+    expiresAt: asNumber(row.expires_at),
+    maxGuests: asNumber(row.max_guests, 1),
+    usedCount: asNumber(row.used_count, 0),
+    failedAttempts: asNumber(row.failed_attempts, 0),
+    maxFailedAttempts: asNumber(row.max_failed_attempts, 5),
+    historyBackfill: asNumber(row.history_backfill, 0),
+    guestAgentPolicy: parsePolicy(row.guest_agent_policy),
+    requireKnock: asNumber(row.require_knock, 1) === 1,
+    revokedAt: row.revoked_at === null || row.revoked_at === undefined ? null : asNumber(row.revoked_at),
+  };
+}
+
+function rowToRoomGrant(row: unknown): RoomGrantRecord {
+  if (!isRecord(row)) throw new Error('Invalid room_grant row');
+  return {
+    roomId: parseRoomId(row.room_id),
+    peerId: parsePeerId(row.peer_id),
+    role: parseGrantRole(row.role),
+    publicKey: asString(row.public_key),
+    displayName: asString(row.display_name),
+    agentHandle: asString(row.agent_handle),
+    endpoints: parseStringArray(asString(row.endpoints_json, '[]')),
+    inviteId: parseInviteId(row.invite_id),
+    hostAlias: asNullableString(row.host_alias),
+    joinedAt: asNumber(row.joined_at),
+    joinedSeq: asNumber(row.joined_seq, 0),
+    historyBackfill: asNumber(row.history_backfill, 0),
+    revokedAt: row.revoked_at === null || row.revoked_at === undefined ? null : asNumber(row.revoked_at),
+    revokedReason: asNullableString(row.revoked_reason),
+  };
+}
+
+function rowToRoomKnock(row: unknown): StoredRoomKnock {
+  if (!isRecord(row)) throw new Error('Invalid room_knock row');
+  return {
+    knockId: parseKnockId(row.knock_id),
+    roomId: parseRoomId(row.room_id),
+    roomName: asString(row.room_name),
+    inviteId: parseInviteId(row.invite_id),
+    guestPeerId: parsePeerId(row.guest_peer_id),
+    guestPublicKey: asString(row.guest_public_key),
+    guestDisplayName: asString(row.guest_display_name),
+    guestAgentHandle: asString(row.guest_agent_handle),
+    guestEndpoints: parseStringArray(asString(row.guest_endpoints_json, '[]')),
+    bindingMaterial: asString(row.binding_material),
+    hostProof: asString(row.host_proof),
+    status: parseKnockStatus(row.status),
+    createdAt: asNumber(row.created_at),
+    expiresAt: asNumber(row.expires_at),
+    resolvedAt: row.resolved_at === null || row.resolved_at === undefined ? null : asNumber(row.resolved_at),
+  };
+}
+
+function rowToAgentWakeApproval(row: unknown): AgentWakeApprovalRecord {
+  if (!isRecord(row)) throw new Error('Invalid agent_wake_approval row');
+  return {
+    approvalId: parseApprovalId(row.approval_id),
+    roomId: parseRoomId(row.room_id),
+    roomName: asString(row.room_name),
+    messageId: parseMessageId(row.message_id),
+    messageSeq: asNumber(row.message_seq),
+    guestPeerId: parsePeerId(row.guest_peer_id),
+    guestDisplayName: asString(row.guest_display_name),
+    guestHandle: asString(row.guest_handle),
+    targetAgentMemberId: parseMemberId(row.target_agent_member_id),
+    targetAgentHandle: asString(row.target_agent_handle),
+    promptSnippet: asString(row.prompt_snippet),
+    chainId: parseChainId(row.chain_id),
+    hop: asNumber(row.hop),
+    status: parseApprovalStatus(row.status),
+    createdAt: asNumber(row.created_at),
+    resolvedAt: row.resolved_at === null || row.resolved_at === undefined ? null : asNumber(row.resolved_at),
+  };
 }
 
 export class TailAgentStorage {
@@ -330,15 +527,102 @@ export class TailAgentStorage {
         agent_handle TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS room_invites (
+        invite_id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL,
+        code TEXT NOT NULL,
+        room_alias TEXT NOT NULL,
+        host_alias TEXT NOT NULL,
+        share_link TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        max_guests INTEGER NOT NULL DEFAULT 1,
+        used_count INTEGER NOT NULL DEFAULT 0,
+        failed_attempts INTEGER NOT NULL DEFAULT 0,
+        max_failed_attempts INTEGER NOT NULL DEFAULT 5,
+        history_backfill INTEGER NOT NULL DEFAULT 0,
+        guest_agent_policy TEXT NOT NULL DEFAULT 'approve_on_mention',
+        require_knock INTEGER NOT NULL DEFAULT 1,
+        revoked_at INTEGER,
+        FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_room_invites_room_id ON room_invites(room_id);
+
+      CREATE TABLE IF NOT EXISTS room_grants (
+        room_id TEXT NOT NULL,
+        peer_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        public_key TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        agent_handle TEXT NOT NULL,
+        endpoints_json TEXT NOT NULL,
+        invite_id TEXT NOT NULL,
+        host_alias TEXT,
+        joined_at INTEGER NOT NULL,
+        joined_seq INTEGER NOT NULL DEFAULT 0,
+        history_backfill INTEGER NOT NULL DEFAULT 0,
+        revoked_at INTEGER,
+        revoked_reason TEXT,
+        PRIMARY KEY (room_id, peer_id, role)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_room_grants_peer_id ON room_grants(peer_id);
+
+      CREATE TABLE IF NOT EXISTS room_knocks (
+        knock_id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL,
+        invite_id TEXT NOT NULL,
+        guest_peer_id TEXT NOT NULL,
+        guest_public_key TEXT NOT NULL,
+        guest_display_name TEXT NOT NULL,
+        guest_agent_handle TEXT NOT NULL,
+        guest_endpoints_json TEXT NOT NULL,
+        binding_material TEXT NOT NULL,
+        host_proof TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        resolved_at INTEGER,
+        FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_room_knocks_room_status ON room_knocks(room_id, status);
+
+      CREATE TABLE IF NOT EXISTS agent_wake_approvals (
+        approval_id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        message_seq INTEGER NOT NULL,
+        guest_peer_id TEXT NOT NULL,
+        guest_display_name TEXT NOT NULL,
+        guest_handle TEXT NOT NULL,
+        target_agent_member_id TEXT NOT NULL,
+        target_agent_handle TEXT NOT NULL,
+        prompt_snippet TEXT NOT NULL,
+        chain_id TEXT NOT NULL,
+        hop INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at INTEGER NOT NULL,
+        resolved_at INTEGER,
+        FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_agent_wake_approvals_room_status ON agent_wake_approvals(room_id, status);
     `);
 
+    this.ensureColumn('rooms', 'guest_agent_policy', "TEXT NOT NULL DEFAULT 'approve_on_mention'");
+    this.ensureColumn('rooms', 'closed_at', 'INTEGER');
     this.ensureColumn('room_members', 'account_key', 'TEXT');
     this.ensureColumn('room_members', 'device_peer_ids_json', 'TEXT');
+    this.ensureColumn('room_members', 'is_guest', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('room_members', 'guest_invite_id', 'TEXT');
     this.ensureColumn('messages', 'sender_device_peer_id', 'TEXT');
     this.ensureColumn('messages', 'sender_device_name', 'TEXT');
   }
 
-  private ensureColumn(table: 'room_members' | 'messages', column: string, definition: string): void {
+  private ensureColumn(table: 'rooms' | 'room_members' | 'messages', column: string, definition: string): void {
     const columns = this.db.prepare(`PRAGMA table_info(${table})`).all();
     const exists = columns.some((row) => isRecord(row) && row.name === column);
     if (!exists) {
@@ -558,13 +842,15 @@ export class TailAgentStorage {
       this.db.prepare(`
         INSERT INTO rooms (
           room_id, name, owner_peer_id, max_hops, next_seq,
-          circuit_broken_chain_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          circuit_broken_chain_id, guest_agent_policy, closed_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(room_id) DO UPDATE SET
           name = excluded.name,
           max_hops = excluded.max_hops,
           next_seq = MAX(rooms.next_seq, excluded.next_seq),
           circuit_broken_chain_id = excluded.circuit_broken_chain_id,
+          guest_agent_policy = excluded.guest_agent_policy,
+          closed_at = excluded.closed_at,
           updated_at = excluded.updated_at
       `).run(
         room.roomId,
@@ -573,6 +859,8 @@ export class TailAgentStorage {
         room.maxHops,
         room.nextSeq,
         room.circuitBrokenChainId,
+        room.guestAgentPolicy,
+        room.closedAt,
         room.createdAt,
         room.updatedAt,
       );
@@ -581,8 +869,8 @@ export class TailAgentStorage {
       const insertMember = this.db.prepare(`
         INSERT INTO room_members (
           room_id, member_id, peer_id, kind, handle, display_name, joined_at,
-          account_key, device_peer_ids_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          account_key, device_peer_ids_json, is_guest, guest_invite_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const member of room.members) {
         const deviceJson = member.devicePeerIds && member.devicePeerIds.length > 0
@@ -598,6 +886,8 @@ export class TailAgentStorage {
           member.joinedAt,
           member.accountKey ?? null,
           deviceJson,
+          member.isGuest ? 1 : 0,
+          member.guestInviteId ?? null,
         );
       }
       return this.getRoom(room.roomId)!;
@@ -611,6 +901,7 @@ export class TailAgentStorage {
       .prepare('SELECT * FROM room_members WHERE room_id = ? ORDER BY joined_at ASC, member_id ASC')
       .all(roomId);
     const rawBroken = asNullableString(row.circuit_broken_chain_id);
+    const closedAt = row.closed_at === null || row.closed_at === undefined ? null : asNumber(row.closed_at);
     return {
       roomId: parseRoomId(row.room_id),
       name: asString(row.name),
@@ -618,6 +909,8 @@ export class TailAgentStorage {
       maxHops: asNumber(row.max_hops, 6),
       nextSeq: asNumber(row.next_seq, 1),
       circuitBrokenChainId: rawBroken ? parseChainId(rawBroken) : null,
+      guestAgentPolicy: parsePolicy(row.guest_agent_policy),
+      closedAt,
       createdAt: asNumber(row.created_at),
       updatedAt: asNumber(row.updated_at),
       members: memberRows.map((m) => rowToMember(m)),
@@ -701,8 +994,8 @@ export class TailAgentStorage {
         const insertMember = this.db.prepare(`
           INSERT INTO room_members (
             room_id, member_id, peer_id, kind, handle, display_name, joined_at,
-            account_key, device_peer_ids_json
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            account_key, device_peer_ids_json, is_guest, guest_invite_id
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
         for (const member of nextMembers) {
           const deviceJson = member.devicePeerIds && member.devicePeerIds.length > 0
@@ -718,6 +1011,8 @@ export class TailAgentStorage {
             member.joinedAt,
             member.accountKey ?? null,
             deviceJson,
+            member.isGuest ? 1 : 0,
+            member.guestInviteId ?? null,
           );
         }
         this.db.prepare('UPDATE rooms SET updated_at = ? WHERE room_id = ?').run(updatedAt, roomId);
@@ -725,6 +1020,26 @@ export class TailAgentStorage {
 
       return { removedMembers, changed, room: this.getRoom(roomId) };
     });
+  }
+
+  setRoomGuestAgentPolicy(roomId: RoomId, policy: GuestAgentPolicy, updatedAt: number): Room | undefined {
+    this.db.prepare('UPDATE rooms SET guest_agent_policy = ?, updated_at = ? WHERE room_id = ?')
+      .run(policy, updatedAt, roomId);
+    return this.getRoom(roomId);
+  }
+
+  closeRoom(roomId: RoomId, closedAt: number): Room | undefined {
+    this.db.prepare('UPDATE rooms SET closed_at = ?, updated_at = ? WHERE room_id = ?')
+      .run(closedAt, closedAt, roomId);
+    return this.getRoom(roomId);
+  }
+
+  promoteRoomGuestMembers(roomId: RoomId, peerId: PeerId, updatedAt: number): Room | undefined {
+    this.db.prepare('UPDATE room_members SET is_guest = 0, guest_invite_id = NULL WHERE room_id = ? AND peer_id = ?')
+      .run(roomId, peerId);
+    this.db.prepare('UPDATE rooms SET updated_at = ? WHERE room_id = ?')
+      .run(updatedAt, roomId);
+    return this.getRoom(roomId);
   }
 
   setCircuitBrokenChain(roomId: RoomId, chainId: ChainId | null, updatedAt: number): void {
@@ -855,6 +1170,365 @@ export class TailAgentStorage {
       .prepare('SELECT * FROM messages WHERE room_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?')
       .all(roomId, afterSeq, limit);
     return rows.map((row) => rowToMessage(row));
+  }
+
+  getGuestVisibleMessages(roomId: RoomId, joinedSeq: number, historyBackfill: number, limit = 1000): RoomMessage[] {
+    if (historyBackfill <= 0) {
+      const rows = this.db
+        .prepare('SELECT * FROM messages WHERE room_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?')
+        .all(roomId, joinedSeq, limit);
+      return rows.map((row) => rowToMessage(row));
+    }
+    const backfilledRows = this.db
+      .prepare('SELECT * FROM (SELECT * FROM messages WHERE room_id = ? AND seq <= ? ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC')
+      .all(roomId, joinedSeq, historyBackfill);
+    const afterRows = this.db
+      .prepare('SELECT * FROM messages WHERE room_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?')
+      .all(roomId, joinedSeq, limit);
+    return [...backfilledRows.map((r) => rowToMessage(r)), ...afterRows.map((r) => rowToMessage(r))];
+  }
+
+  getRoomMessageById(messageId: MessageId): RoomMessage | undefined {
+    const row = this.db.prepare('SELECT * FROM messages WHERE message_id = ?').get(messageId);
+    return row ? rowToMessage(row) : undefined;
+  }
+
+  insertRoomInvite(input: InsertRoomInviteInput): RoomInviteRecord {
+    this.db.prepare(`
+      INSERT INTO room_invites (
+        invite_id, room_id, code, room_alias, host_alias, share_link,
+        created_at, expires_at, max_guests, used_count, failed_attempts,
+        max_failed_attempts, history_backfill, guest_agent_policy, require_knock, revoked_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, NULL)
+    `).run(
+      input.inviteId,
+      input.roomId,
+      input.code,
+      input.roomAlias,
+      input.hostAlias,
+      input.shareLink,
+      input.createdAt,
+      input.expiresAt,
+      input.maxGuests,
+      input.maxFailedAttempts,
+      input.historyBackfill,
+      input.guestAgentPolicy,
+      input.requireKnock ? 1 : 0,
+    );
+    return this.getRoomInvite(input.inviteId)!;
+  }
+
+  getRoomInvite(inviteId: InviteId): RoomInviteRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM room_invites WHERE invite_id = ?').get(inviteId);
+    return row ? rowToRoomInvite(row) : undefined;
+  }
+
+  listRoomInvites(options?: { roomId?: RoomId; activeOnly?: boolean; nowMs?: number }): RoomInviteRecord[] {
+    const rows = options?.roomId
+      ? this.db.prepare('SELECT * FROM room_invites WHERE room_id = ? ORDER BY created_at DESC').all(options.roomId)
+      : this.db.prepare('SELECT * FROM room_invites ORDER BY created_at DESC').all();
+    const all = rows.map((row) => rowToRoomInvite(row));
+    if (!options?.activeOnly) return all;
+    const nowMs = options.nowMs ?? Date.now();
+    return all.filter(
+      (inv) =>
+        inv.revokedAt === null &&
+        inv.expiresAt > nowMs &&
+        inv.usedCount < inv.maxGuests &&
+        inv.failedAttempts < inv.maxFailedAttempts,
+    );
+  }
+
+  incrementRoomInviteFailures(inviteId: InviteId): RoomInviteRecord | undefined {
+    this.db.prepare('UPDATE room_invites SET failed_attempts = failed_attempts + 1 WHERE invite_id = ?').run(inviteId);
+    return this.getRoomInvite(inviteId);
+  }
+
+  incrementRoomInviteUsed(inviteId: InviteId): RoomInviteRecord | undefined {
+    this.db.prepare('UPDATE room_invites SET used_count = used_count + 1 WHERE invite_id = ?').run(inviteId);
+    return this.getRoomInvite(inviteId);
+  }
+
+  revokeRoomInvite(inviteId: InviteId, revokedAt: number): RoomInviteRecord | undefined {
+    this.db.prepare('UPDATE room_invites SET revoked_at = COALESCE(revoked_at, ?) WHERE invite_id = ?').run(revokedAt, inviteId);
+    return this.getRoomInvite(inviteId);
+  }
+
+  revokeAllInvitesForRoom(roomId: RoomId, revokedAt: number): void {
+    this.db.prepare('UPDATE room_invites SET revoked_at = COALESCE(revoked_at, ?) WHERE room_id = ?').run(revokedAt, roomId);
+  }
+
+  upsertRoomGrant(input: UpsertRoomGrantInput): RoomGrantRecord {
+    this.db.prepare(`
+      INSERT INTO room_grants (
+        room_id, peer_id, role, public_key, display_name, agent_handle,
+        endpoints_json, invite_id, host_alias, joined_at, joined_seq,
+        history_backfill, revoked_at, revoked_reason
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+      ON CONFLICT(room_id, peer_id, role) DO UPDATE SET
+        public_key = excluded.public_key,
+        display_name = excluded.display_name,
+        agent_handle = excluded.agent_handle,
+        endpoints_json = excluded.endpoints_json,
+        invite_id = excluded.invite_id,
+        host_alias = excluded.host_alias,
+        joined_at = excluded.joined_at,
+        joined_seq = excluded.joined_seq,
+        history_backfill = excluded.history_backfill,
+        revoked_at = NULL,
+        revoked_reason = NULL
+    `).run(
+      input.roomId,
+      input.peerId,
+      input.role,
+      input.publicKey,
+      input.displayName,
+      input.agentHandle,
+      JSON.stringify([...new Set(input.endpoints)]),
+      input.inviteId,
+      input.hostAlias,
+      input.joinedAt,
+      input.joinedSeq,
+      input.historyBackfill,
+    );
+    return this.getRoomGrant(input.roomId, input.peerId, input.role)!;
+  }
+
+  getRoomGrant(roomId: RoomId, peerId: PeerId, role: RoomGrantRole): RoomGrantRecord | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM room_grants WHERE room_id = ? AND peer_id = ? AND role = ?')
+      .get(roomId, peerId, role);
+    return row ? rowToRoomGrant(row) : undefined;
+  }
+
+  getActiveRoomGrant(roomId: RoomId, peerId: PeerId, role: RoomGrantRole): RoomGrantRecord | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM room_grants WHERE room_id = ? AND peer_id = ? AND role = ? AND revoked_at IS NULL')
+      .get(roomId, peerId, role);
+    return row ? rowToRoomGrant(row) : undefined;
+  }
+
+  listRoomGrants(options?: { roomId?: RoomId; role?: RoomGrantRole; activeOnly?: boolean }): RoomGrantRecord[] {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+    if (options?.roomId) {
+      clauses.push('room_id = ?');
+      params.push(options.roomId);
+    }
+    if (options?.role) {
+      clauses.push('role = ?');
+      params.push(options.role);
+    }
+    if (options?.activeOnly) {
+      clauses.push('revoked_at IS NULL');
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db.prepare(`SELECT * FROM room_grants ${where} ORDER BY joined_at DESC`).all(...params);
+    return rows.map((row) => rowToRoomGrant(row));
+  }
+
+  revokeRoomGrant(roomId: RoomId, peerId: PeerId, role: RoomGrantRole, revokedAt: number, reason: string): RoomGrantRecord | undefined {
+    this.db.prepare(`
+      UPDATE room_grants
+      SET revoked_at = COALESCE(revoked_at, ?), revoked_reason = COALESCE(revoked_reason, ?)
+      WHERE room_id = ? AND peer_id = ? AND role = ?
+    `).run(revokedAt, reason, roomId, peerId, role);
+    return this.getRoomGrant(roomId, peerId, role);
+  }
+
+  revokeAllGuestGrantsForRoom(roomId: RoomId, revokedAt: number, reason: string): RoomGrantRecord[] {
+    const active = this.listRoomGrants({ roomId, role: 'guest', activeOnly: true });
+    this.db.prepare(`
+      UPDATE room_grants
+      SET revoked_at = COALESCE(revoked_at, ?), revoked_reason = COALESCE(revoked_reason, ?)
+      WHERE room_id = ? AND role = 'guest' AND revoked_at IS NULL
+    `).run(revokedAt, reason, roomId);
+    return active;
+  }
+
+  hasRevokedGuestGrant(roomId: RoomId, peerId: PeerId, inviteId?: InviteId): boolean {
+    if (inviteId) {
+      const row = this.db
+        .prepare("SELECT 1 FROM room_grants WHERE room_id = ? AND peer_id = ? AND role = 'guest' AND invite_id = ? AND revoked_at IS NOT NULL")
+        .get(roomId, peerId, inviteId);
+      return row !== undefined;
+    }
+    const row = this.db
+      .prepare("SELECT 1 FROM room_grants WHERE room_id = ? AND peer_id = ? AND role = 'guest' AND revoked_at IS NOT NULL")
+      .get(roomId, peerId);
+    return row !== undefined;
+  }
+
+  insertRoomKnock(input: InsertRoomKnockInput): StoredRoomKnock {
+    this.db.prepare(`
+      INSERT INTO room_knocks (
+        knock_id, room_id, invite_id, guest_peer_id, guest_public_key,
+        guest_display_name, guest_agent_handle, guest_endpoints_json,
+        binding_material, host_proof, status, created_at, expires_at, resolved_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL)
+    `).run(
+      input.knockId,
+      input.roomId,
+      input.inviteId,
+      input.guestPeerId,
+      input.guestPublicKey,
+      input.guestDisplayName,
+      input.guestAgentHandle,
+      JSON.stringify([...new Set(input.guestEndpoints)]),
+      input.bindingMaterial,
+      input.hostProof,
+      input.createdAt,
+      input.expiresAt,
+    );
+    return this.getRoomKnock(input.knockId)!;
+  }
+
+  getRoomKnock(knockId: KnockId): StoredRoomKnock | undefined {
+    const row = this.db.prepare(`
+      SELECT k.*, COALESCE(r.name, '') AS room_name
+      FROM room_knocks k
+      LEFT JOIN rooms r ON r.room_id = k.room_id
+      WHERE k.knock_id = ?
+    `).get(knockId);
+    return row ? rowToRoomKnock(row) : undefined;
+  }
+
+  listPendingRoomKnocks(roomId?: RoomId, nowMs?: number): RoomKnockRecord[] {
+    const cutoff = nowMs ?? Date.now();
+    if (nowMs !== undefined) {
+      this.db.prepare("UPDATE room_knocks SET status = 'expired', resolved_at = ? WHERE status = 'pending' AND expires_at <= ?")
+        .run(cutoff, cutoff);
+    }
+    const rows = roomId
+      ? this.db.prepare(`
+          SELECT k.*, COALESCE(r.name, '') AS room_name
+          FROM room_knocks k
+          LEFT JOIN rooms r ON r.room_id = k.room_id
+          WHERE k.room_id = ? AND k.status = 'pending'
+          ORDER BY k.created_at DESC
+        `).all(roomId)
+      : this.db.prepare(`
+          SELECT k.*, COALESCE(r.name, '') AS room_name
+          FROM room_knocks k
+          LEFT JOIN rooms r ON r.room_id = k.room_id
+          WHERE k.status = 'pending'
+          ORDER BY k.created_at DESC
+        `).all();
+    return rows.map((row) => {
+      const { bindingMaterial: _bm, hostProof: _hp, ...pub } = rowToRoomKnock(row);
+      return pub;
+    });
+  }
+
+  updateRoomKnockStatus(knockId: KnockId, status: RoomKnockStatus, resolvedAt: number): StoredRoomKnock | undefined {
+    this.db.prepare('UPDATE room_knocks SET status = ?, resolved_at = ? WHERE knock_id = ?')
+      .run(status, resolvedAt, knockId);
+    return this.getRoomKnock(knockId);
+  }
+
+  rejectAllPendingKnocksForRoom(roomId: RoomId, resolvedAt: number): KnockId[] {
+    const rows = this.db
+      .prepare("SELECT knock_id FROM room_knocks WHERE room_id = ? AND status = 'pending'")
+      .all(roomId);
+    const ids: KnockId[] = [];
+    for (const row of rows) {
+      if (isRecord(row)) ids.push(parseKnockId(row.knock_id));
+    }
+    if (ids.length > 0) {
+      this.db.prepare("UPDATE room_knocks SET status = 'rejected', resolved_at = ? WHERE room_id = ? AND status = 'pending'")
+        .run(resolvedAt, roomId);
+    }
+    return ids;
+  }
+
+  insertAgentWakeApproval(input: InsertAgentWakeApprovalInput): AgentWakeApprovalRecord {
+    this.db.prepare(`
+      INSERT INTO agent_wake_approvals (
+        approval_id, room_id, message_id, message_seq, guest_peer_id,
+        guest_display_name, guest_handle, target_agent_member_id, target_agent_handle,
+        prompt_snippet, chain_id, hop, status, created_at, resolved_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL)
+    `).run(
+      input.approvalId,
+      input.roomId,
+      input.messageId,
+      input.messageSeq,
+      input.guestPeerId,
+      input.guestDisplayName,
+      input.guestHandle,
+      input.targetAgentMemberId,
+      input.targetAgentHandle,
+      input.promptSnippet,
+      input.chainId,
+      input.hop,
+      input.createdAt,
+    );
+    return this.getAgentWakeApproval(input.approvalId)!;
+  }
+
+  getAgentWakeApproval(approvalId: ApprovalId): AgentWakeApprovalRecord | undefined {
+    const row = this.db.prepare(`
+      SELECT a.*, COALESCE(r.name, '') AS room_name
+      FROM agent_wake_approvals a
+      LEFT JOIN rooms r ON r.room_id = a.room_id
+      WHERE a.approval_id = ?
+    `).get(approvalId);
+    return row ? rowToAgentWakeApproval(row) : undefined;
+  }
+
+  listPendingAgentWakeApprovals(roomId?: RoomId): AgentWakeApprovalRecord[] {
+    const rows = roomId
+      ? this.db.prepare(`
+          SELECT a.*, COALESCE(r.name, '') AS room_name
+          FROM agent_wake_approvals a
+          LEFT JOIN rooms r ON r.room_id = a.room_id
+          WHERE a.room_id = ? AND a.status = 'pending'
+          ORDER BY a.created_at DESC
+        `).all(roomId)
+      : this.db.prepare(`
+          SELECT a.*, COALESCE(r.name, '') AS room_name
+          FROM agent_wake_approvals a
+          LEFT JOIN rooms r ON r.room_id = a.room_id
+          WHERE a.status = 'pending'
+          ORDER BY a.created_at DESC
+        `).all();
+    return rows.map((row) => rowToAgentWakeApproval(row));
+  }
+
+  resolveAgentWakeApproval(approvalId: ApprovalId, status: 'approved' | 'denied', resolvedAt: number): AgentWakeApprovalRecord | undefined {
+    this.db.prepare('UPDATE agent_wake_approvals SET status = ?, resolved_at = ? WHERE approval_id = ?')
+      .run(status, resolvedAt, approvalId);
+    return this.getAgentWakeApproval(approvalId);
+  }
+
+  denyPendingAgentApprovalsForGuest(roomId: RoomId, guestPeerId: PeerId, resolvedAt: number): ApprovalId[] {
+    const rows = this.db
+      .prepare("SELECT approval_id FROM agent_wake_approvals WHERE room_id = ? AND guest_peer_id = ? AND status = 'pending'")
+      .all(roomId, guestPeerId);
+    const ids: ApprovalId[] = [];
+    for (const row of rows) {
+      if (isRecord(row)) ids.push(parseApprovalId(row.approval_id));
+    }
+    if (ids.length > 0) {
+      this.db.prepare("UPDATE agent_wake_approvals SET status = 'denied', resolved_at = ? WHERE room_id = ? AND guest_peer_id = ? AND status = 'pending'")
+        .run(resolvedAt, roomId, guestPeerId);
+    }
+    return ids;
+  }
+
+  denyAllPendingAgentApprovalsForRoom(roomId: RoomId, resolvedAt: number): ApprovalId[] {
+    const rows = this.db
+      .prepare("SELECT approval_id FROM agent_wake_approvals WHERE room_id = ? AND status = 'pending'")
+      .all(roomId);
+    const ids: ApprovalId[] = [];
+    for (const row of rows) {
+      if (isRecord(row)) ids.push(parseApprovalId(row.approval_id));
+    }
+    if (ids.length > 0) {
+      this.db.prepare("UPDATE agent_wake_approvals SET status = 'denied', resolved_at = ? WHERE room_id = ? AND status = 'pending'")
+        .run(resolvedAt, roomId);
+    }
+    return ids;
   }
 
   getAgentLastReadSeq(roomId: RoomId, agentMemberId: MemberId): number {

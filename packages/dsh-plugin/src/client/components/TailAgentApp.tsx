@@ -3,16 +3,19 @@ import { IconInfoOutlineRegular, IconWarningOutlineRegular, Toast } from '@deeps
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client';
 import type { SnapshotSelectorHook } from '@deepseek-ai/dsh-client-store';
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client';
+import type { GuestAgentPolicy } from '../../shared/api.ts';
 import type { TailAgentClientState, TailAgentClientStore } from '../store.ts';
 import type { TailAgentLocaleKey } from '../locales.ts';
 import { formatTemplate, resolveActiveRoom } from '../utils.ts';
 import { ChatPane } from './ChatPane.tsx';
 import { MemberDrawer } from './MemberDrawer.tsx';
 import {
+  CloseRoomModal,
   CreateRoomModal,
   DismatchModal,
   EditProfileModal,
   InvitePeersModal,
+  JoinLanRoomModal,
   PairingModal,
   type RoomPeerSelection,
 } from './Modals.tsx';
@@ -59,7 +62,9 @@ export function TailAgentApp({
 
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [createRoomOpen, setCreateRoomOpen] = useState(false);
-  const [inviteOpen, setInviteOpen] = useState(false);
+  const [joinLanOpen, setJoinLanOpen] = useState(false);
+  const [inviteModal, setInviteModal] = useState<{ open: boolean; tab: 'tailnet' | 'lan' }>({ open: false, tab: 'tailnet' });
+  const [closeRoomOpen, setCloseRoomOpen] = useState(false);
   const [editProfileOpen, setEditProfileOpen] = useState(false);
   const [pairingModal, setPairingModal] = useState<{ open: boolean; tab: 'lan' | 'tailnet'; endpoint: string }>({
     open: false,
@@ -185,6 +190,98 @@ export function TailAgentApp({
     store.showToast(t('toast.profileUpdated'), 'success');
   }, [store, t]);
 
+  const handleCreateLanInvite = useCallback(async (input: {
+    readonly roomId: string;
+    readonly ttlSeconds: number;
+    readonly maxGuests: number;
+    readonly hostAlias?: string;
+    readonly historyBackfill: number;
+    readonly guestAgentPolicy: GuestAgentPolicy;
+    readonly requireKnock: boolean;
+  }) => {
+    const invite = await store.createRoomInvite(input);
+    store.showToast(t('toast.inviteCreated'), 'success');
+    return invite;
+  }, [store, t]);
+
+  const handleRevokeLanInvite = useCallback(async (inviteId: string) => {
+    await store.revokeRoomInvite(inviteId);
+    store.showToast(t('toast.inviteRevoked'), 'info');
+  }, [store, t]);
+
+  const handleRefreshLanInvites = useCallback(async () => {
+    await store.refreshLanInvites();
+  }, [store]);
+
+  const handleJoinLanRoom = useCallback(async (input: {
+    readonly target: string;
+    readonly guestAlias?: string;
+    readonly inviteId?: string;
+  }) => {
+    const res = await store.joinLanRoom(input);
+    if (res.status === 'admitted') {
+      store.showToast(formatTemplate(t('toast.joinedLanRoom'), { room: res.roomName }), 'success');
+      setJoinLanOpen(false);
+    }
+  }, [store, t]);
+
+  const handleApproveKnock = useCallback(async (knockId: string) => {
+    await store.approveRoomKnock(knockId);
+    store.showToast(t('toast.knockApproved'), 'success');
+  }, [store, t]);
+
+  const handleRejectKnock = useCallback(async (knockId: string) => {
+    await store.rejectRoomKnock(knockId);
+    store.showToast(t('toast.knockRejected'), 'info');
+  }, [store, t]);
+
+  const handleChangeGuestPolicy = useCallback(async (roomId: string, policy: GuestAgentPolicy) => {
+    await store.setRoomGuestAgentPolicy(roomId, policy);
+    const label = policy === 'h2h_only'
+      ? t('room.policy.h2h_only')
+      : policy === 'open_a2a'
+        ? t('room.policy.open_a2a')
+        : t('room.policy.approve_on_mention');
+    store.showToast(formatTemplate(t('toast.policyUpdated'), { policy: label }), 'info');
+  }, [store, t]);
+
+  const handleApproveAgentWake = useCallback(async (approvalId: string) => {
+    const resolved = await store.approveAgentWake(approvalId);
+    store.showToast(formatTemplate(t('toast.approvalRun'), { agent: resolved.targetAgentHandle }), 'success');
+  }, [store, t]);
+
+  const handleDenyAgentWake = useCallback(async (approvalId: string) => {
+    const resolved = await store.denyAgentWake(approvalId);
+    store.showToast(formatTemplate(t('toast.approvalDenied'), { agent: resolved.targetAgentHandle }), 'info');
+  }, [store, t]);
+
+  const handleKickGuest = useCallback(async (roomId: string, peerId: string) => {
+    try {
+      await store.kickRoomGuest(roomId, peerId, 'kicked');
+      store.showToast(t('toast.guestKicked'), 'warning');
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }, [store, t]);
+
+  const handlePromoteGuest = useCallback(async (roomId: string, peerId: string) => {
+    try {
+      await store.promoteGuestToPeer(roomId, peerId);
+      store.showToast(t('toast.guestPromoted'), 'success');
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }, [store, t]);
+
+  const handleConfirmCloseRoom = useCallback(async (roomId: string) => {
+    try {
+      await store.closeRoom(roomId, 'owner-closed');
+      store.showToast(t('toast.roomClosed'), 'warning');
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }, [store, t]);
+
   const showDrawer = Boolean(activeRoom && state.memberDrawerOpen);
 
   return (
@@ -213,6 +310,7 @@ export function TailAgentApp({
         onRefresh={handleRefresh}
         onOpenEditProfile={() => setEditProfileOpen(true)}
         onOpenCreateRoom={() => setCreateRoomOpen(true)}
+        onOpenJoinLanRoom={() => setJoinLanOpen(true)}
         onOpenPairing={(tab, prefillEndpoint = '') =>
           setPairingModal({ open: true, tab, endpoint: prefillEndpoint })
         }
@@ -234,7 +332,15 @@ export function TailAgentApp({
         onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
         onToggleMemberDrawer={store.toggleMemberDrawer}
         onOpenCreateRoom={() => setCreateRoomOpen(true)}
-        onOpenInvite={() => setInviteOpen(true)}
+        onOpenInvite={(tab = 'tailnet') => setInviteModal({ open: true, tab })}
+        onOpenCloseRoom={() => setCloseRoomOpen(true)}
+        onChangeGuestPolicy={handleChangeGuestPolicy}
+        onRevokeInvite={handleRevokeLanInvite}
+        onApproveKnock={handleApproveKnock}
+        onRejectKnock={handleRejectKnock}
+        onApproveAgentWake={handleApproveAgentWake}
+        onDenyAgentWake={handleDenyAgentWake}
+        onCopied={() => store.showToast(t('toast.copied'), 'success')}
         onSendMessage={handleSendMessage}
       />
 
@@ -247,6 +353,8 @@ export function TailAgentApp({
           onClose={store.toggleMemberDrawer}
           onMention={requestMention}
           onRequestDismatch={(peerId, name) => setDismatchTarget({ peerId, name })}
+          onKickGuest={(roomId, peerId) => void handleKickGuest(roomId, peerId)}
+          onPromoteGuest={(roomId, peerId) => void handlePromoteGuest(roomId, peerId)}
         />
       )}
 
@@ -260,13 +368,35 @@ export function TailAgentApp({
       />
 
       <InvitePeersModal
-        open={inviteOpen}
+        open={inviteModal.open}
+        initialTab={inviteModal.tab}
         room={activeRoom}
         snapshot={state.snapshot}
         t={t}
-        onClose={() => setInviteOpen(false)}
+        onClose={() => setInviteModal((prev) => ({ ...prev, open: false }))}
         onRefreshDiscovery={handleRefreshDiscovery}
         onInvite={handleInvitePeers}
+        onCreateLanInvite={handleCreateLanInvite}
+        onRevokeLanInvite={handleRevokeLanInvite}
+        onCopied={() => store.showToast(t('toast.copied'), 'success')}
+      />
+
+      <JoinLanRoomModal
+        open={joinLanOpen}
+        snapshot={state.snapshot}
+        pendingKnock={state.pendingKnockClient}
+        t={t}
+        onClose={() => setJoinLanOpen(false)}
+        onRefreshInvites={handleRefreshLanInvites}
+        onJoin={handleJoinLanRoom}
+        onClearKnock={store.clearPendingKnockClient}
+      />
+
+      <CloseRoomModal
+        room={closeRoomOpen ? activeRoom : null}
+        t={t}
+        onClose={() => setCloseRoomOpen(false)}
+        onConfirm={handleConfirmCloseRoom}
       />
 
       <EditProfileModal

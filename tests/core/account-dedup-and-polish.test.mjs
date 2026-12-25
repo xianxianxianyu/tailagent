@@ -524,7 +524,7 @@ test('Self profile rename persists across restarts over env/config defaults and 
       dataDir: dir,
       displayName: 'Env Default Name',
       agentHandle: 'env-default',
-      pluginVersion: '0.2.2',
+      pluginVersion: '0.3.0',
       peerHost: '127.0.0.1',
       peerPort: 0,
       advertisedHosts: ['127.0.0.1'],
@@ -550,16 +550,29 @@ test('Self profile rename persists across restarts over env/config defaults and 
     const updated = node.updateSelfProfile({ displayName: 'Studio Mini', agentHandle: 'studio-mini' });
     assert.equal(updated.displayName, 'Studio Mini');
     assert.equal(updated.agentHandle, 'studio-mini');
-    assert.equal(updated.pluginVersion, '0.2.2');
+    assert.equal(updated.pluginVersion, '0.3.0');
     assert.equal(updated.autoMatchSameAccount, true);
     assert.ok(events.some((e) => e.type === 'self.updated' && e.self.agentHandle === 'studio-mini'));
 
     const helloRes = await fetch(`http://127.0.0.1:${node.peerPort}/tailagent-peer/hello`);
-    const hello = await helloRes.json();
-    assert.equal(hello.displayName, 'Studio Mini');
-    assert.equal(hello.agentHandle, 'studio-mini');
-    assert.equal(hello.pluginVersion, '0.2.2');
-    assert.equal(hello.autoMatchSameAccount, true);
+    const helloText = await helloRes.text();
+    const hello = JSON.parse(helloText);
+    // Non-Tailnet LAN /hello MUST stay stealth and never leak displayName/agentHandle/email/tailscale/endpoints.
+    assert.equal(hello.protocolVersion, 1);
+    assert.equal(hello.pluginVersion, '0.3.0');
+    assert.equal(hello.lanInviteOpen, false);
+    assert.equal(hello.displayName, undefined);
+    assert.equal(hello.agentHandle, undefined);
+    assert.equal(hello.endpoints, undefined);
+    assert.equal(hello.tailscale, undefined);
+    assert.equal(helloText.includes('@'), false);
+
+    // Self info exposed locally to owner UI retains updated profile.
+    const selfInfo = node.getSelfInfo();
+    assert.equal(selfInfo.displayName, 'Studio Mini');
+    assert.equal(selfInfo.agentHandle, 'studio-mini');
+    assert.equal(selfInfo.pluginVersion, '0.3.0');
+    assert.equal(selfInfo.autoMatchSameAccount, true);
 
     // Hosted room agent handle updates immediately.
     const updatedRoom = node.listRooms()[0];
@@ -570,10 +583,14 @@ test('Self profile rename persists across restarts over env/config defaults and 
     await node.stop();
     node = makeNode();
     await node.start();
+    const reloadedSelf = node.getSelfInfo();
+    assert.equal(reloadedSelf.displayName, 'Studio Mini');
+    assert.equal(reloadedSelf.agentHandle, 'studio-mini');
+    assert.equal(reloadedSelf.pluginVersion, '0.3.0');
     const reloadedHello = await (await fetch(`http://127.0.0.1:${node.peerPort}/tailagent-peer/hello`)).json();
-    assert.equal(reloadedHello.displayName, 'Studio Mini');
-    assert.equal(reloadedHello.agentHandle, 'studio-mini');
-    assert.equal(reloadedHello.pluginVersion, '0.2.2');
+    assert.equal(reloadedHello.pluginVersion, '0.3.0');
+    assert.equal(reloadedHello.lanInviteOpen, false);
+    assert.equal(reloadedHello.displayName, undefined);
   } finally {
     await node.stop();
     rmSync(dir, { recursive: true, force: true });

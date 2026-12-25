@@ -17,7 +17,7 @@ import {
 import type { DiscoveredPeer, TailAgentStateSnapshot } from '../../shared/api.ts';
 import type { TailAgentLocaleKey } from '../locales.ts';
 import type { ConnectionStatus } from '../transport.ts';
-import { formatTemplate, isDiscoveredPeerMatched } from '../utils.ts';
+import { formatDurationMMSS, formatTemplate, isDiscoveredPeerMatched } from '../utils.ts';
 
 interface SidebarPaneProps {
   readonly open: boolean;
@@ -31,6 +31,7 @@ interface SidebarPaneProps {
   readonly onRefresh: () => void;
   readonly onOpenEditProfile: () => void;
   readonly onOpenCreateRoom: () => void;
+  readonly onOpenJoinLanRoom: () => void;
   readonly onOpenPairing: (tab: 'lan' | 'tailnet', prefillEndpoint?: string) => void;
   readonly onQuickGenerateCode: () => void;
   readonly onMatchTailnet: (endpoint: string, peerLabel?: string) => void;
@@ -51,6 +52,7 @@ export function SidebarPane({
   onRefresh,
   onOpenEditProfile,
   onOpenCreateRoom,
+  onOpenJoinLanRoom,
   onOpenPairing,
   onQuickGenerateCode,
   onMatchTailnet,
@@ -62,14 +64,20 @@ export function SidebarPane({
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const activeCode = snapshot?.activeCodes.at(-1) ?? null;
+  const activeInvite = snapshot?.roomInvites?.[0] ?? null;
+  const earliestInviteExpiry = snapshot && snapshot.roomInvites && snapshot.roomInvites.length > 0
+    ? Math.min(...snapshot.roomInvites.map((inv) => inv.expiresAt))
+    : null;
   useEffect(() => {
-    if (!activeCode) return;
+    if (!activeCode && !earliestInviteExpiry) return;
     setNowMs(Date.now());
     const timer = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [activeCode?.code, activeCode?.expiresAt]);
+  }, [activeCode?.code, activeCode?.expiresAt, earliestInviteExpiry]);
 
   const secsLeft = activeCode ? Math.max(0, Math.round((activeCode.expiresAt - nowMs) / 1000)) : 0;
+  const inviteSecsLeft = earliestInviteExpiry ? Math.max(0, Math.ceil((earliestInviteExpiry - nowMs) / 1000)) : 0;
+  const lanStealth = !activeInvite || inviteSecsLeft <= 0;
   const connDotState =
     connectionStatus === 'live' ? 'done' : connectionStatus === 'connecting' ? 'ongoing' : 'warning';
   const connLabel =
@@ -126,6 +134,15 @@ export function SidebarPane({
                   : formatTemplate(t('status.tailnetState'), { state: snapshot.tailnet.backendState })}
               </Tag>
             )}
+            {snapshot && (
+              <span data-testid="ta-lan-stealth-badge">
+                <Tag tone={lanStealth ? 'neutral' : 'warning'}>
+                  {lanStealth
+                    ? t('status.lanStealth')
+                    : formatTemplate(t('status.lanInviteOpen'), { time: formatDurationMMSS(inviteSecsLeft) })}
+                </Tag>
+              </span>
+            )}
           </div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
@@ -161,18 +178,43 @@ export function SidebarPane({
         <section className="ta-section">
           <div className="ta-section-head">
             <span>{t('sidebar.rooms')}</span>
-            <Tooltip label={t('sidebar.createRoom')} side="right">
-              <button
-                type="button"
-                className="ta-icon-btn"
-                data-testid="ta-create-room-btn"
-                aria-label={t('sidebar.createRoom')}
-                onClick={onOpenCreateRoom}
-              >
-                <IconPlusOutlineRegular size={14} />
-              </button>
-            </Tooltip>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+              <Tooltip label={t('sidebar.joinLanRoom')} side="right">
+                <button
+                  type="button"
+                  className="ta-icon-btn"
+                  data-testid="ta-join-lan-room-btn"
+                  aria-label={t('sidebar.joinLanRoom')}
+                  onClick={onOpenJoinLanRoom}
+                >
+                  <IconLinkOutlineRegular size={13} />
+                </button>
+              </Tooltip>
+              <Tooltip label={t('sidebar.createRoom')} side="right">
+                <button
+                  type="button"
+                  className="ta-icon-btn"
+                  data-testid="ta-create-room-btn"
+                  aria-label={t('sidebar.createRoom')}
+                  onClick={onOpenCreateRoom}
+                >
+                  <IconPlusOutlineRegular size={14} />
+                </button>
+              </Tooltip>
+            </div>
           </div>
+          <button
+            type="button"
+            className="ta-join-lan-btn"
+            data-testid="ta-join-lan-room-row-btn"
+            onClick={() => {
+              onOpenJoinLanRoom();
+              onCloseMobile();
+            }}
+          >
+            <IconLinkOutlineRegular size={12} />
+            <span>{t('sidebar.joinLanRoom')}</span>
+          </button>
           {!snapshot || snapshot.rooms.length === 0 ? (
             <div className="ta-empty-hint">{t('sidebar.noRooms')}</div>
           ) : (
@@ -180,6 +222,13 @@ export function SidebarPane({
               const unread = unreadByRoom[room.roomId] ?? 0;
               const isOwner = room.ownerPeerId === snapshot.self.peerId;
               const active = room.roomId === selectedRoomId;
+              const isGuestRoom = !isOwner && Boolean(
+                snapshot.roomGuests?.some((g) => g.roomId === room.roomId && g.role === 'host'),
+              );
+              const hasPending = Boolean(
+                snapshot.pendingKnocks?.some((k) => k.roomId === room.roomId) ||
+                snapshot.pendingAgentApprovals?.some((a) => a.roomId === room.roomId),
+              );
               return (
                 <button
                   key={room.roomId}
@@ -193,10 +242,13 @@ export function SidebarPane({
                 >
                   <span className="ta-room-hash" aria-hidden="true">#</span>
                   <span className="ta-room-name">{room.name}</span>
+                  {room.closedAt !== null && <Tag tone="neutral">{t('sidebar.closedBadge')}</Tag>}
+                  {isGuestRoom && room.closedAt === null && <Tag tone="warning">{t('sidebar.guestBadge')}</Tag>}
+                  {hasPending && <span className="ta-room-pending-dot" />}
                   {room.circuitBrokenChainId && (
                     <span className="ta-room-breaker-dot" title={t('room.circuitBroken')} />
                   )}
-                  {isOwner && unread === 0 && (
+                  {isOwner && unread === 0 && !hasPending && room.closedAt === null && (
                     <span className="ta-room-owner-mark" title={t('common.owner')}>★</span>
                   )}
                   {unread > 0 && <span className="ta-room-unread">{unread > 99 ? '99+' : unread}</span>}

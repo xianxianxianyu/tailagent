@@ -1,4 +1,5 @@
 import {
+  IconCheckOutlineRegular,
   IconCloseOutlineRegular,
   IconTrashOutlineRegular,
   Tag,
@@ -23,33 +24,44 @@ interface MemberDrawerProps {
   readonly onClose: () => void;
   readonly onMention: (handle: string) => void;
   readonly onRequestDismatch: (peerId: string, name: string) => void;
+  readonly onKickGuest: (roomId: string, peerId: string) => void;
+  readonly onPromoteGuest: (roomId: string, peerId: string) => void;
 }
 
 function MemberRow({
   member,
+  room,
   snapshot,
   t,
   onMention,
   onRequestDismatch,
+  onKickGuest,
+  onPromoteGuest,
 }: {
   readonly member: RoomMember;
+  readonly room: Room;
   readonly snapshot: TailAgentStateSnapshot | null;
   readonly t: (key: TailAgentLocaleKey, vars?: Readonly<Record<string, string | number>>) => string;
   readonly onMention: (handle: string) => void;
   readonly onRequestDismatch: (peerId: string, name: string) => void;
+  readonly onKickGuest: (roomId: string, peerId: string) => void;
+  readonly onPromoteGuest: (roomId: string, peerId: string) => void;
 }) {
   const isAgent = member.kind === 'agent';
+  const isOwner = Boolean(snapshot && room.ownerPeerId === snapshot.self.peerId);
+  const isGuest = Boolean(member.isGuest);
   const peerInfo = peerBadgeInfo(member.peerId, snapshot);
   const humanInfo = isAgent ? null : resolveHumanDevicesInfo(member, snapshot);
   const displayName = memberDisplayName(member, member.handle);
   const isMultiDeviceHuman = Boolean(humanInfo && humanInfo.deviceIds.length > 1);
   const primaryTitle = isAgent ? peerInfo.machine : displayName;
   const isOnline = humanInfo ? humanInfo.anyOnline : peerInfo.online;
-  const canDismatch = isAgent
+  const canDismatch = !isGuest && (isAgent
     ? Boolean(!snapshot || member.peerId !== snapshot.self.peerId)
-    : Boolean(humanInfo && !humanInfo.hasLocal && humanInfo.deviceIds.length === 1);
-  const trustTone = (humanInfo ? humanInfo.primaryTrust : peerInfo.trust);
-  const trustLabel = humanInfo ? humanInfo.primaryLabel : peerInfo.label;
+    : Boolean(humanInfo && !humanInfo.hasLocal && humanInfo.deviceIds.length === 1));
+  const canManageGuest = isOwner && isGuest && room.closedAt === null && member.peerId !== snapshot?.self.peerId;
+  const trustTone = isGuest ? 'guest' : (humanInfo ? humanInfo.primaryTrust : peerInfo.trust);
+  const trustLabel = isGuest ? t('sidebar.guestBadge') : (humanInfo ? humanInfo.primaryLabel : peerInfo.label);
 
   return (
     <div className="ta-member-row" data-testid={`ta-member-${member.kind}-${member.handle}`}>
@@ -77,7 +89,7 @@ function MemberRow({
               </Tag>
             </Tooltip>
           ) : (
-            <Tag tone={trustTone === 'tailnet' ? 'info' : trustTone === 'shared' ? 'warning' : 'neutral'}>
+            <Tag tone={trustTone === 'tailnet' ? 'info' : trustTone === 'shared' || trustTone === 'guest' ? 'warning' : 'neutral'}>
               {trustLabel}
             </Tag>
           )}
@@ -99,6 +111,32 @@ function MemberRow({
             @
           </button>
         </Tooltip>
+        {canManageGuest && (
+          <>
+            <Tooltip label={t('drawer.promote')} side="left">
+              <button
+                type="button"
+                className="ta-icon-btn"
+                data-testid={`ta-promote-guest-${member.peerId}`}
+                aria-label={`${t('drawer.promote')} ${displayName}`}
+                onClick={() => onPromoteGuest(room.roomId, member.peerId)}
+              >
+                <IconCheckOutlineRegular size={13} />
+              </button>
+            </Tooltip>
+            <Tooltip label={t('drawer.kick')} side="left">
+              <button
+                type="button"
+                className="ta-icon-btn"
+                data-testid={`ta-kick-guest-${member.peerId}`}
+                aria-label={`${t('drawer.kick')} ${displayName}`}
+                onClick={() => onKickGuest(room.roomId, member.peerId)}
+              >
+                <IconTrashOutlineRegular size={13} />
+              </button>
+            </Tooltip>
+          </>
+        )}
         {canDismatch && (
           <Tooltip label={t('drawer.dismatch')} side="left">
             <button
@@ -124,6 +162,8 @@ export function MemberDrawer({
   onClose,
   onMention,
   onRequestDismatch,
+  onKickGuest,
+  onPromoteGuest,
 }: MemberDrawerProps) {
   if (!open) return null;
 
@@ -145,10 +185,13 @@ export function MemberDrawer({
             <MemberRow
               key={m.memberId}
               member={m}
+              room={room}
               snapshot={snapshot}
               t={t}
               onMention={onMention}
               onRequestDismatch={onRequestDismatch}
+              onKickGuest={onKickGuest}
+              onPromoteGuest={onPromoteGuest}
             />
           ))}
         </div>
@@ -158,10 +201,13 @@ export function MemberDrawer({
             <MemberRow
               key={m.memberId}
               member={m}
+              room={room}
               snapshot={snapshot}
               t={t}
               onMention={onMention}
               onRequestDismatch={onRequestDismatch}
+              onKickGuest={onKickGuest}
+              onPromoteGuest={onPromoteGuest}
             />
           ))}
         </div>
