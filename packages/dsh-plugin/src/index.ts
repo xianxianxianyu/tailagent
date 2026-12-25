@@ -1,9 +1,14 @@
 import { Context, Service } from '@deepseek-ai/cordis';
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths';
 import Schema from '@deepseek-ai/schemastery';
-import { TailAgentNode, type Logger } from '@tailagent/core';
+import { TailAgentNode, isNodePermissionPreset, type Logger, type NodePermissionPreset } from '@tailagent/core';
 import { mountTailAgentApiRoutes } from './api-routes.ts';
-import { isTailAgentWakeSessionId, registerTailAgentTools, WAKE_SESSION_PREFIX } from './tools.ts';
+import {
+  isTailAgentWakeSessionId,
+  registerMouthTools,
+  registerTailAgentTools,
+  WAKE_SESSION_PREFIX,
+} from './tools.ts';
 import {
   DEFAULT_AGENT_PRESET,
   DEFAULT_WAKE_IDLE_TIMEOUT_MS,
@@ -19,6 +24,7 @@ export {
   DshAgentWakeBridge,
   formatWakePrompt,
   isTailAgentWakeSessionId,
+  registerMouthTools,
   registerTailAgentTools,
   WAKE_SESSION_PREFIX,
 };
@@ -46,6 +52,13 @@ export interface Config {
   pairingCodeTtlMs: number;
   uiPath: string;
   agentPreset: string;
+  mouthProvider?: string;
+  mouthModel?: string;
+  mouthPreset?: string;
+  defaultWorkspaceRoot?: string;
+  permissionPreset: NodePermissionPreset;
+  brainModel: string;
+  handModel: string;
   wakeIdleTimeoutMs: number;
   wakeTimeoutMs: number;
   tailscaleBin?: string;
@@ -64,6 +77,13 @@ export const Config: Schema<Config> = Schema.object({
   pairingCodeTtlMs: Schema.number().default(60_000).description('TTL for single-use 6-digit LAN pairing codes.'),
   uiPath: Schema.string().default('/tailagent').description('Path mounted on the dsh local web server.'),
   agentPreset: Schema.string().default(DEFAULT_AGENT_PRESET).description('Coding agent preset mounted for room wake sessions.'),
+  mouthProvider: Schema.string().description('Optional fast LLM provider override for Mouth room wake sessions (does not modify global agentDefaultModel).'),
+  mouthModel: Schema.string().description('Optional fast LLM model ID override for Mouth room wake sessions (e.g. deepseek-flash or deepseek-chat).'),
+  mouthPreset: Schema.string().description('Optional lightweight agent preset override for Mouth room wake sessions.'),
+  defaultWorkspaceRoot: Schema.string().description('Optional default local directory for registering Git projects.'),
+  permissionPreset: Schema.union(['read-only', 'workspace-write', 'danger-full-access']).default('workspace-write').description('Node-level default execution permission preset.'),
+  brainModel: Schema.string().default('gemini-4-neon-high').description('Default Brain CLI model preference.'),
+  handModel: Schema.string().default('gemini-4-neon-high').description('Default Hand CLI model preference.'),
   wakeIdleTimeoutMs: Schema.number().default(DEFAULT_WAKE_IDLE_TIMEOUT_MS).description('Inactivity watchdog timeout between agent steps/tools/chunks (ms).'),
   wakeTimeoutMs: Schema.number().default(DEFAULT_WAKE_TIMEOUT_MS).description('Hard maximum wall-clock ceiling for an in-process agent turn (ms).'),
   tailscaleBin: Schema.string().description('Optional explicit path to the tailscale CLI binary.'),
@@ -92,7 +112,7 @@ export class TailAgentService extends Service {
 
     this.node = new TailAgentNode({
       dataDir,
-      pluginVersion: typeof __TAILAGENT_PLUGIN_VERSION__ === 'string' ? __TAILAGENT_PLUGIN_VERSION__ : '0.3.2',
+      pluginVersion: typeof __TAILAGENT_PLUGIN_VERSION__ === 'string' ? __TAILAGENT_PLUGIN_VERSION__ : '0.4.0',
       ...(config.displayName?.trim() ? { displayName: config.displayName.trim() } : {}),
       ...(config.agentHandle?.trim() ? { agentHandle: config.agentHandle.trim() } : {}),
       peerHost: config.peerHost,
@@ -103,6 +123,14 @@ export class TailAgentService extends Service {
       defaultMaxHops: config.defaultMaxHops,
       pairingCodeTtlMs: config.pairingCodeTtlMs,
       ...(config.tailscaleBin?.trim() ? { tailscaleBin: config.tailscaleBin.trim() } : {}),
+      defaultNodeSettings: {
+        ...(config.defaultWorkspaceRoot?.trim() ? { defaultWorkspaceRoot: config.defaultWorkspaceRoot.trim() } : {}),
+        ...(isNodePermissionPreset(config.permissionPreset) ? { permissionPreset: config.permissionPreset } : {}),
+        ...(config.mouthProvider?.trim() ? { mouthProvider: config.mouthProvider.trim() } : {}),
+        ...(config.mouthModel?.trim() ? { mouthModel: config.mouthModel.trim() } : {}),
+        ...(config.brainModel?.trim() ? { brainModel: config.brainModel.trim() } : {}),
+        ...(config.handModel?.trim() ? { handModel: config.handModel.trim() } : {}),
+      },
       logger: createCordisLogger(ctx),
     });
   }
@@ -129,6 +157,9 @@ export class TailAgentService extends Service {
     this.ctx.inject(['agents', 'sessions'], (agentCtx) => {
       const bridge = new DshAgentWakeBridge(agentCtx, this.node, {
         agentPreset: this.pluginConfig.agentPreset,
+        ...(this.pluginConfig.mouthProvider?.trim() ? { mouthProvider: this.pluginConfig.mouthProvider.trim() } : {}),
+        ...(this.pluginConfig.mouthModel?.trim() ? { mouthModel: this.pluginConfig.mouthModel.trim() } : {}),
+        ...(this.pluginConfig.mouthPreset?.trim() ? { mouthPreset: this.pluginConfig.mouthPreset.trim() } : {}),
         wakeIdleTimeoutMs: this.pluginConfig.wakeIdleTimeoutMs,
         wakeTimeoutMs: this.pluginConfig.wakeTimeoutMs,
       });

@@ -657,7 +657,7 @@ export type WsPromotedHostPeer = {
   readonly endpoints: readonly string[];
 };
 
-export const LOCAL_WS_FEATURES = ['agent-status', 'room-notice', 'agent-trace', 'agent-control'] as const;
+export const LOCAL_WS_FEATURES = ['agent-status', 'room-notice', 'agent-trace', 'agent-control', 'task-panel'] as const;
 
 export const KNOWN_WS_FRAME_TYPES = new Set<string>([
   'auth.challenge',

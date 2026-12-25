@@ -18,6 +18,7 @@ import {
 
 interface MemberDrawerProps {
   readonly open: boolean;
+  readonly embedded?: boolean;
   readonly room: Room;
   readonly snapshot: TailAgentStateSnapshot | null;
   readonly t: (key: TailAgentLocaleKey, vars?: Readonly<Record<string, string | number>>) => string;
@@ -156,6 +157,7 @@ function MemberRow({
 
 export function MemberDrawer({
   open,
+  embedded = false,
   room,
   snapshot,
   t,
@@ -170,6 +172,47 @@ export function MemberDrawer({
   const humans = room.members.filter((m) => m.kind === 'human');
   const agents = room.members.filter((m) => m.kind === 'agent');
 
+  const groups = (
+    <>
+      <div>
+        <div className="ta-member-group-title">{t('drawer.humans')} — {humans.length}</div>
+        {humans.map((m) => (
+          <MemberRow
+            key={m.memberId}
+            member={m}
+            room={room}
+            snapshot={snapshot}
+            t={t}
+            onMention={onMention}
+            onRequestDismatch={onRequestDismatch}
+            onKickGuest={onKickGuest}
+            onPromoteGuest={onPromoteGuest}
+          />
+        ))}
+      </div>
+      <div>
+        <div className="ta-member-group-title">{t('drawer.agents')} — {agents.length}</div>
+        {agents.map((m) => (
+          <MemberRow
+            key={m.memberId}
+            member={m}
+            room={room}
+            snapshot={snapshot}
+            t={t}
+            onMention={onMention}
+            onRequestDismatch={onRequestDismatch}
+            onKickGuest={onKickGuest}
+            onPromoteGuest={onPromoteGuest}
+          />
+        ))}
+      </div>
+    </>
+  );
+
+  if (embedded) {
+    return <div className="ta-members-embedded">{groups}</div>;
+  }
+
   return (
     <aside className="ta-right" data-testid="ta-member-drawer" aria-label={t('drawer.title')}>
       <div className="ta-right-header">
@@ -178,40 +221,7 @@ export function MemberDrawer({
           <IconCloseOutlineRegular size={14} />
         </button>
       </div>
-      <div className="ta-right-scroll">
-        <div>
-          <div className="ta-member-group-title">{t('drawer.humans')} — {humans.length}</div>
-          {humans.map((m) => (
-            <MemberRow
-              key={m.memberId}
-              member={m}
-              room={room}
-              snapshot={snapshot}
-              t={t}
-              onMention={onMention}
-              onRequestDismatch={onRequestDismatch}
-              onKickGuest={onKickGuest}
-              onPromoteGuest={onPromoteGuest}
-            />
-          ))}
-        </div>
-        <div>
-          <div className="ta-member-group-title">{t('drawer.agents')} — {agents.length}</div>
-          {agents.map((m) => (
-            <MemberRow
-              key={m.memberId}
-              member={m}
-              room={room}
-              snapshot={snapshot}
-              t={t}
-              onMention={onMention}
-              onRequestDismatch={onRequestDismatch}
-              onKickGuest={onKickGuest}
-              onPromoteGuest={onPromoteGuest}
-            />
-          ))}
-        </div>
-      </div>
+      <div className="ta-right-scroll">{groups}</div>
     </aside>
   );
 }

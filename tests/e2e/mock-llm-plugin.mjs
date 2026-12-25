@@ -93,6 +93,44 @@ function makeMockAdapter() {
         await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
 
+      if (promptText.includes('draft-task-test')) {
+        if (toolResults.length === 0) {
+          const args1 = JSON.stringify({ query: 'investigation' });
+          const args2 = JSON.stringify({ roomId });
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' };
+          yield { type: 'tool-call-delta', index: 0, id: 'call_pb_1', name: 'tailagent_playbook_list', argumentsDelta: args1 };
+          yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call_pb_1', name: 'tailagent_playbook_list', arguments: args1 } };
+          yield { type: 'block-start', index: 1, blockType: 'tool-call' };
+          yield { type: 'tool-call-delta', index: 1, id: 'call_ws_1', name: 'tailagent_workspace_list', argumentsDelta: args2 };
+          yield { type: 'block-end', index: 1, block: { type: 'tool-call', id: 'call_ws_1', name: 'tailagent_workspace_list', arguments: args2 } };
+          yield { type: 'usage', usage: { inputTokens: 12, outputTokens: 18 } };
+          yield { type: 'finish', reason: { kind: 'tool-calls' } };
+          return;
+        }
+        if (toolResults.length === 2) {
+          const draftArgs = JSON.stringify({
+            roomId,
+            title: 'E2E Mouth Investigation',
+            playbookName: 'investigation',
+            specMarkdown: '## Goal\nVerify E2E Mouth drafting flow\n\n## Acceptance Criteria\n- rev 1 created in Task Panel',
+            changeNote: 'Drafted by Mouth in E2E',
+          });
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' };
+          yield { type: 'tool-call-delta', index: 0, id: 'call_draft_1', name: 'tailagent_task_draft', argumentsDelta: draftArgs };
+          yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call_draft_1', name: 'tailagent_task_draft', arguments: draftArgs } };
+          yield { type: 'usage', usage: { inputTokens: 18, outputTokens: 20 } };
+          yield { type: 'finish', reason: { kind: 'tool-calls' } };
+          return;
+        }
+        const replyText = `Drafted Task rev 1 in Task Panel (${handle}). Please review and click Confirm & Dispatch.`;
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield { type: 'text-delta', index: 0, text: replyText };
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: replyText } };
+        yield { type: 'usage', usage: { inputTokens: 16, outputTokens: 16 } };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
+
       if (promptText.includes('manual-stop-test')) {
         const reasoning = 'Scanning workspace archives and checking active worktrees before reporting back.';
         yield { type: 'block-start', index: 0, blockType: 'reasoning' };

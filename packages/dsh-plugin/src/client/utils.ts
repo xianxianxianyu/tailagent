@@ -268,3 +268,66 @@ export function listAutoMatchRoomCandidates(
     return true;
   });
 }
+
+export interface DiffLine {
+  readonly kind: 'same' | 'add' | 'remove';
+  readonly text: string;
+}
+
+/** Lightweight LCS line diff kept in client bundle with zero extra dependencies. */
+export function computeSimpleLineDiff(beforeText: string, afterText: string): DiffLine[] {
+  const a = beforeText.split('\n');
+  const b = afterText.split('\n');
+  const n = a.length;
+  const m = b.length;
+
+  // Guard against extreme specs causing quadratic memory usage in browser.
+  if (n * m > 40_000) {
+    const out: DiffLine[] = [];
+    for (const line of a) out.push({ kind: 'remove', text: line });
+    for (const line of b) out.push({ kind: 'add', text: line });
+    return out;
+  }
+
+  const dp: Int32Array[] = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) {
+    const row = dp[i]!;
+    const nextRow = dp[i + 1]!;
+    for (let j = m - 1; j >= 0; j--) {
+      row[j] = a[i] === b[j] ? (nextRow[j + 1] ?? 0) + 1 : Math.max(nextRow[j] ?? 0, row[j + 1] ?? 0);
+    }
+  }
+
+  const out: DiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) {
+      out.push({ kind: 'same', text: a[i]! });
+      i += 1;
+      j += 1;
+    } else if ((dp[i + 1]?.[j] ?? 0) >= (dp[i]?.[j + 1] ?? 0)) {
+      out.push({ kind: 'remove', text: a[i]! });
+      i += 1;
+    } else {
+      out.push({ kind: 'add', text: b[j]! });
+      j += 1;
+    }
+  }
+  while (i < n) {
+    out.push({ kind: 'remove', text: a[i]! });
+    i += 1;
+  }
+  while (j < m) {
+    out.push({ kind: 'add', text: b[j]! });
+    j += 1;
+  }
+  return out;
+}
+
+export function isRoomGuestOnSelf(room: Room | null, snapshot: TailAgentStateSnapshot | null): boolean {
+  if (!room || !snapshot) return false;
+  if (room.ownerPeerId === snapshot.self.peerId) return false;
+  if (room.members.some((m) => m.peerId === snapshot.self.peerId && m.isGuest)) return true;
+  return Boolean(snapshot.roomGuests?.some((g) => g.roomId === room.roomId && g.role === 'host'));
+}

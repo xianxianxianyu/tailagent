@@ -3,13 +3,14 @@ import { IconInfoOutlineRegular, IconWarningOutlineRegular, Toast } from '@deeps
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client';
 import type { SnapshotSelectorHook } from '@deepseek-ai/dsh-client-store';
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client';
-import type { AgentToolApprovalDecision, GuestAgentPolicy } from '../../shared/api.ts';
+import type { AgentToolApprovalDecision, GuestAgentPolicy, NodeAgentSettings } from '../../shared/api.ts';
 import type { TailAgentClientState, TailAgentClientStore } from '../store.ts';
 import type { TailAgentLocaleKey } from '../locales.ts';
 import { formatTemplate, resolveActiveRoom } from '../utils.ts';
 import { ChatPane } from './ChatPane.tsx';
-import { MemberDrawer } from './MemberDrawer.tsx';
+import { FleetView } from './FleetView.tsx';
 import {
+  BindWorkspaceModal,
   CloseRoomModal,
   CreateRoomModal,
   DismatchModal,
@@ -19,7 +20,10 @@ import {
   PairingModal,
   type RoomPeerSelection,
 } from './Modals.tsx';
+import { RightDrawer } from './RightDrawer.tsx';
+import { SettingsView } from './SettingsView.tsx';
 import { SidebarPane } from './SidebarPane.tsx';
+import { TopNavBar } from './TopNavBar.tsx';
 
 export interface TailAgentMainInjected {
   readonly store: TailAgentClientStore;
@@ -59,9 +63,13 @@ export function TailAgentApp({
   const state = useTailagent((s) => s);
   const activeRoom = resolveActiveRoom(state.snapshot, state.selectedRoomId);
   const messages = activeRoom ? (state.messagesByRoom[activeRoom.roomId] ?? []) : [];
+  const roomWorkspaces = activeRoom ? (state.snapshot?.roomWorkspaces?.[activeRoom.roomId] ?? []) : [];
+  const roomTasks = activeRoom ? (state.snapshot?.tasksByRoom?.[activeRoom.roomId] ?? []) : [];
+  const selectedTaskId = activeRoom ? (state.selectedTaskIdByRoom[activeRoom.roomId] ?? null) : null;
 
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [createRoomOpen, setCreateRoomOpen] = useState(false);
+  const [bindWsOpen, setBindWsOpen] = useState(false);
   const [joinLanOpen, setJoinLanOpen] = useState(false);
   const [inviteModal, setInviteModal] = useState<{ open: boolean; tab: 'tailnet' | 'lan' }>({ open: false, tab: 'tailnet' });
   const [closeRoomOpen, setCloseRoomOpen] = useState(false);
@@ -153,9 +161,20 @@ export function TailAgentApp({
     return [...new Set(peerIds)];
   }, [store, t]);
 
-  const handleCreateRoom = useCallback(async (name: string, selections: readonly RoomPeerSelection[], maxHops: number) => {
+  const handleCreateRoom = useCallback(async (
+    name: string,
+    selections: readonly RoomPeerSelection[],
+    maxHops: number,
+    workspacePath?: string,
+  ) => {
     const peerIds = await resolveSelectedPeerIds(selections);
-    const room = await store.createRoom(name, peerIds, maxHops);
+    const room = await store.createRoom(
+      name,
+      peerIds,
+      maxHops,
+      workspacePath ? { workspacePaths: [workspacePath] } : undefined,
+    );
+    store.setActiveView('rooms');
     store.showToast(formatTemplate(t('toast.roomCreated'), { name: room.name }), 'success');
   }, [resolveSelectedPeerIds, store, t]);
 
@@ -178,6 +197,8 @@ export function TailAgentApp({
     void Promise.all([
       store.refresh({ reloadActiveMessages: true }),
       store.refreshDiscovery().catch(() => {}),
+      store.loadFleet().catch(() => {}),
+      store.loadPlaybooks().catch(() => {}),
     ]);
   }, [store]);
 
@@ -188,6 +209,119 @@ export function TailAgentApp({
   const handleUpdateProfile = useCallback(async (displayName: string, agentHandle: string) => {
     await store.updateProfile(displayName, agentHandle);
     store.showToast(t('toast.profileUpdated'), 'success');
+  }, [store, t]);
+
+  const handleUpdateNodeSettings = useCallback(async (patch: Partial<NodeAgentSettings>) => {
+    try {
+      await store.updateNodeSettings(patch);
+      store.showToast(t('toast.settingsSaved'), 'success');
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }, [store, t]);
+
+  const handleBindWorkspace = useCallback(async (input: {
+    readonly roomId: string;
+    readonly workspaceId?: string;
+    readonly path?: string;
+    readonly isDefault?: boolean;
+  }) => {
+    try {
+      await store.bindRoomWorkspace(input);
+      store.showToast(t('toast.workspaceBound'), 'success');
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+      throw err;
+    }
+  }, [store, t]);
+
+  const handleUnbindWorkspace = useCallback(async (roomId: string, workspaceId: string) => {
+    try {
+      await store.unbindRoomWorkspace(roomId, workspaceId);
+      store.showToast(t('toast.workspaceUnbound'), 'info');
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }, [store, t]);
+
+  const handleRegisterRepo = useCallback(async (path: string) => {
+    const res = await store.discoverWorkspace(path);
+    store.showToast(
+      formatTemplate(t('toast.projectRegistered'), { name: res.project.name, count: res.workspaces.length }),
+      'success',
+    );
+  }, [store, t]);
+
+  const handleCreateTask = useCallback(async (input: {
+    readonly roomId: string;
+    readonly title: string;
+    readonly playbookName: string;
+    readonly specMarkdown: string;
+    readonly workspaceId?: string | null;
+  }) => {
+    try {
+      const detail = await store.createTask(input);
+      store.showToast(t('toast.taskCreated'), 'success');
+      return detail;
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+      throw err;
+    }
+  }, [store, t]);
+
+  const handleReviseTask = useCallback(async (input: {
+    readonly taskId: string;
+    readonly expectedRev: number;
+    readonly specMarkdown: string;
+    readonly title?: string;
+    readonly playbookName?: string;
+    readonly workspaceId?: string | null;
+    readonly changeNote?: string | null;
+  }) => {
+    try {
+      const res = await store.reviseTask(input);
+      store.showToast(formatTemplate(t('toast.taskSaved'), { rev: res.task.currentRev }), 'success');
+      return res;
+    } catch (err) {
+      if (!(err instanceof Error && 'code' in err && (err as { code?: unknown }).code === 'REVISION_CONFLICT')) {
+        store.showToast(err instanceof Error ? err.message : String(err), 'error');
+      }
+      throw err;
+    }
+  }, [store, t]);
+
+  const handleRequestMouthIterate = useCallback(async (taskId: string, instruction: string) => {
+    try {
+      await store.requestMouthIterate(taskId, instruction);
+      store.showToast(t('toast.taskMouthSent'), 'info');
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+      throw err;
+    }
+  }, [store, t]);
+
+  const handleConfirmTask = useCallback(async (taskId: string, expectedRev: number) => {
+    try {
+      const task = await store.confirmTask(taskId, expectedRev);
+      store.showToast(t('toast.taskConfirmed'), 'success');
+      return task;
+    } catch (err) {
+      if (!(err instanceof Error && 'code' in err && (err as { code?: unknown }).code === 'REVISION_CONFLICT')) {
+        store.showToast(err instanceof Error ? err.message : String(err), 'error');
+      }
+      throw err;
+    }
+  }, [store, t]);
+
+  const handleCancelTask = useCallback(async (taskId: string) => {
+    try {
+      const task = await store.cancelTask(taskId);
+      store.showToast(t('toast.taskCancelled'), 'warning');
+      return task;
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+      throw err;
+    }
   }, [store, t]);
 
   const handleCreateLanInvite = useCallback(async (input: {
@@ -309,82 +443,154 @@ export function TailAgentApp({
     }
   }, [store, t]);
 
-  const showDrawer = Boolean(activeRoom && state.memberDrawerOpen);
+  const showDrawer = Boolean(state.activeView === 'rooms' && activeRoom && state.memberDrawerOpen);
 
   return (
-    <div
-      className={`ta-shell${showDrawer ? '' : ' ta-no-drawer'}`}
-      data-testid="tailagent-shell"
-    >
-      <div
-        className={`ta-backdrop${mobileSidebarOpen ? ' ta-left-open' : ''}${showDrawer ? ' ta-right-open' : ''}`}
-        aria-hidden="true"
-        onClick={() => {
-          if (mobileSidebarOpen) setMobileSidebarOpen(false);
-          else if (showDrawer) store.toggleMemberDrawer();
-        }}
-      />
-
-      <SidebarPane
-        open={mobileSidebarOpen}
+    <div className="ta-app-root" data-testid="tailagent-shell">
+      <TopNavBar
+        activeView={state.activeView}
         snapshot={state.snapshot}
         connectionStatus={state.connectionStatus}
-        selectedRoomId={state.selectedRoomId}
-        unreadByRoom={state.unreadByRoom}
         t={t}
-        onCloseMobile={() => setMobileSidebarOpen(false)}
-        onSelectRoom={store.selectRoom}
+        onSelectView={store.setActiveView}
         onRefresh={handleRefresh}
-        onOpenEditProfile={() => setEditProfileOpen(true)}
-        onOpenCreateRoom={() => setCreateRoomOpen(true)}
-        onOpenJoinLanRoom={() => setJoinLanOpen(true)}
-        onOpenPairing={(tab, prefillEndpoint = '') =>
-          setPairingModal({ open: true, tab, endpoint: prefillEndpoint })
-        }
-        onQuickGenerateCode={() => void handleQuickGenerateCode()}
-        onMatchTailnet={(ep, label) => void handleMatchTailnet(ep, label).catch(() => {})}
-        onApprovePending={(peerId) => void handleApprovePending(peerId)}
-        onRequestDismatch={(peerId, name) => setDismatchTarget({ peerId, name })}
-        onCopied={() => store.showToast(t('toast.copied'), 'success')}
       />
 
-      <ChatPane
-        snapshot={state.snapshot}
-        room={activeRoom}
-        messages={messages}
-        workingAgents={activeRoom ? (state.agentStatusesByRoom[activeRoom.roomId] ?? []) : []}
-        loadingMessages={state.loadingMessages}
-        memberDrawerOpen={showDrawer}
-        insertMentionRequest={mentionReq}
-        t={t}
-        onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
-        onToggleMemberDrawer={store.toggleMemberDrawer}
-        onOpenCreateRoom={() => setCreateRoomOpen(true)}
-        onOpenInvite={(tab = 'tailnet') => setInviteModal({ open: true, tab })}
-        onOpenCloseRoom={() => setCloseRoomOpen(true)}
-        onChangeGuestPolicy={handleChangeGuestPolicy}
-        onRevokeInvite={handleRevokeLanInvite}
-        onApproveKnock={handleApproveKnock}
-        onRejectKnock={handleRejectKnock}
-        onApproveAgentWake={handleApproveAgentWake}
-        onDenyAgentWake={handleDenyAgentWake}
-        onCopied={() => store.showToast(t('toast.copied'), 'success')}
-        onSendMessage={handleSendMessage}
-        onStopAgentTurn={handleStopAgentTurn}
-        onDecideToolApproval={handleDecideToolApproval}
-      />
+      {state.activeView === 'rooms' && (
+        <div
+          className={`ta-shell${showDrawer ? '' : ' ta-no-drawer'}${showDrawer && state.rightDrawerExpanded ? ' ta-drawer-expanded' : ''}`}
+        >
+          <div
+            className={`ta-backdrop${mobileSidebarOpen ? ' ta-left-open' : ''}${showDrawer ? ' ta-right-open' : ''}`}
+            aria-hidden="true"
+            onClick={() => {
+              if (mobileSidebarOpen) setMobileSidebarOpen(false);
+              else if (showDrawer) store.toggleMemberDrawer();
+            }}
+          />
 
-      {activeRoom && (
-        <MemberDrawer
-          open={showDrawer}
-          room={activeRoom}
+          <SidebarPane
+            open={mobileSidebarOpen}
+            snapshot={state.snapshot}
+            activeRoom={activeRoom}
+            selectedRoomId={state.selectedRoomId}
+            unreadByRoom={state.unreadByRoom}
+            roomWorkspaces={roomWorkspaces}
+            t={t}
+            onCloseMobile={() => setMobileSidebarOpen(false)}
+            onSelectRoom={store.selectRoom}
+            onOpenCreateRoom={() => setCreateRoomOpen(true)}
+            onOpenJoinLanRoom={() => setJoinLanOpen(true)}
+            onOpenBindWorkspace={() => setBindWsOpen(true)}
+            onUnbindWorkspace={(roomId, workspaceId) => void handleUnbindWorkspace(roomId, workspaceId)}
+            onOpenWorkspacesTab={() => store.setRightDrawerTab('workspaces')}
+            onOpenFleet={() => store.setActiveView('fleet')}
+            onOpenSettings={() => store.setActiveView('settings')}
+          />
+
+          <ChatPane
+            snapshot={state.snapshot}
+            room={activeRoom}
+            messages={messages}
+            workingAgents={activeRoom ? (state.agentStatusesByRoom[activeRoom.roomId] ?? []) : []}
+            loadingMessages={state.loadingMessages}
+            memberDrawerOpen={showDrawer}
+            rightDrawerTab={state.rightDrawerTab}
+            taskCount={roomTasks.length}
+            workspaceCount={roomWorkspaces.length}
+            insertMentionRequest={mentionReq}
+            t={t}
+            onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
+            onOpenDrawerTab={store.openRightDrawerTab}
+            onOpenCreateRoom={() => setCreateRoomOpen(true)}
+            onOpenInvite={(tab = 'tailnet') => setInviteModal({ open: true, tab })}
+            onOpenCloseRoom={() => setCloseRoomOpen(true)}
+            onChangeGuestPolicy={handleChangeGuestPolicy}
+            onRevokeInvite={handleRevokeLanInvite}
+            onApproveKnock={handleApproveKnock}
+            onRejectKnock={handleRejectKnock}
+            onApproveAgentWake={handleApproveAgentWake}
+            onDenyAgentWake={handleDenyAgentWake}
+            onCopied={() => store.showToast(t('toast.copied'), 'success')}
+            onSendMessage={handleSendMessage}
+            onStopAgentTurn={handleStopAgentTurn}
+            onDecideToolApproval={handleDecideToolApproval}
+          />
+
+          {activeRoom && (
+            <RightDrawer
+              open={showDrawer}
+              expanded={state.rightDrawerExpanded}
+              tab={state.rightDrawerTab}
+              room={activeRoom}
+              snapshot={state.snapshot}
+              roomWorkspaces={roomWorkspaces}
+              localWorkspaces={state.snapshot?.workspaces ?? []}
+              tasks={roomTasks}
+              selectedTaskId={selectedTaskId}
+              taskDetailById={state.taskDetailById}
+              playbooks={state.playbooks}
+              t={t}
+              onSelectTab={store.setRightDrawerTab}
+              onToggleExpand={store.toggleRightDrawerExpanded}
+              onClose={store.toggleMemberDrawer}
+              onMention={requestMention}
+              onRequestDismatch={(peerId, name) => setDismatchTarget({ peerId, name })}
+              onKickGuest={(roomId, peerId) => void handleKickGuest(roomId, peerId)}
+              onPromoteGuest={(roomId, peerId) => void handlePromoteGuest(roomId, peerId)}
+              onBindWorkspace={(input) => handleBindWorkspace({ ...input, roomId: activeRoom.roomId })}
+              onUnbindWorkspace={(workspaceId) => handleUnbindWorkspace(activeRoom.roomId, workspaceId)}
+              onSelectTask={(taskId) => store.selectTask(activeRoom.roomId, taskId)}
+              onLoadTaskDetail={store.loadTaskDetail}
+              onCreateTask={handleCreateTask}
+              onReviseTask={handleReviseTask}
+              onRequestMouthIterate={handleRequestMouthIterate}
+              onConfirmTask={handleConfirmTask}
+              onCancelTask={handleCancelTask}
+            />
+          )}
+        </div>
+      )}
+
+      {state.activeView === 'fleet' && (
+        <FleetView
           snapshot={state.snapshot}
+          fleet={state.fleet}
           t={t}
-          onClose={store.toggleMemberDrawer}
-          onMention={requestMention}
+          onRefresh={() => void store.loadFleet().catch(() => {})}
+          onRegisterRepo={handleRegisterRepo}
+          onRefreshProject={async (projectId) => {
+            await store.refreshProjectWorkspaces(projectId);
+          }}
+          onJumpToTask={(roomId, taskId) => {
+            store.selectRoom(roomId);
+            store.selectTask(roomId, taskId);
+            store.setRightDrawerTab('tasks');
+            store.setActiveView('rooms');
+          }}
+        />
+      )}
+
+      {state.activeView === 'settings' && (
+        <SettingsView
+          snapshot={state.snapshot}
+          connectionStatus={state.connectionStatus}
+          playbooks={state.playbooks}
+          t={t}
+          onUpdateProfile={handleUpdateProfile}
+          onUpdateNodeSettings={handleUpdateNodeSettings}
+          onQuickGenerateCode={() => void handleQuickGenerateCode()}
+          onOpenPairing={(tab, prefillEndpoint = '') =>
+            setPairingModal({ open: true, tab, endpoint: prefillEndpoint })
+          }
+          onOpenJoinLanRoom={() => setJoinLanOpen(true)}
+          onMatchTailnet={(ep, label) => void handleMatchTailnet(ep, label).catch(() => {})}
+          onApprovePending={(peerId) => void handleApprovePending(peerId)}
           onRequestDismatch={(peerId, name) => setDismatchTarget({ peerId, name })}
-          onKickGuest={(roomId, peerId) => void handleKickGuest(roomId, peerId)}
-          onPromoteGuest={(roomId, peerId) => void handlePromoteGuest(roomId, peerId)}
+          onRefreshPlaybooks={async () => {
+            await store.loadPlaybooks({ refresh: true });
+          }}
+          onCopied={() => store.showToast(t('toast.copied'), 'success')}
         />
       )}
 
@@ -395,6 +601,15 @@ export function TailAgentApp({
         onClose={() => setCreateRoomOpen(false)}
         onRefreshDiscovery={handleRefreshDiscovery}
         onCreate={handleCreateRoom}
+      />
+
+      <BindWorkspaceModal
+        open={bindWsOpen}
+        room={activeRoom}
+        snapshot={state.snapshot}
+        t={t}
+        onClose={() => setBindWsOpen(false)}
+        onBind={handleBindWorkspace}
       />
 
       <InvitePeersModal

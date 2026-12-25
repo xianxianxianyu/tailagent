@@ -660,7 +660,80 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
     });
     assert.equal(reconnectCloseCode, 4403, 'Post-dismatch WS reconnect must be rejected with 4403');
 
-    // 9b. v0.3.0 E2E: LAN room invite (ta:// link) + knock-to-join + zero pre-join history + approve_on_mention + kick/revoke.
+    // 9b. v0.4.0 E2E: bind temp Git repo to room, Mouth drafts rev 1 via tools, manual revise -> rev 2,
+    // stale expectedRev -> 409 REVISION_CONFLICT, confirm -> queued, settings + fleet snapshot.
+    const e2eRepo = join(sandbox, 'e2e-repo');
+    mkdirSync(e2eRepo, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main', e2eRepo], { stdio: 'pipe' });
+    execFileSync('git', ['-C', e2eRepo, 'config', 'user.email', 'e2e@example.com'], { stdio: 'pipe' });
+    execFileSync('git', ['-C', e2eRepo, 'config', 'user.name', 'E2E User'], { stdio: 'pipe' });
+    writeFileSync(join(e2eRepo, 'README.md'), '# E2E Repo\n');
+    execFileSync('git', ['-C', e2eRepo, 'add', 'README.md'], { stdio: 'pipe' });
+    execFileSync('git', ['-C', e2eRepo, 'commit', '-m', 'init'], { stdio: 'pipe' });
+
+    const bindRoomRes = await nodeA.rpc('createRoom', { name: 'M1 Task Room', peerIds: [], workspacePaths: [e2eRepo] });
+    assert.equal(bindRoomRes.status, 200);
+    const m1RoomId = bindRoomRes.json.data.roomId;
+    const wsListRes = await nodeA.rpc('workspaceList', { roomId: m1RoomId });
+    assert.equal(wsListRes.status, 200);
+    assert.equal(wsListRes.json.data.roomWorkspaces.length, 1);
+    assert.equal(wsListRes.json.data.roomWorkspaces[0].workspace.kind, 'main');
+
+    await nodeA.rpc('sendMessage', { roomId: m1RoomId, content: '@node-a draft-task-test' });
+    await waitFor(async () => {
+      const list = await nodeA.rpc('taskList', { roomId: m1RoomId });
+      return list.status === 200 && list.json.data.length === 1;
+    }, 'Mouth agent drafted rev 1 task via real dsh tools', 12_000);
+    const draftedTask = (await nodeA.rpc('taskList', { roomId: m1RoomId })).json.data[0];
+    assert.equal(draftedTask.currentRev, 1);
+    assert.equal(draftedTask.title, 'E2E Mouth Investigation');
+    await waitFor(
+      () => sseEvents.some((e) => e.type === 'task.updated' && e.task.taskId === draftedTask.taskId),
+      'live SSE task.updated event',
+      5000,
+    );
+
+    const rev2Res = await nodeA.rpc('taskRevise', {
+      taskId: draftedTask.taskId,
+      expectedRev: 1,
+      specMarkdown: '## Goal\nUpdated E2E spec v2',
+      changeNote: 'Human edited rev 2',
+    });
+    assert.equal(rev2Res.status, 200);
+    assert.equal(rev2Res.json.data.task.currentRev, 2);
+
+    const conflictRes = await nodeA.rpc('taskRevise', {
+      taskId: draftedTask.taskId,
+      expectedRev: 1,
+      specMarkdown: '## Goal\nStale edit',
+    });
+    assert.equal(conflictRes.status, 409);
+    assert.equal(conflictRes.json.ok, false);
+    assert.equal(conflictRes.json.error.code, 'REVISION_CONFLICT');
+    assert.equal(conflictRes.json.error.details.currentRev, 2);
+
+    const confirmRes = await nodeA.rpc('taskConfirm', {
+      taskId: draftedTask.taskId,
+      expectedRev: 2,
+    });
+    assert.equal(confirmRes.status, 200);
+    assert.equal(confirmRes.json.data.status, 'queued');
+    assert.equal(confirmRes.json.data.confirmedRev, 2);
+
+    const settingsRes = await nodeA.rpc('nodeSettingsUpdate', {
+      defaultWorkspaceRoot: e2eRepo,
+      permissionPreset: 'workspace-write',
+      mouthModel: 'deepseek-chat',
+    });
+    assert.equal(settingsRes.status, 200);
+    assert.equal(settingsRes.json.data.mouthModel, 'deepseek-chat');
+
+    const fleetRes = await nodeA.rpc('fleetSnapshot');
+    assert.equal(fleetRes.status, 200);
+    assert.equal(fleetRes.json.data.nodes[0].taskCounts.queued, 1);
+    assert.equal(fleetRes.json.data.nodes[0].projects.length, 1);
+
+    // 9c. v0.3.0 E2E: LAN room invite (ta:// link) + knock-to-join + zero pre-join history + approve_on_mention + kick/revoke.
     const guestRoomRes = await nodeA.rpc('createRoom', { name: 'LAN Guest Room', peerIds: [] });
     assert.equal(guestRoomRes.status, 200);
     const guestRoomId = guestRoomRes.json.data.roomId;
@@ -714,6 +787,19 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
       false,
       'historyBackfill=0 must not leak pre-join messages',
     );
+
+    // Guest MUST be rejected with 403 GUEST_FORBIDDEN on workspace bind and task mutations.
+    const guestBindRes = await nodeB.rpc('roomBindWorkspace', { roomId: guestRoomId, path: e2eRepo });
+    assert.equal(guestBindRes.status, 403);
+    assert.equal(guestBindRes.json.error.code, 'GUEST_FORBIDDEN');
+    const guestTaskRes = await nodeB.rpc('taskCreate', {
+      roomId: guestRoomId,
+      title: 'Guest attempt',
+      playbookName: 'feature',
+      specMarkdown: '## Goal\nBlocked',
+    });
+    assert.equal(guestTaskRes.status, 403);
+    assert.equal(guestTaskRes.json.error.code, 'GUEST_FORBIDDEN');
 
     const mockCountABefore = readJsonLines(mockLogA).length;
     await nodeB.rpc('sendMessage', { roomId: guestRoomId, content: '@node-a guest hello summary' });

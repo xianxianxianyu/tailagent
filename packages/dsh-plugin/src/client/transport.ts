@@ -11,11 +11,15 @@ export type ConnectionStatus = 'connecting' | 'live' | 'reconnecting';
 
 export class TailAgentClientError extends Error {
   readonly code: string;
+  readonly status?: number;
+  readonly details?: Record<string, unknown>;
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, status?: number, details?: Record<string, unknown>) {
     super(message);
     this.name = 'TailAgentClientError';
     this.code = code;
+    if (status !== undefined) this.status = status;
+    if (details !== undefined) this.details = details;
   }
 }
 
@@ -39,14 +43,19 @@ export async function rpcCall<A extends TailAgentRpcAction>(
   try {
     envelope = (await response.json()) as TailAgentRpcEnvelope<TailAgentRpcMap[A]['output']>;
   } catch {
-    throw new TailAgentClientError('TRANSPORT_ERROR', `HTTP ${response.status}`);
+    throw new TailAgentClientError('TRANSPORT_ERROR', `HTTP ${response.status}`, response.status);
   }
 
   if (!envelope || typeof envelope !== 'object') {
-    throw new TailAgentClientError('INVALID_RESPONSE', `Malformed response (HTTP ${response.status})`);
+    throw new TailAgentClientError('INVALID_RESPONSE', `Malformed response (HTTP ${response.status})`, response.status);
   }
   if (!envelope.ok) {
-    throw new TailAgentClientError(envelope.error.code, envelope.error.message);
+    throw new TailAgentClientError(
+      envelope.error.code,
+      envelope.error.message,
+      response.status,
+      envelope.error.details,
+    );
   }
   return envelope.data;
 }

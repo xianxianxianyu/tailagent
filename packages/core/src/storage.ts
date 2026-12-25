@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseAgentExecutionTrace } from './protocol.ts';
+import { sanitizeStoredNodeSettings, WorkspaceTaskStore } from './workspace-store.ts';
 import {
   formatTaShareLink,
   getMemberDevicePeerIds,
@@ -31,6 +32,7 @@ import {
   type MemberId,
   type MemberKind,
   type MessageId,
+  type NodeAgentSettings,
   type PeerId,
   type PendingMatchRequest,
   type Room,
@@ -418,6 +420,7 @@ function rowToAgentWakeApproval(row: unknown): AgentWakeApprovalRecord {
 
 export class TailAgentStorage {
   private readonly db: DatabaseSync;
+  readonly assets: WorkspaceTaskStore;
   private closed = false;
 
   constructor(dbPath: string) {
@@ -431,6 +434,7 @@ export class TailAgentStorage {
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.initSchema();
+    this.assets = new WorkspaceTaskStore(this.db, (fn) => this.withTransaction(fn));
   }
 
   private initSchema(): void {
@@ -626,6 +630,139 @@ export class TailAgentStorage {
       );
 
       CREATE INDEX IF NOT EXISTS idx_agent_wake_approvals_room_status ON agent_wake_approvals(room_id, status);
+
+      CREATE TABLE IF NOT EXISTS projects (
+        project_id TEXT PRIMARY KEY,
+        peer_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        root_path TEXT NOT NULL,
+        default_branch TEXT NOT NULL DEFAULT 'main',
+        remote_url TEXT,
+        gc_interval_ms INTEGER NOT NULL DEFAULT 604800000,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(peer_id, root_path)
+      );
+
+      CREATE TABLE IF NOT EXISTS workspaces (
+        workspace_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        peer_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('main', 'worktree')),
+        path TEXT NOT NULL,
+        branch TEXT,
+        base_branch TEXT,
+        task_id TEXT,
+        is_dirty INTEGER NOT NULL DEFAULT 0,
+        dirty_count INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL CHECK (status IN ('active', 'idle', 'stale', 'pending_gc', 'removed')),
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(peer_id, path),
+        FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_workspaces_project_id ON workspaces(project_id);
+
+      CREATE TABLE IF NOT EXISTS room_workspace_bindings (
+        room_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        is_default INTEGER NOT NULL DEFAULT 0,
+        bound_by_peer_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (room_id, workspace_id),
+        FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_room_workspace_bindings_room_id ON room_workspace_bindings(room_id);
+
+      CREATE TABLE IF NOT EXISTS tasks (
+        task_id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL,
+        parent_task_id TEXT,
+        depends_on_task_id TEXT,
+        owner_peer_id TEXT NOT NULL,
+        playbook_name TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK (mode IN ('read_only', 'write', 'verify_only', 'maintenance')),
+        title TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN (
+          'drafting','ready','queued','dispatching','running',
+          'awaiting_approval','verifying','ready_to_merge',
+          'merged','completed','stopped','failed','cancelled','archived'
+        )),
+        current_rev INTEGER NOT NULL DEFAULT 1,
+        confirmed_rev INTEGER,
+        workspace_id TEXT,
+        write_lock_held INTEGER NOT NULL DEFAULT 0 CHECK (write_lock_held IN (0, 1)),
+        active_hand_session_id TEXT,
+        author_hand_session_id TEXT,
+        pr_number INTEGER,
+        head_sha TEXT,
+        verdict_sha TEXT,
+        patch_id TEXT,
+        verdict TEXT CHECK (verdict IN ('PASS','PASS+NOTES','FAIL')),
+        verifier_peer_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id) REFERENCES workspaces(workspace_id) ON DELETE SET NULL
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_workspaces_single_active_writer
+        ON tasks(workspace_id)
+        WHERE write_lock_held = 1 AND workspace_id IS NOT NULL;
+
+      CREATE INDEX IF NOT EXISTS idx_tasks_room_id ON tasks(room_id);
+      CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+
+      CREATE TABLE IF NOT EXISTS task_revisions (
+        task_id TEXT NOT NULL,
+        rev INTEGER NOT NULL,
+        author_kind TEXT NOT NULL CHECK (author_kind IN ('mouth', 'human', 'brain')),
+        spec_markdown TEXT NOT NULL,
+        brief_markdown TEXT,
+        playbook_name TEXT NOT NULL,
+        change_note TEXT,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (task_id, rev),
+        FOREIGN KEY (task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS hand_sessions (
+        hand_session_id TEXT PRIMARY KEY,
+        peer_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        task_id TEXT,
+        runner_kind TEXT NOT NULL,
+        external_conv_id TEXT,
+        role TEXT NOT NULL CHECK (role IN ('reader', 'writer', 'verifier', 'maintenance')),
+        model TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('idle','running','awaiting_approval','draining','superseded','closed')),
+        turn_count INTEGER NOT NULL DEFAULT 0,
+        last_summary TEXT,
+        last_heartbeat_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY (workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_hand_sessions_workspace_id ON hand_sessions(workspace_id);
+
+      CREATE TABLE IF NOT EXISTS maintenance_audits (
+        audit_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        peer_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('worktree_gc', 'merge_stack')),
+        df_before TEXT,
+        df_after TEXT,
+        items_json TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending_confirm', 'approved', 'executed', 'dismissed')),
+        created_at INTEGER NOT NULL,
+        resolved_at INTEGER,
+        FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_maintenance_audits_project_id ON maintenance_audits(project_id);
     `);
 
     this.ensureColumn('rooms', 'guest_agent_policy', "TEXT NOT NULL DEFAULT 'approve_on_mention'");
@@ -637,14 +774,26 @@ export class TailAgentStorage {
     this.ensureColumn('messages', 'sender_device_peer_id', 'TEXT');
     this.ensureColumn('messages', 'sender_device_name', 'TEXT');
     this.ensureColumn('messages', 'trace_json', 'TEXT');
+    this.ensureColumn('local_profile', 'node_settings_json', 'TEXT');
   }
 
-  private ensureColumn(table: 'rooms' | 'room_members' | 'messages', column: string, definition: string): void {
+  private ensureColumn(
+    table: 'rooms' | 'room_members' | 'messages' | 'local_profile',
+    column: string,
+    definition: string,
+  ): void {
     const columns = this.db.prepare(`PRAGMA table_info(${table})`).all();
     const exists = columns.some((row) => isRecord(row) && row.name === column);
     if (!exists) {
       this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
     }
+  }
+
+  listTableNames(): string[] {
+    const rows = this.db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC")
+      .all();
+    return rows.map((row) => (isRecord(row) ? asString(row.name) : '')).filter(Boolean);
   }
 
   getLocalProfile(): LocalProfileRecord | undefined {
@@ -671,6 +820,36 @@ export class TailAgentStorage {
         agent_handle = excluded.agent_handle,
         updated_at = excluded.updated_at
     `).run(input.displayName, input.agentHandle, input.updatedAt);
+  }
+
+  getNodeSettings(): Partial<NodeAgentSettings> | undefined {
+    const row = this.db
+      .prepare('SELECT node_settings_json FROM local_profile WHERE id = 1')
+      .get();
+    if (!isRecord(row)) return undefined;
+    const raw = asNullableString(row.node_settings_json);
+    if (!raw) return undefined;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return sanitizeStoredNodeSettings(parsed);
+    } catch {
+      return undefined;
+    }
+  }
+
+  setNodeSettings(
+    settings: NodeAgentSettings,
+    identityFallback: { readonly displayName: string; readonly agentHandle: string },
+    updatedAt: number,
+  ): void {
+    const serialized = JSON.stringify(settings);
+    this.db.prepare(`
+      INSERT INTO local_profile (id, display_name, agent_handle, updated_at, node_settings_json)
+      VALUES (1, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        node_settings_json = excluded.node_settings_json,
+        updated_at = excluded.updated_at
+    `).run(identityFallback.displayName, identityFallback.agentHandle, updatedAt, serialized);
   }
 
   private withTransaction<T>(fn: () => T): T {

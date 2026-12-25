@@ -20,15 +20,19 @@ import {
   PairingManager,
 } from './pairing.ts';
 import { parsePublicNodeInfo, parseStealthHelloInfo, type WsPromotedHostPeer } from './protocol.ts';
+import { PlaybookRegistry } from './playbooks.ts';
 import { RoomEngine } from './rooms.ts';
 import { RoomRouter } from './router.ts';
 import { TailAgentStorage } from './storage.ts';
 import { PeerTransport } from './transport.ts';
+import { WorkspaceManager } from './workspaces.ts';
 import {
+  DEFAULT_NODE_AGENT_SETTINGS,
   formatEndpoint,
   isChallengeId,
   isInviteId,
   isKnockId,
+  isNodePermissionPreset,
   isPeerId,
   isRecord,
   isRoomId,
@@ -51,15 +55,24 @@ import {
   type ChainId,
   type DiscoveredLanInvite,
   type DiscoveredPeer,
+  type FleetNodeSummary,
+  type FleetSnapshot,
+  type FleetTaskCounts,
   type GuestAgentPolicy,
   type InviteId,
   type KnockId,
   type Logger,
   type MatchedPeer,
   type MemberId,
+  type NodeAgentSettings,
   type PairingCodeRecord,
   type PeerId,
   type PendingMatchRequest,
+  type PlaybookCatalogSummary,
+  type PlaybookDetail,
+  type PlaybookListResult,
+  type ProjectId,
+  type ProjectRecord,
   type PublicNodeInfo,
   type Room,
   type RoomGrantRecord,
@@ -68,11 +81,20 @@ import {
   type RoomKnockRecord,
   type RoomKnockStatus,
   type RoomMessage,
+  type RoomWorkspaceBindingView,
   type StealthHelloInfo,
   type TailAgentEvent,
   type TailAgentNodeConfig,
   type TailAgentStateSnapshot,
+  type TaskDetail,
+  type TaskId,
+  type TaskMode,
+  type TaskRecord,
+  type TaskRevisionAuthorKind,
+  type TaskRevisionRecord,
   type TrustSource,
+  type WorkspaceId,
+  type WorkspaceRecord,
 } from './types.ts';
 
 export interface ExtendedTailAgentNodeConfig extends TailAgentNodeConfig {
@@ -96,6 +118,9 @@ export class TailAgentNode {
   private readonly transport: PeerTransport;
   private readonly router: RoomRouter;
   private readonly rooms: RoomEngine;
+  private readonly playbooks: PlaybookRegistry;
+  private readonly workspaceManager: WorkspaceManager;
+  private nodeSettings: NodeAgentSettings;
   private readonly tailscaleClient: TailscaleClient;
   private readonly tailnetDiscovery: TailnetDiscovery | null;
   private readonly mdnsDiscovery: MdnsDiscovery | null;
@@ -133,6 +158,43 @@ export class TailAgentNode {
         agentHandle: savedProfile.agentHandle,
       });
     }
+
+    const savedSettings = this.storage.getNodeSettings();
+    const configDefaults = config.defaultNodeSettings ?? {};
+    this.nodeSettings = {
+      defaultWorkspaceRoot: savedSettings?.defaultWorkspaceRoot ?? configDefaults.defaultWorkspaceRoot ?? DEFAULT_NODE_AGENT_SETTINGS.defaultWorkspaceRoot,
+      permissionPreset: savedSettings?.permissionPreset ?? configDefaults.permissionPreset ?? DEFAULT_NODE_AGENT_SETTINGS.permissionPreset,
+      mouthProvider: savedSettings?.mouthProvider ?? configDefaults.mouthProvider ?? DEFAULT_NODE_AGENT_SETTINGS.mouthProvider,
+      mouthModel: savedSettings?.mouthModel ?? configDefaults.mouthModel ?? DEFAULT_NODE_AGENT_SETTINGS.mouthModel,
+      brainCli: savedSettings?.brainCli ?? configDefaults.brainCli ?? DEFAULT_NODE_AGENT_SETTINGS.brainCli,
+      brainModel: savedSettings?.brainModel ?? configDefaults.brainModel ?? DEFAULT_NODE_AGENT_SETTINGS.brainModel,
+      handCli: savedSettings?.handCli ?? configDefaults.handCli ?? DEFAULT_NODE_AGENT_SETTINGS.handCli,
+      handModel: savedSettings?.handModel ?? configDefaults.handModel ?? DEFAULT_NODE_AGENT_SETTINGS.handModel,
+    };
+
+    this.playbooks = new PlaybookRegistry({
+      ...(config.moyuBin?.trim() ? { moyuBin: config.moyuBin.trim() } : {}),
+      now: this.now,
+    });
+
+    this.workspaceManager = new WorkspaceManager({
+      localPeerId: this.identity.peerId,
+      storage: this.storage,
+      now: this.now,
+      callbacks: {
+        onWorkspacesUpdated: (projects, workspaces) =>
+          this.emit({ type: 'workspace.updated', projects, workspaces }),
+        onRoomWorkspacesUpdated: (roomId, workspaces) =>
+          this.emit({ type: 'room.workspaces_updated', roomId, workspaces }),
+        onTaskUpdated: (roomId, task, latestRevision) =>
+          this.emit({
+            type: 'task.updated',
+            roomId,
+            task,
+            ...(latestRevision ? { latestRevision } : {}),
+          }),
+      },
+    });
 
     this.pairing = new PairingManager({
       identity: this.identity,
@@ -661,6 +723,7 @@ export class TailAgentNode {
     this.syncMdnsInviteAdvertising();
     this.transport.connectAllMatchedPeers();
     this.transport.connectAllRoomHostGrants();
+    void this.playbooks.list().catch(() => {});
     this.started = true;
     this.logger.info('TailAgent node started', {
       peerId: this.identity.peerId,
@@ -723,6 +786,267 @@ export class TailAgentNode {
       roomGuests: this.listRoomGrants(),
       agentStatuses: this.rooms.listAgentStatuses(),
       rooms: this.rooms.listRooms(),
+      nodeSettings: this.getNodeSettings(),
+      projects: this.listProjects(),
+      workspaces: this.listWorkspaces(),
+      roomWorkspaces: this.workspaceManager.listAllRoomWorkspaces(),
+      tasksByRoom: this.workspaceManager.listTasksByRoomMap(),
+      playbooksSummary: this.getPlaybooksSummary(),
+    };
+  }
+
+  getNodeSettings(): NodeAgentSettings {
+    return { ...this.nodeSettings };
+  }
+
+  updateNodeSettings(patch: Partial<NodeAgentSettings>): NodeAgentSettings {
+    const nextPermission = patch.permissionPreset !== undefined
+      ? (isNodePermissionPreset(patch.permissionPreset)
+          ? patch.permissionPreset
+          : (() => {
+              throw new TailAgentError('INVALID_PERMISSION_PRESET', 'Invalid permissionPreset', 400);
+            })())
+      : this.nodeSettings.permissionPreset;
+
+    const next: NodeAgentSettings = {
+      defaultWorkspaceRoot: patch.defaultWorkspaceRoot !== undefined
+        ? patch.defaultWorkspaceRoot.trim()
+        : this.nodeSettings.defaultWorkspaceRoot,
+      permissionPreset: nextPermission,
+      mouthProvider: patch.mouthProvider !== undefined
+        ? patch.mouthProvider.trim()
+        : this.nodeSettings.mouthProvider,
+      mouthModel: patch.mouthModel !== undefined
+        ? patch.mouthModel.trim()
+        : this.nodeSettings.mouthModel,
+      brainCli: patch.brainCli !== undefined && patch.brainCli.trim()
+        ? patch.brainCli.trim()
+        : this.nodeSettings.brainCli,
+      brainModel: patch.brainModel !== undefined && patch.brainModel.trim()
+        ? patch.brainModel.trim()
+        : this.nodeSettings.brainModel,
+      handCli: patch.handCli !== undefined && patch.handCli.trim()
+        ? patch.handCli.trim()
+        : this.nodeSettings.handCli,
+      handModel: patch.handModel !== undefined && patch.handModel.trim()
+        ? patch.handModel.trim()
+        : this.nodeSettings.handModel,
+    };
+
+    this.nodeSettings = next;
+    this.storage.setNodeSettings(
+      next,
+      { displayName: this.identity.displayName, agentHandle: this.identity.agentHandle },
+      this.now(),
+    );
+    this.emit({ type: 'settings.updated', settings: this.getNodeSettings() });
+    return this.getNodeSettings();
+  }
+
+  listPlaybooks(options?: { readonly query?: string; readonly refresh?: boolean }): Promise<PlaybookListResult> {
+    return this.playbooks.list(options);
+  }
+
+  getPlaybook(name: string, options?: { readonly refresh?: boolean }): Promise<PlaybookDetail> {
+    return this.playbooks.get(name, options);
+  }
+
+  getPlaybooksSummary(): PlaybookCatalogSummary {
+    return this.playbooks.getCachedSummary();
+  }
+
+  registerProject(input: { readonly path: string; readonly name?: string }): Promise<{
+    readonly project: ProjectRecord;
+    readonly workspaces: readonly WorkspaceRecord[];
+    readonly matchedWorkspace: WorkspaceRecord;
+  }> {
+    return this.workspaceManager.registerProject(input);
+  }
+
+  refreshProject(projectId: ProjectId): Promise<{
+    readonly project: ProjectRecord;
+    readonly workspaces: readonly WorkspaceRecord[];
+  }> {
+    return this.workspaceManager.refreshProject(projectId);
+  }
+
+  listProjects(): ProjectRecord[] {
+    return this.workspaceManager.listProjects();
+  }
+
+  listWorkspaces(options?: { readonly projectId?: ProjectId; readonly includeRemoved?: boolean }): WorkspaceRecord[] {
+    return this.workspaceManager.listWorkspaces(options);
+  }
+
+  listRoomWorkspaces(roomId: RoomId): RoomWorkspaceBindingView[] {
+    return this.workspaceManager.listRoomWorkspaces(roomId);
+  }
+
+  bindWorkspaceToRoom(input: {
+    readonly roomId: RoomId;
+    readonly workspaceId?: WorkspaceId;
+    readonly path?: string;
+    readonly isDefault?: boolean;
+    readonly actorPeerId?: PeerId;
+  }): Promise<RoomWorkspaceBindingView[]> {
+    return this.workspaceManager.bindWorkspaceToRoom(input);
+  }
+
+  unbindWorkspaceFromRoom(input: {
+    readonly roomId: RoomId;
+    readonly workspaceId: WorkspaceId;
+    readonly actorPeerId?: PeerId;
+  }): RoomWorkspaceBindingView[] {
+    return this.workspaceManager.unbindWorkspaceFromRoom(input);
+  }
+
+  listRoomTasks(roomId: RoomId): TaskRecord[] {
+    return this.workspaceManager.listRoomTasks(roomId);
+  }
+
+  listAllTasks(): TaskRecord[] {
+    return this.workspaceManager.listAllTasks();
+  }
+
+  getTaskDetail(taskId: TaskId): TaskDetail {
+    return this.workspaceManager.getTaskDetail(taskId);
+  }
+
+  createTaskDraft(input: {
+    readonly roomId: RoomId;
+    readonly title: string;
+    readonly playbookName: string;
+    readonly specMarkdown: string;
+    readonly workspaceId?: WorkspaceId | null;
+    readonly mode?: TaskMode;
+    readonly authorKind?: TaskRevisionAuthorKind;
+    readonly changeNote?: string | null;
+    readonly actorPeerId?: PeerId;
+  }): TaskDetail {
+    return this.workspaceManager.createTaskDraft(input);
+  }
+
+  reviseTask(input: {
+    readonly taskId: TaskId;
+    readonly expectedRev: number;
+    readonly specMarkdown: string;
+    readonly title?: string;
+    readonly playbookName?: string;
+    readonly workspaceId?: WorkspaceId | null;
+    readonly mode?: TaskMode;
+    readonly authorKind?: TaskRevisionAuthorKind;
+    readonly changeNote?: string | null;
+    readonly actorPeerId?: PeerId;
+  }): { readonly task: TaskRecord; readonly revision: TaskRevisionRecord } {
+    return this.workspaceManager.reviseTask(input);
+  }
+
+  confirmTask(input: {
+    readonly taskId: TaskId;
+    readonly expectedRev: number;
+    readonly actorPeerId?: PeerId;
+  }): TaskRecord {
+    return this.workspaceManager.confirmTask(input);
+  }
+
+  cancelTask(input: {
+    readonly taskId: TaskId;
+    readonly actorPeerId?: PeerId;
+  }): TaskRecord {
+    return this.workspaceManager.cancelTask(input);
+  }
+
+  acquireTaskWriteLock(taskId: TaskId): TaskRecord {
+    return this.workspaceManager.acquireTaskWriteLock(taskId);
+  }
+
+  releaseTaskWriteLock(taskId: TaskId): TaskRecord {
+    return this.workspaceManager.releaseTaskWriteLock(taskId);
+  }
+
+  getFleetSnapshot(): FleetSnapshot {
+    const selfInfo = this.getSelfInfo();
+    const rooms = this.rooms.listRooms();
+    const allTasks = this.workspaceManager.listAllTasks();
+    const emptyCounts = (): { drafting: number; queued: number; running: number; done: number; cancelled: number; total: number } => ({
+      drafting: 0,
+      queued: 0,
+      running: 0,
+      done: 0,
+      cancelled: 0,
+      total: 0,
+    });
+    const accumulateCounts = (tasks: readonly TaskRecord[]): FleetTaskCounts => {
+      const c = emptyCounts();
+      for (const task of tasks) {
+        c.total += 1;
+        if (task.status === 'drafting' || task.status === 'ready') c.drafting += 1;
+        else if (task.status === 'queued') c.queued += 1;
+        else if (
+          task.status === 'dispatching' ||
+          task.status === 'running' ||
+          task.status === 'awaiting_approval' ||
+          task.status === 'verifying'
+        ) {
+          c.running += 1;
+        } else if (task.status === 'completed' || task.status === 'merged' || task.status === 'ready_to_merge') {
+          c.done += 1;
+        } else {
+          c.cancelled += 1;
+        }
+      }
+      return c;
+    };
+
+    const pbSummary = this.getPlaybooksSummary();
+    const selfNode: FleetNodeSummary = {
+      peerId: selfInfo.peerId,
+      displayName: selfInfo.displayName,
+      agentHandle: selfInfo.agentHandle,
+      isSelf: true,
+      online: true,
+      ...(selfInfo.pluginVersion ? { pluginVersion: selfInfo.pluginVersion } : {}),
+      ...(selfInfo.tailscale
+        ? {
+            tailscale: {
+              nodeId: selfInfo.tailscale.nodeId,
+              dnsName: selfInfo.tailscale.dnsName,
+              hostName: selfInfo.tailscale.hostName,
+              userLogin: selfInfo.tailscale.userLogin,
+            },
+          }
+        : {}),
+      projects: this.listProjects(),
+      workspaces: this.listWorkspaces(),
+      roomCount: rooms.length,
+      taskCounts: accumulateCounts(allTasks.filter((t) => t.ownerPeerId === selfInfo.peerId)),
+      settings: this.getNodeSettings(),
+      playbooksAvailable: pbSummary.available,
+      playbooksCount: pbSummary.count,
+    };
+
+    const peers = this.listMatchedPeers();
+    const remoteNodes: FleetNodeSummary[] = peers.map((peer) => {
+      const sharedRooms = rooms.filter((r) => r.members.some((m) => m.peerId === peer.peerId));
+      return {
+        peerId: peer.peerId,
+        displayName: peer.displayName,
+        agentHandle: peer.agentHandle,
+        isSelf: false,
+        online: peer.connected,
+        trustSource: peer.trustSource,
+        sameAccount: peer.sameAccount,
+        projects: [],
+        workspaces: [],
+        roomCount: sharedRooms.length,
+        taskCounts: accumulateCounts(allTasks.filter((t) => t.ownerPeerId === peer.peerId)),
+      };
+    });
+
+    return {
+      generatedAt: this.now(),
+      selfPeerId: selfInfo.peerId,
+      nodes: [selfNode, ...remoteNodes],
     };
   }
 

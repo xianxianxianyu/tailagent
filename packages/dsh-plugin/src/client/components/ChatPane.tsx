@@ -9,7 +9,9 @@ import {
 import {
   Button,
   IconCopyOutlineRegular,
+  IconFolderOpenOutlineRegular,
   IconPanelLeftOutlineRegular,
+  IconPlanOutlineRegular,
   IconPlusOutlineRegular,
   IconUsersOutlineRegular,
   IconWarningOutlineRegular,
@@ -34,6 +36,7 @@ import {
   type TailAgentStateSnapshot,
 } from '../../shared/api.ts';
 import type { TailAgentLocaleKey } from '../locales.ts';
+import type { TailAgentRightTab } from '../store.ts';
 import {
   avatarBackground,
   avatarInitials,
@@ -58,10 +61,13 @@ interface ChatPaneProps {
   readonly workingAgents: readonly AgentStatusEvent[];
   readonly loadingMessages: boolean;
   readonly memberDrawerOpen: boolean;
+  readonly rightDrawerTab: TailAgentRightTab;
+  readonly taskCount: number;
+  readonly workspaceCount: number;
   readonly insertMentionRequest: { readonly handle: string; readonly seq: number } | null;
   readonly t: (key: TailAgentLocaleKey, vars?: Readonly<Record<string, string | number>>) => string;
   readonly onOpenMobileSidebar: () => void;
-  readonly onToggleMemberDrawer: () => void;
+  readonly onOpenDrawerTab: (tab: TailAgentRightTab) => void;
   readonly onOpenCreateRoom: () => void;
   readonly onOpenInvite: (tab?: 'tailnet' | 'lan') => void;
   readonly onOpenCloseRoom: () => void;
@@ -107,10 +113,13 @@ export function ChatPane({
   workingAgents,
   loadingMessages,
   memberDrawerOpen,
+  rightDrawerTab,
+  taskCount,
+  workspaceCount,
   insertMentionRequest,
   t,
   onOpenMobileSidebar,
-  onToggleMemberDrawer,
+  onOpenDrawerTab,
   onOpenCreateRoom,
   onOpenInvite,
   onOpenCloseRoom,
@@ -490,14 +499,40 @@ export function ChatPane({
               {t('room.closeRoom')}
             </Button>
           )}
+          <Tooltip label={t('room.drawerTasks')} side="bottom">
+            <button
+              type="button"
+              className={`ta-drawer-toggle-btn${memberDrawerOpen && rightDrawerTab === 'tasks' ? ' ta-active' : ''}`}
+              data-testid="ta-open-tasks-tab"
+              aria-label={t('room.drawerTasks')}
+              aria-pressed={memberDrawerOpen && rightDrawerTab === 'tasks'}
+              onClick={() => onOpenDrawerTab('tasks')}
+            >
+              <IconPlanOutlineRegular size={14} />
+              <span>{taskCount}</span>
+            </button>
+          </Tooltip>
+          <Tooltip label={t('room.drawerWorkspaces')} side="bottom">
+            <button
+              type="button"
+              className={`ta-drawer-toggle-btn${memberDrawerOpen && rightDrawerTab === 'workspaces' ? ' ta-active' : ''}`}
+              data-testid="ta-open-workspaces-tab"
+              aria-label={t('room.drawerWorkspaces')}
+              aria-pressed={memberDrawerOpen && rightDrawerTab === 'workspaces'}
+              onClick={() => onOpenDrawerTab('workspaces')}
+            >
+              <IconFolderOpenOutlineRegular size={14} />
+              <span>{workspaceCount}</span>
+            </button>
+          </Tooltip>
           <Tooltip label={t('room.membersToggle')} side="bottom">
             <button
               type="button"
-              className={`ta-icon-btn${memberDrawerOpen ? ' ta-active' : ''}`}
+              className={`ta-icon-btn${memberDrawerOpen && rightDrawerTab === 'members' ? ' ta-active' : ''}`}
               data-testid="ta-toggle-members-btn"
               aria-label={t('room.membersToggle')}
-              aria-pressed={memberDrawerOpen}
-              onClick={onToggleMemberDrawer}
+              aria-pressed={memberDrawerOpen && rightDrawerTab === 'members'}
+              onClick={() => onOpenDrawerTab('members')}
             >
               <IconUsersOutlineRegular size={16} />
             </button>

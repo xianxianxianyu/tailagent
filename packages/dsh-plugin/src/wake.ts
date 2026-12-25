@@ -188,6 +188,9 @@ export type RoomWakeLifecycleState =
 
 export interface DshAgentWakeBridgeOptions {
   readonly agentPreset?: string;
+  readonly mouthProvider?: string;
+  readonly mouthModel?: string;
+  readonly mouthPreset?: string;
   readonly wakeIdleTimeoutMs?: number;
   readonly wakeTimeoutMs?: number;
   readonly cancelDrainTimeoutMs?: number;
@@ -235,7 +238,18 @@ interface ActiveTurnControl {
   readonly onApprovalRequested: (req: ApprovalRequestLike) => Promise<ApprovalOutcome>;
 }
 
-export function formatWakePrompt(request: AgentWakeRequest): string {
+export function formatWakePrompt(
+  request: AgentWakeRequest,
+  context?: {
+    readonly boundWorkspaces?: readonly {
+      readonly workspaceId: string;
+      readonly projectName: string;
+      readonly kind: string;
+      readonly branch: string | null;
+      readonly isDefault: boolean;
+    }[];
+  },
+): string {
   const selfHandle = request.targetAgent.handle;
   const agents = request.room.members
     .filter((m) => m.kind === 'agent')
@@ -247,10 +261,21 @@ export function formatWakePrompt(request: AgentWakeRequest): string {
     return `[seq=${msg.seq} hop=${msg.hop}/${msg.maxHops}] ${tag}: ${msg.content}`;
   });
 
+  const wsLines: string[] = [];
+  if (context?.boundWorkspaces && context.boundWorkspaces.length > 0) {
+    wsLines.push('', 'Bound local workspaces in this room:');
+    for (const ws of context.boundWorkspaces) {
+      wsLines.push(
+        `- ${ws.projectName} [${ws.kind}${ws.isDefault ? ', default' : ''}] branch=${ws.branch ?? 'detached'} id=${ws.workspaceId}`,
+      );
+    }
+  }
+
   return [
     `[TailAgent Room: ${request.room.name} | id=${request.room.roomId} | hop=${request.hop}/${request.maxHops}]`,
     `You are @${selfHandle} (Agent).`,
     `Agents in room: ${agents}`,
+    ...wsLines,
     'Unread delta messages since your last turn:',
     ...lines,
     '',
@@ -259,6 +284,7 @@ export function formatWakePrompt(request: AgentWakeRequest): string {
     '- Do NOT call `tailagent_room_send` (it is disabled inside wake sessions because it posts as the human user). Use `tailagent_room_read` only if you need older history.',
     '- Do NOT call `ask_user_question` (it is disabled inside room wake sessions). If you need clarification or confirmation from the human, ask directly in your normal reply text.',
     `- Do NOT @mention your own handle (@${selfHandle}). Only include another agent's @handle if you intentionally want to wake them for the next turn; omit @mentions to conclude cleanly.`,
+    '- Mouth Task Drafting rule: when asked to plan, draft, or revise a task, inspect `tailagent_playbook_list` / `tailagent_playbook_get` and `tailagent_workspace_list`, then call `tailagent_task_draft` or `tailagent_task_revise`. Write Goal, Playbook, Target Project/Workspace, Acceptance Criteria, and Constraints cleanly WITHOUT fabricating unverified source file paths or symbol internals; ask the human to review and click Confirm & Dispatch in the Task Panel.',
   ].join('\n');
 }
 
@@ -301,6 +327,9 @@ export class DshAgentWakeBridge {
   private readonly ctx: Context;
   private readonly node: TailAgentNode;
   private readonly agentPreset: string;
+  private readonly mouthProvider?: string;
+  private readonly mouthModel?: string;
+  private readonly mouthPreset?: string;
   private readonly wakeIdleTimeoutMs: number;
   private readonly wakeTimeoutMs: number;
   private readonly cancelDrainTimeoutMs: number;
@@ -330,6 +359,9 @@ export class DshAgentWakeBridge {
     } else {
       const opts = optionsOrTimeout ?? {};
       this.agentPreset = opts.agentPreset?.trim() || DEFAULT_AGENT_PRESET;
+      if (opts.mouthProvider?.trim()) this.mouthProvider = opts.mouthProvider.trim();
+      if (opts.mouthModel?.trim()) this.mouthModel = opts.mouthModel.trim();
+      if (opts.mouthPreset?.trim()) this.mouthPreset = opts.mouthPreset.trim();
       this.wakeIdleTimeoutMs = opts.wakeIdleTimeoutMs ?? DEFAULT_WAKE_IDLE_TIMEOUT_MS;
       this.wakeTimeoutMs = opts.wakeTimeoutMs ?? DEFAULT_WAKE_TIMEOUT_MS;
       this.cancelDrainTimeoutMs = opts.cancelDrainTimeoutMs ?? DEFAULT_CANCEL_DRAIN_TIMEOUT_MS;
@@ -572,7 +604,34 @@ export class DshAgentWakeBridge {
       const agent = handle.agent;
       const sessionId = String(agent.id);
       registeredSessionId = sessionId;
-      const promptText = formatWakePrompt(request);
+      await this.applyMouthModelToHandle(handle);
+      let boundWorkspaces:
+        | {
+            readonly workspaceId: string;
+            readonly projectName: string;
+            readonly kind: string;
+            readonly branch: string | null;
+            readonly isDefault: boolean;
+          }[]
+        | undefined;
+      try {
+        const wsList = this.node.listRoomWorkspaces(roomId);
+        if (wsList.length > 0) {
+          boundWorkspaces = wsList.map((b) => ({
+            workspaceId: b.workspaceId,
+            projectName: b.projectName,
+            kind: b.workspace.kind,
+            branch: b.workspace.branch,
+            isDefault: b.isDefault,
+          }));
+        }
+      } catch {
+        boundWorkspaces = undefined;
+      }
+      const promptText = formatWakePrompt(
+        request,
+        boundWorkspaces ? { boundWorkspaces } : undefined,
+      );
 
       // Ensure any prior cancelled turn has finished draining before binding our listener.
       if (agent.status === 'running' && typeof agent.whenIdle === 'function') {
@@ -1145,11 +1204,12 @@ export class DshAgentWakeBridge {
 
   private async resolveCodingPresetId(presets: AgentPresetRegistryLike | undefined): Promise<string | undefined> {
     if (!presets) return undefined;
+    const targetPreset = this.mouthPreset || this.agentPreset;
     try {
-      return (await presets.resolve(this.agentPreset)).id;
+      return (await presets.resolve(targetPreset)).id;
     } catch (err) {
       this.ctx.logger.warn('TailAgent requested agentPreset unavailable, falling back to default', {
-        requestedPreset: this.agentPreset,
+        requestedPreset: targetPreset,
         error: err instanceof Error ? err.message : String(err),
       });
       try {
@@ -1163,6 +1223,91 @@ export class DshAgentWakeBridge {
     }
   }
 
+  private async resolveMouthModelSelection(): Promise<
+    { readonly provider: string; readonly model: string; readonly reasoningEffort?: ReturnType<typeof brandString<import('@deepseek-ai/dsh-llm/types').ReasoningEffortId>> } | undefined
+  > {
+    const defaultModel = this.ctx.get('agentDefaultModel')?.currentSelection();
+    const nodeSettings = typeof this.node.getNodeSettings === 'function'
+      ? this.node.getNodeSettings()
+      : undefined;
+    const configuredModel = nodeSettings?.mouthModel?.trim() || this.mouthModel || '';
+    const configuredProvider = nodeSettings?.mouthProvider?.trim() || this.mouthProvider || '';
+
+    const llm = this.ctx.get('llm') as
+      | {
+          listProviders?: () => readonly { readonly id: string }[];
+          listModels?: (provider: string) => Promise<readonly { readonly id: string }[]>;
+        }
+      | undefined;
+
+    if (configuredModel) {
+      const provider = configuredProvider || defaultModel?.provider || '';
+      if (!provider) return defaultModel;
+      if (llm && typeof llm.listProviders === 'function') {
+        try {
+          const registered = llm.listProviders().some((p) => p.id === provider);
+          if (!registered) {
+            this.ctx.logger.warn('TailAgent mouthProvider is not registered, falling back to default model', {
+              mouthProvider: provider,
+              mouthModel: configuredModel,
+            });
+            return defaultModel;
+          }
+        } catch {
+          return defaultModel;
+        }
+      }
+      return { provider, model: configuredModel };
+    }
+
+    // Automatic fast-model preference: only switch if default model looks like a slow reasoning model.
+    if (
+      defaultModel &&
+      /(?:reasoner|r1|thinking)/i.test(defaultModel.model) &&
+      llm &&
+      typeof llm.listModels === 'function'
+    ) {
+      try {
+        const models = await llm.listModels(defaultModel.provider);
+        const fastCandidate =
+          models.find((m) => m.id === 'deepseek-flash') ??
+          models.find((m) => m.id === 'deepseek-chat');
+        if (fastCandidate) {
+          return { provider: defaultModel.provider, model: fastCandidate.id };
+        }
+      } catch {
+        // Fall through to default model cleanly.
+      }
+    }
+
+    return defaultModel;
+  }
+
+  private async applyMouthModelToHandle(handle: AgentHandle): Promise<void> {
+    const selection = await this.resolveMouthModelSelection();
+    if (!selection) return;
+    const modelApi = handle.agent?.model as
+      | {
+          current?: () => { readonly provider?: string; readonly model?: string } | undefined;
+          select?: (next: { readonly provider: string; readonly model: string }) => void;
+        }
+      | undefined;
+    if (!modelApi || typeof modelApi.select !== 'function') return;
+    const current = typeof modelApi.current === 'function' ? modelApi.current() : undefined;
+    if (current && current.provider === selection.provider && current.model === selection.model) {
+      return;
+    }
+    try {
+      modelApi.select({ provider: selection.provider, model: selection.model });
+    } catch (err) {
+      this.ctx.logger.warn('TailAgent failed to apply session-level mouth model selection', {
+        provider: selection.provider,
+        model: selection.model,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   private async getOrCreateHandle(roomId: RoomId): Promise<AgentHandle> {
     const existing = this.handles.get(roomId);
     if (existing) return existing;
@@ -1171,12 +1316,12 @@ export class DshAgentWakeBridge {
     if (inflight) return inflight;
 
     const sessionId = brandString<SessionId>(`${WAKE_SESSION_PREFIX}${roomId}`);
-    const defaultModel = this.ctx.get('agentDefaultModel')?.currentSelection();
-    const agentOptions = defaultModel
+    const resolvedModel = await this.resolveMouthModelSelection();
+    const agentOptions = resolvedModel
       ? {
-          provider: defaultModel.provider,
-          model: defaultModel.model,
-          ...(defaultModel.reasoningEffort ? { reasoningEffort: defaultModel.reasoningEffort } : {}),
+          provider: resolvedModel.provider,
+          model: resolvedModel.model,
+          ...(resolvedModel.reasoningEffort ? { reasoningEffort: resolvedModel.reasoningEffort } : {}),
         }
       : undefined;
 

@@ -108,10 +108,16 @@ export function CreateRoomModal({
   readonly t: TFn;
   readonly onClose: () => void;
   readonly onRefreshDiscovery: () => Promise<void>;
-  readonly onCreate: (name: string, selections: readonly RoomPeerSelection[], maxHops: number) => Promise<void>;
+  readonly onCreate: (
+    name: string,
+    selections: readonly RoomPeerSelection[],
+    maxHops: number,
+    workspacePath?: string,
+  ) => Promise<void>;
 }) {
   const [name, setName] = useState('');
   const [maxHops, setMaxHops] = useState('6');
+  const [workspacePath, setWorkspacePath] = useState('');
   const [selectedPeers, setSelectedPeers] = useState<string[]>([]);
   const [refreshing, setRefreshing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -125,6 +131,7 @@ export function CreateRoomModal({
     if (open && !wasOpenRef.current) {
       setName('');
       setMaxHops('6');
+      setWorkspacePath('');
       const initialIds = candidates.map((c) => c.selection.id);
       seenCandidateIdsRef.current = new Set(initialIds);
       setSelectedPeers(initialIds);
@@ -170,7 +177,7 @@ export function CreateRoomModal({
     setSubmitting(true);
     setError(null);
     try {
-      await onCreate(trimmed, selectedItems, hopsNum);
+      await onCreate(trimmed, selectedItems, hopsNum, workspacePath.trim() || undefined);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -225,6 +232,16 @@ export function CreateRoomModal({
             max={32}
             value={maxHops}
             onChange={(e) => setMaxHops(e.target.value)}
+          />
+        </div>
+        <div className="ta-field">
+          <label className="ta-field-label" htmlFor="ta-room-ws-input">{t('modal.createRoom.workspaceLabel')}</label>
+          <Input
+            id="ta-room-ws-input"
+            data-testid="ta-modal-room-ws-input"
+            value={workspacePath}
+            placeholder={t('modal.createRoom.workspacePlaceholder')}
+            onChange={(e) => setWorkspacePath(e.target.value)}
           />
         </div>
         <div className="ta-field">
@@ -1283,6 +1300,133 @@ export function EditProfileModal({
             <div className="ta-form-error">{t('modal.profile.invalidHandle')}</div>
           )}
         </div>
+        {error && <div className="ta-form-error">{error}</div>}
+      </div>
+    </Modal>
+  );
+}
+
+
+export function BindWorkspaceModal({
+  open,
+  room,
+  snapshot,
+  t,
+  onClose,
+  onBind,
+}: {
+  readonly open: boolean;
+  readonly room: Room | null;
+  readonly snapshot: TailAgentStateSnapshot | null;
+  readonly t: TFn;
+  readonly onClose: () => void;
+  readonly onBind: (input: { readonly roomId: string; readonly workspaceId?: string; readonly path?: string }) => Promise<void>;
+}) {
+  const [pathInput, setPathInput] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setPathInput(snapshot?.nodeSettings?.defaultWorkspaceRoot ?? '');
+      setError(null);
+    }
+  }, [open, snapshot?.nodeSettings?.defaultWorkspaceRoot]);
+
+  if (!room) return null;
+  const boundIds = new Set((snapshot?.roomWorkspaces?.[room.roomId] ?? []).map((b) => b.workspaceId));
+  const unboundLocal = (snapshot?.workspaces ?? []).filter((ws) => !boundIds.has(ws.workspaceId));
+
+  const submitPath = async () => {
+    if (!pathInput.trim()) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      await onBind({ roomId: room.roomId, path: pathInput.trim() });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const submitExisting = async (workspaceId: string) => {
+    setSubmitting(true);
+    setError(null);
+    try {
+      await onBind({ roomId: room.roomId, workspaceId });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={formatTemplate(t('modal.bindWorkspace.title'), { room: room.name })}
+      description={t('modal.bindWorkspace.desc')}
+      closeLabel={t('common.close')}
+      footer={(
+        <>
+          <Button variant="ghost" size="sm" onClick={onClose}>{t('common.cancel')}</Button>
+          <Button
+            variant="primary"
+            size="sm"
+            data-testid="ta-modal-bind-ws-submit"
+            disabled={submitting || !pathInput.trim()}
+            onClick={() => void submitPath()}
+          >
+            {t('modal.bindWorkspace.submit')}
+          </Button>
+        </>
+      )}
+    >
+      <div className="ta-modal-body">
+        <div className="ta-field">
+          <label className="ta-field-label" htmlFor="ta-bind-ws-path">{t('modal.bindWorkspace.pathLabel')}</label>
+          <Input
+            id="ta-bind-ws-path"
+            data-modal-autofocus
+            data-testid="ta-modal-bind-ws-path"
+            value={pathInput}
+            placeholder={t('modal.bindWorkspace.pathPlaceholder')}
+            onChange={(e) => setPathInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && pathInput.trim()) void submitPath();
+            }}
+          />
+        </div>
+        {unboundLocal.length > 0 && (
+          <div className="ta-field">
+            <span className="ta-field-label">{t('room.knownWorkspaces')}</span>
+            <div className="ta-ws-list">
+              {unboundLocal.map((ws) => (
+                <div key={ws.workspaceId} className="ta-peer-card">
+                  <div className="ta-peer-card-head">
+                    <span className="ta-peer-card-name">
+                      <Tag tone={ws.kind === 'main' ? 'info' : 'warning'}>{ws.kind}</Tag>
+                      <span className="ta-mono-muted">{ws.branch ?? 'detached'}</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="ta-mini-btn ta-primary"
+                      disabled={submitting}
+                      onClick={() => void submitExisting(ws.workspaceId)}
+                    >
+                      {t('room.bindSubmit')}
+                    </button>
+                  </div>
+                  <div className="ta-ws-path-ellipsis" title={ws.path}>{ws.path}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
         {error && <div className="ta-form-error">{error}</div>}
       </div>
     </Modal>

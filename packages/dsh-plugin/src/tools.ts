@@ -11,6 +11,9 @@ import {
   type PeerId,
   type TailAgentNode,
 } from '@tailagent/core';
+import { registerMouthTools } from './mouth-tools.ts';
+
+export { registerMouthTools };
 
 export const WAKE_SESSION_PREFIX = 'tailagent-';
 
@@ -328,7 +331,10 @@ export function registerTailAgentTools(ctx: Context, node: TailAgentNode): () =>
     ),
   ];
 
+  const disposeMouthTools = registerMouthTools(ctx, node);
+
   return () => {
+    disposeMouthTools();
     for (const dispose of disposers) {
       dispose();
     }

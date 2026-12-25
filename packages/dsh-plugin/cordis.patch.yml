@@ -14,6 +14,13 @@
         pairingCodeTtlMs: 60000
         uiPath: !!js "process.env.TAILAGENT_UI_PATH || '/tailagent'"
         agentPreset: !!js "process.env.TAILAGENT_AGENT_PRESET || 'standard'"
+        mouthProvider: !!js "process.env.TAILAGENT_MOUTH_PROVIDER || undefined"
+        mouthModel: !!js "process.env.TAILAGENT_MOUTH_MODEL || undefined"
+        mouthPreset: !!js "process.env.TAILAGENT_MOUTH_PRESET || undefined"
+        defaultWorkspaceRoot: !!js "process.env.TAILAGENT_DEFAULT_WORKSPACE_ROOT || undefined"
+        permissionPreset: !!js "process.env.TAILAGENT_PERMISSION_PRESET || 'workspace-write'"
+        brainModel: !!js "process.env.TAILAGENT_BRAIN_MODEL || 'gemini-4-neon-high'"
+        handModel: !!js "process.env.TAILAGENT_HAND_MODEL || 'gemini-4-neon-high'"
         wakeIdleTimeoutMs: !!js "process.env.TAILAGENT_WAKE_IDLE_TIMEOUT_MS ? Number(process.env.TAILAGENT_WAKE_IDLE_TIMEOUT_MS) : 0"
         wakeTimeoutMs: !!js "process.env.TAILAGENT_WAKE_TIMEOUT_MS ? Number(process.env.TAILAGENT_WAKE_TIMEOUT_MS) : 0"
         tailscaleBin: !!js "process.env.TAILAGENT_TAILSCALE_BIN || undefined"

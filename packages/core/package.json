@@ -1,6 +1,6 @@
 {
   "name": "@tailagent/core",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "private": true,
   "description": "Framework-agnostic core for TailAgent peer discovery, pairing, Ed25519 transport, rooms, and anti-token-burn routing.",
   "type": "module",

@@ -4,18 +4,28 @@ import type {
   AgentToolApprovalDecision,
   AgentWakeApprovalRecord,
   DiscoveredLanInvite,
+  FleetSnapshot,
   GuestAgentPolicy,
   JoinLanRoomResponse,
   MatchedPeer,
+  NodeAgentSettings,
   PairingCodeRecord,
+  PlaybookListResult,
+  ProjectRecord,
   PublicNodeInfo,
   Room,
   RoomInviteRecord,
   RoomKnockRecord,
   RoomMessage,
+  RoomWorkspaceBindingView,
   TailAgentEvent,
   TailAgentStateSnapshot,
   TailnetMatchResponse,
+  TaskDetail,
+  TaskMode,
+  TaskRecord,
+  TaskRevisionRecord,
+  WorkspaceRecord,
 } from '../shared/api.ts';
 import { rpcCall, runEventStream, type ConnectionStatus } from './transport.ts';
 
@@ -37,12 +47,22 @@ export interface PendingKnockClientState {
   readonly error?: string;
 }
 
+export type TailAgentMainView = 'rooms' | 'fleet' | 'settings';
+export type TailAgentRightTab = 'tasks' | 'members' | 'workspaces';
+
 export interface TailAgentClientState {
   readonly snapshot: TailAgentStateSnapshot | null;
   readonly loading: boolean;
   readonly error: string | null;
   readonly connectionStatus: ConnectionStatus;
+  readonly activeView: TailAgentMainView;
+  readonly rightDrawerTab: TailAgentRightTab;
+  readonly rightDrawerExpanded: boolean;
   readonly selectedRoomId: string | null;
+  readonly selectedTaskIdByRoom: Readonly<Record<string, string | null>>;
+  readonly taskDetailById: Readonly<Record<string, TaskDetail>>;
+  readonly playbooks: PlaybookListResult | null;
+  readonly fleet: FleetSnapshot | null;
   readonly messagesByRoom: Readonly<Record<string, readonly RoomMessage[]>>;
   readonly agentStatusesByRoom: Readonly<Record<string, readonly AgentStatusEvent[]>>;
   readonly loadingMessages: boolean;
@@ -198,7 +218,14 @@ export class TailAgentClientStore {
     loading: true,
     error: null,
     connectionStatus: 'connecting',
+    activeView: 'rooms',
+    rightDrawerTab: 'tasks',
+    rightDrawerExpanded: false,
     selectedRoomId: null,
+    selectedTaskIdByRoom: {},
+    taskDetailById: {},
+    playbooks: null,
+    fleet: null,
     messagesByRoom: {},
     agentStatusesByRoom: {},
     loadingMessages: false,
@@ -311,6 +338,47 @@ export class TailAgentClientStore {
     const next = !this.state.getSnapshot().memberDrawerOpen;
     writeStorage(MEMBER_DRAWER_STORAGE_KEY, next ? '1' : '0');
     this.patch({ memberDrawerOpen: next });
+  };
+
+  setActiveView = (activeView: TailAgentMainView): void => {
+    this.patch({ activeView });
+    if (activeView === 'fleet') {
+      void this.loadFleet().catch(() => {});
+    } else if (activeView === 'settings') {
+      void this.loadPlaybooks().catch(() => {});
+    }
+  };
+
+  setRightDrawerTab = (rightDrawerTab: TailAgentRightTab): void => {
+    writeStorage(MEMBER_DRAWER_STORAGE_KEY, '1');
+    this.patch({ rightDrawerTab, memberDrawerOpen: true });
+    if (rightDrawerTab === 'tasks' && !this.state.getSnapshot().playbooks) {
+      void this.loadPlaybooks().catch(() => {});
+    }
+  };
+
+  openRightDrawerTab = (tab: TailAgentRightTab): void => {
+    const prev = this.state.getSnapshot();
+    if (prev.memberDrawerOpen && prev.rightDrawerTab === tab) {
+      writeStorage(MEMBER_DRAWER_STORAGE_KEY, '0');
+      this.patch({ memberDrawerOpen: false });
+      return;
+    }
+    this.setRightDrawerTab(tab);
+  };
+
+  toggleRightDrawerExpanded = (): void => {
+    this.patch({ rightDrawerExpanded: !this.state.getSnapshot().rightDrawerExpanded });
+  };
+
+  selectTask = (roomId: string, taskId: string | null): void => {
+    const prev = this.state.getSnapshot();
+    this.patch({
+      selectedTaskIdByRoom: { ...prev.selectedTaskIdByRoom, [roomId]: taskId },
+    });
+    if (taskId) {
+      void this.loadTaskDetail(taskId).catch(() => {});
+    }
   };
 
   selectRoom = (roomId: string): void => {
@@ -628,6 +696,83 @@ export class TailAgentClientStore {
           agentStatusesByRoom: upsertAgentStatus(prev.agentStatusesByRoom, event.status),
         });
         return;
+
+      case 'workspace.updated':
+        if (snap) {
+          this.patch({
+            snapshot: {
+              ...snap,
+              projects: event.projects,
+              workspaces: event.workspaces,
+            },
+          });
+        }
+        return;
+
+      case 'room.workspaces_updated':
+        if (snap) {
+          this.patch({
+            snapshot: {
+              ...snap,
+              roomWorkspaces: {
+                ...snap.roomWorkspaces,
+                [event.roomId]: event.workspaces,
+              },
+            },
+          });
+        }
+        return;
+
+      case 'task.updated': {
+        if (!snap) {
+          void this.refresh();
+          return;
+        }
+        const existingList = snap.tasksByRoom[event.roomId] ?? [];
+        const nextList = [
+          event.task,
+          ...existingList.filter((t) => t.taskId !== event.task.taskId),
+        ].sort((a, b) => b.updatedAt - a.updatedAt);
+
+        const nextSelectedByRoom = { ...prev.selectedTaskIdByRoom };
+        if (!nextSelectedByRoom[event.roomId]) {
+          nextSelectedByRoom[event.roomId] = event.task.taskId;
+        }
+
+        const nextDetailById = { ...prev.taskDetailById };
+        const cached = nextDetailById[event.task.taskId];
+        if (cached) {
+          const revisions = event.latestRevision
+            ? (cached.revisions.some((r) => r.rev === event.latestRevision!.rev)
+                ? cached.revisions.map((r) => (r.rev === event.latestRevision!.rev ? event.latestRevision! : r))
+                : [...cached.revisions, event.latestRevision].sort((a, b) => a.rev - b.rev))
+            : cached.revisions;
+          nextDetailById[event.task.taskId] = { task: event.task, revisions };
+        } else if (event.latestRevision && event.latestRevision.rev === 1) {
+          nextDetailById[event.task.taskId] = { task: event.task, revisions: [event.latestRevision] };
+        }
+
+        this.patch({
+          snapshot: {
+            ...snap,
+            tasksByRoom: {
+              ...snap.tasksByRoom,
+              [event.roomId]: nextList,
+            },
+          },
+          selectedTaskIdByRoom: nextSelectedByRoom,
+          taskDetailById: nextDetailById,
+        });
+        return;
+      }
+
+      case 'settings.updated':
+        if (snap) {
+          this.patch({
+            snapshot: { ...snap, nodeSettings: event.settings },
+          });
+        }
+        return;
     }
   }
 
@@ -672,10 +817,21 @@ export class TailAgentClientStore {
     await this.refresh({ reloadActiveMessages: true });
   };
 
-  createRoom = async (name: string, peerIds: readonly string[], maxHops?: number): Promise<Room> => {
+  createRoom = async (
+    name: string,
+    peerIds: readonly string[],
+    maxHops?: number,
+    options?: { readonly workspaceIds?: readonly string[]; readonly workspacePaths?: readonly string[] },
+  ): Promise<Room> => {
     const room = await rpcCall(
       'createRoom',
-      { name, peerIds, ...(maxHops !== undefined ? { maxHops } : {}) },
+      {
+        name,
+        peerIds,
+        ...(maxHops !== undefined ? { maxHops } : {}),
+        ...(options?.workspaceIds?.length ? { workspaceIds: options.workspaceIds } : {}),
+        ...(options?.workspacePaths?.length ? { workspacePaths: options.workspacePaths } : {}),
+      },
       this.abort.signal,
     );
     await this.refresh();
@@ -838,5 +994,202 @@ export class TailAgentClientStore {
       },
       this.abort.signal,
     );
+  };
+
+  loadPlaybooks = async (options?: { readonly query?: string; readonly refresh?: boolean }): Promise<PlaybookListResult> => {
+    const result = await rpcCall(
+      'playbookList',
+      {
+        ...(options?.query !== undefined ? { query: options.query } : {}),
+        ...(options?.refresh !== undefined ? { refresh: options.refresh } : {}),
+      },
+      this.abort.signal,
+    );
+    const snap = this.state.getSnapshot().snapshot;
+    this.patch({
+      playbooks: result,
+      ...(snap && !options?.query
+        ? {
+            snapshot: {
+              ...snap,
+              playbooksSummary: {
+                available: result.available,
+                count: result.count,
+                fetchedAt: result.fetchedAt,
+                ...(result.error !== undefined ? { error: result.error } : {}),
+              },
+            },
+          }
+        : {}),
+    });
+    return result;
+  };
+
+  loadFleet = async (): Promise<FleetSnapshot> => {
+    const fleet = await rpcCall('fleetSnapshot', {}, this.abort.signal);
+    this.patch({ fleet });
+    return fleet;
+  };
+
+  discoverWorkspace = async (path: string, name?: string): Promise<{
+    readonly project: ProjectRecord;
+    readonly workspaces: readonly WorkspaceRecord[];
+    readonly matchedWorkspace: WorkspaceRecord;
+  }> => {
+    const res = await rpcCall(
+      'workspaceDiscover',
+      { path, ...(name !== undefined && name.trim() ? { name: name.trim() } : {}) },
+      this.abort.signal,
+    );
+    await this.refresh();
+    if (this.state.getSnapshot().activeView === 'fleet') {
+      void this.loadFleet().catch(() => {});
+    }
+    return res;
+  };
+
+  refreshProjectWorkspaces = async (projectId: string): Promise<void> => {
+    await rpcCall('workspaceRefresh', { projectId }, this.abort.signal);
+    await this.refresh();
+    if (this.state.getSnapshot().activeView === 'fleet') {
+      void this.loadFleet().catch(() => {});
+    }
+  };
+
+  bindRoomWorkspace = async (input: {
+    readonly roomId: string;
+    readonly workspaceId?: string;
+    readonly path?: string;
+    readonly isDefault?: boolean;
+  }): Promise<readonly RoomWorkspaceBindingView[]> => {
+    const bindings = await rpcCall('roomBindWorkspace', input, this.abort.signal);
+    await this.refresh();
+    return bindings;
+  };
+
+  unbindRoomWorkspace = async (roomId: string, workspaceId: string): Promise<readonly RoomWorkspaceBindingView[]> => {
+    const bindings = await rpcCall('roomUnbindWorkspace', { roomId, workspaceId }, this.abort.signal);
+    await this.refresh();
+    return bindings;
+  };
+
+  loadTaskDetail = async (taskId: string): Promise<TaskDetail> => {
+    const detail = await rpcCall('taskDetail', { taskId }, this.abort.signal);
+    const prev = this.state.getSnapshot();
+    this.patch({
+      taskDetailById: {
+        ...prev.taskDetailById,
+        [taskId]: detail,
+      },
+    });
+    return detail;
+  };
+
+  createTask = async (input: {
+    readonly roomId: string;
+    readonly title: string;
+    readonly playbookName: string;
+    readonly specMarkdown: string;
+    readonly workspaceId?: string | null;
+    readonly mode?: TaskMode;
+    readonly changeNote?: string | null;
+  }): Promise<TaskDetail> => {
+    const detail = await rpcCall('taskCreate', input, this.abort.signal);
+    const prev = this.state.getSnapshot();
+    const snap = prev.snapshot;
+    const roomTasks = snap?.tasksByRoom[input.roomId] ?? [];
+    this.patch({
+      ...(snap
+        ? {
+            snapshot: {
+              ...snap,
+              tasksByRoom: {
+                ...snap.tasksByRoom,
+                [input.roomId]: [detail.task, ...roomTasks.filter((t) => t.taskId !== detail.task.taskId)],
+              },
+            },
+          }
+        : {}),
+      selectedTaskIdByRoom: { ...prev.selectedTaskIdByRoom, [input.roomId]: detail.task.taskId },
+      taskDetailById: { ...prev.taskDetailById, [detail.task.taskId]: detail },
+    });
+    return detail;
+  };
+
+  reviseTask = async (input: {
+    readonly taskId: string;
+    readonly expectedRev: number;
+    readonly specMarkdown: string;
+    readonly title?: string;
+    readonly playbookName?: string;
+    readonly workspaceId?: string | null;
+    readonly mode?: TaskMode;
+    readonly changeNote?: string | null;
+  }): Promise<{ readonly task: TaskRecord; readonly revision: TaskRevisionRecord }> => {
+    const res = await rpcCall('taskRevise', input, this.abort.signal);
+    const prev = this.state.getSnapshot();
+    const existing = prev.taskDetailById[input.taskId];
+    const revisions = existing
+      ? [...existing.revisions.filter((r) => r.rev !== res.revision.rev), res.revision].sort((a, b) => a.rev - b.rev)
+      : [res.revision];
+    this.patch({
+      taskDetailById: {
+        ...prev.taskDetailById,
+        [input.taskId]: { task: res.task, revisions },
+      },
+    });
+    await this.refresh();
+    return res;
+  };
+
+  requestMouthIterate = async (taskId: string, instruction: string): Promise<RoomMessage> => {
+    const msg = await rpcCall('taskRequestMouthIterate', { taskId, instruction }, this.abort.signal);
+    const prev = this.state.getSnapshot();
+    const existing = prev.messagesByRoom[msg.roomId] ?? [];
+    if (this.loadedRooms.has(msg.roomId)) {
+      this.patch({
+        messagesByRoom: { ...prev.messagesByRoom, [msg.roomId]: appendUniqueMessage(existing, msg) },
+      });
+    }
+    this.markRoomRead(msg.roomId, msg.seq);
+    return msg;
+  };
+
+  confirmTask = async (taskId: string, expectedRev: number): Promise<TaskRecord> => {
+    const task = await rpcCall('taskConfirm', { taskId, expectedRev }, this.abort.signal);
+    const prev = this.state.getSnapshot();
+    const existing = prev.taskDetailById[taskId];
+    if (existing) {
+      this.patch({
+        taskDetailById: { ...prev.taskDetailById, [taskId]: { ...existing, task } },
+      });
+    }
+    await this.refresh();
+    return task;
+  };
+
+  cancelTask = async (taskId: string): Promise<TaskRecord> => {
+    const task = await rpcCall('taskCancel', { taskId }, this.abort.signal);
+    const prev = this.state.getSnapshot();
+    const existing = prev.taskDetailById[taskId];
+    if (existing) {
+      this.patch({
+        taskDetailById: { ...prev.taskDetailById, [taskId]: { ...existing, task } },
+      });
+    }
+    await this.refresh();
+    return task;
+  };
+
+  updateNodeSettings = async (patch: Partial<NodeAgentSettings>): Promise<NodeAgentSettings> => {
+    const settings = await rpcCall('nodeSettingsUpdate', patch, this.abort.signal);
+    const snap = this.state.getSnapshot().snapshot;
+    if (snap) {
+      this.patch({ snapshot: { ...snap, nodeSettings: settings } });
+    }
+    if (this.state.getSnapshot().activeView === 'fleet') {
+      void this.loadFleet().catch(() => {});
+    }
+    return settings;
   };
 }

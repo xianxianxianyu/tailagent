@@ -7,6 +7,11 @@ export type ChallengeId = string & { readonly __brand: 'ChallengeId' };
 export type InviteId = string & { readonly __brand: 'InviteId' };
 export type KnockId = string & { readonly __brand: 'KnockId' };
 export type ApprovalId = string & { readonly __brand: 'ApprovalId' };
+export type ProjectId = string & { readonly __brand: 'ProjectId' };
+export type WorkspaceId = string & { readonly __brand: 'WorkspaceId' };
+export type TaskId = string & { readonly __brand: 'TaskId' };
+export type HandSessionId = string & { readonly __brand: 'HandSessionId' };
+export type AuditId = string & { readonly __brand: 'AuditId' };
 
 const PEER_ID_PATTERN = /^ta_[A-Za-z0-9_-]{16,44}$/;
 const ROOM_ID_PATTERN = /^rm_[A-Za-z0-9_-]{8,64}$/;
@@ -17,6 +22,11 @@ const CHALLENGE_ID_PATTERN = /^clg_[A-Za-z0-9_-]{8,64}$/;
 const INVITE_ID_PATTERN = /^inv_[A-Za-z0-9_-]{8,64}$/;
 const KNOCK_ID_PATTERN = /^knk_[A-Za-z0-9_-]{8,64}$/;
 const APPROVAL_ID_PATTERN = /^apr_[A-Za-z0-9_-]{8,64}$/;
+const PROJECT_ID_PATTERN = /^prj_[A-Za-z0-9_-]{8,64}$/;
+const WORKSPACE_ID_PATTERN = /^ws_[A-Za-z0-9_-]{8,64}$/;
+const TASK_ID_PATTERN = /^tsk_[A-Za-z0-9_-]{8,64}$/;
+const HAND_SESSION_ID_PATTERN = /^hs_[A-Za-z0-9_-]{8,64}$/;
+const AUDIT_ID_PATTERN = /^aud_[A-Za-z0-9_-]{8,64}$/;
 const HANDLE_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 export function isPeerId(value: unknown): value is PeerId {
@@ -53,6 +63,26 @@ export function isKnockId(value: unknown): value is KnockId {
 
 export function isApprovalId(value: unknown): value is ApprovalId {
   return typeof value === 'string' && APPROVAL_ID_PATTERN.test(value);
+}
+
+export function isProjectId(value: unknown): value is ProjectId {
+  return typeof value === 'string' && PROJECT_ID_PATTERN.test(value);
+}
+
+export function isWorkspaceId(value: unknown): value is WorkspaceId {
+  return typeof value === 'string' && WORKSPACE_ID_PATTERN.test(value);
+}
+
+export function isTaskId(value: unknown): value is TaskId {
+  return typeof value === 'string' && TASK_ID_PATTERN.test(value);
+}
+
+export function isHandSessionId(value: unknown): value is HandSessionId {
+  return typeof value === 'string' && HAND_SESSION_ID_PATTERN.test(value);
+}
+
+export function isAuditId(value: unknown): value is AuditId {
+  return typeof value === 'string' && AUDIT_ID_PATTERN.test(value);
 }
 
 export type GuestAgentPolicy = 'h2h_only' | 'approve_on_mention' | 'open_a2a';
@@ -126,6 +156,310 @@ export function parseApprovalId(value: unknown): ApprovalId {
     throw new Error(`Invalid ApprovalId: ${String(value)}`);
   }
   return value;
+}
+
+export function parseProjectId(value: unknown): ProjectId {
+  if (!isProjectId(value)) {
+    throw new Error(`Invalid ProjectId: ${String(value)}`);
+  }
+  return value;
+}
+
+export function parseWorkspaceId(value: unknown): WorkspaceId {
+  if (!isWorkspaceId(value)) {
+    throw new Error(`Invalid WorkspaceId: ${String(value)}`);
+  }
+  return value;
+}
+
+export function parseTaskId(value: unknown): TaskId {
+  if (!isTaskId(value)) {
+    throw new Error(`Invalid TaskId: ${String(value)}`);
+  }
+  return value;
+}
+
+export function parseHandSessionId(value: unknown): HandSessionId {
+  if (!isHandSessionId(value)) {
+    throw new Error(`Invalid HandSessionId: ${String(value)}`);
+  }
+  return value;
+}
+
+export function parseAuditId(value: unknown): AuditId {
+  if (!isAuditId(value)) {
+    throw new Error(`Invalid AuditId: ${String(value)}`);
+  }
+  return value;
+}
+
+export type NodePermissionPreset = 'read-only' | 'workspace-write' | 'danger-full-access';
+
+export function isNodePermissionPreset(value: unknown): value is NodePermissionPreset {
+  return value === 'read-only' || value === 'workspace-write' || value === 'danger-full-access';
+}
+
+export interface NodeAgentSettings {
+  readonly defaultWorkspaceRoot: string;
+  readonly permissionPreset: NodePermissionPreset;
+  readonly mouthProvider: string;
+  readonly mouthModel: string;
+  readonly brainCli: string;
+  readonly brainModel: string;
+  readonly handCli: string;
+  readonly handModel: string;
+}
+
+export const DEFAULT_NODE_AGENT_SETTINGS: NodeAgentSettings = {
+  defaultWorkspaceRoot: '',
+  permissionPreset: 'workspace-write',
+  mouthProvider: '',
+  mouthModel: '',
+  brainCli: 'agy',
+  brainModel: 'gemini-4-neon-high',
+  handCli: 'agy',
+  handModel: 'gemini-4-neon-high',
+};
+
+export type PlaybookMutationMode = 'read-only' | 'write';
+export type PlaybookWorkspacePolicy = 'reuse-main' | 'new-worktree' | 'two-phase';
+export type PlaybookSessionPolicy = 'reuse-preferred' | 'fresh-blind';
+
+export interface PlaybookClassification {
+  readonly mutationMode: PlaybookMutationMode;
+  readonly workspacePolicy: PlaybookWorkspacePolicy;
+  readonly sessionPolicy: PlaybookSessionPolicy;
+}
+
+export interface PlaybookSummary {
+  readonly name: string;
+  readonly title: string;
+  readonly category: string;
+  readonly summary: string;
+  readonly command: string;
+  readonly classification: PlaybookClassification;
+}
+
+export interface PlaybookDetail extends PlaybookSummary {
+  readonly markdown: string;
+  readonly mermaid?: string;
+  readonly fingerprint: string;
+}
+
+export interface PlaybookCatalogSummary {
+  readonly available: boolean;
+  readonly count: number;
+  readonly fetchedAt: number;
+  readonly error?: string;
+}
+
+export interface PlaybookListResult extends PlaybookCatalogSummary {
+  readonly playbooks: readonly PlaybookSummary[];
+}
+
+export interface ProjectRecord {
+  readonly projectId: ProjectId;
+  readonly peerId: PeerId;
+  readonly name: string;
+  readonly rootPath: string;
+  readonly defaultBranch: string;
+  readonly remoteUrl: string | null;
+  readonly gcIntervalMs: number;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export type WorkspaceKind = 'main' | 'worktree';
+export type WorkspaceStatus = 'active' | 'idle' | 'stale' | 'pending_gc' | 'removed';
+
+export interface WorkspaceRecord {
+  readonly workspaceId: WorkspaceId;
+  readonly projectId: ProjectId;
+  readonly peerId: PeerId;
+  readonly kind: WorkspaceKind;
+  readonly path: string;
+  readonly branch: string | null;
+  readonly baseBranch: string | null;
+  readonly taskId: TaskId | null;
+  readonly isDirty: boolean;
+  readonly dirtyCount: number;
+  readonly status: WorkspaceStatus;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface RoomWorkspaceBinding {
+  readonly roomId: RoomId;
+  readonly workspaceId: WorkspaceId;
+  readonly isDefault: boolean;
+  readonly boundByPeerId: PeerId;
+  readonly createdAt: number;
+}
+
+export interface RoomWorkspaceBindingView extends RoomWorkspaceBinding {
+  readonly workspace: WorkspaceRecord;
+  readonly projectName: string;
+  readonly defaultBranch: string;
+}
+
+export type TaskMode = 'read_only' | 'write' | 'verify_only' | 'maintenance';
+
+export function isTaskMode(value: unknown): value is TaskMode {
+  return value === 'read_only' || value === 'write' || value === 'verify_only' || value === 'maintenance';
+}
+
+export type TaskStatus =
+  | 'drafting'
+  | 'ready'
+  | 'queued'
+  | 'dispatching'
+  | 'running'
+  | 'awaiting_approval'
+  | 'verifying'
+  | 'ready_to_merge'
+  | 'merged'
+  | 'completed'
+  | 'stopped'
+  | 'failed'
+  | 'cancelled'
+  | 'archived';
+
+export function isTaskStatus(value: unknown): value is TaskStatus {
+  return (
+    value === 'drafting' ||
+    value === 'ready' ||
+    value === 'queued' ||
+    value === 'dispatching' ||
+    value === 'running' ||
+    value === 'awaiting_approval' ||
+    value === 'verifying' ||
+    value === 'ready_to_merge' ||
+    value === 'merged' ||
+    value === 'completed' ||
+    value === 'stopped' ||
+    value === 'failed' ||
+    value === 'cancelled' ||
+    value === 'archived'
+  );
+}
+
+export type TaskRevisionAuthorKind = 'mouth' | 'human' | 'brain';
+export type TaskVerdict = 'PASS' | 'PASS+NOTES' | 'FAIL';
+
+export interface TaskRecord {
+  readonly taskId: TaskId;
+  readonly roomId: RoomId;
+  readonly parentTaskId: TaskId | null;
+  readonly dependsOnTaskId: TaskId | null;
+  readonly ownerPeerId: PeerId;
+  readonly playbookName: string;
+  readonly mode: TaskMode;
+  readonly title: string;
+  readonly status: TaskStatus;
+  readonly currentRev: number;
+  readonly confirmedRev: number | null;
+  readonly workspaceId: WorkspaceId | null;
+  readonly writeLockHeld: boolean;
+  readonly activeHandSessionId: HandSessionId | null;
+  readonly authorHandSessionId: HandSessionId | null;
+  readonly prNumber: number | null;
+  readonly headSha: string | null;
+  readonly verdictSha: string | null;
+  readonly patchId: string | null;
+  readonly verdict: TaskVerdict | null;
+  readonly verifierPeerId: PeerId | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface TaskRevisionRecord {
+  readonly taskId: TaskId;
+  readonly rev: number;
+  readonly authorKind: TaskRevisionAuthorKind;
+  readonly specMarkdown: string;
+  readonly briefMarkdown: string | null;
+  readonly playbookName: string;
+  readonly changeNote: string | null;
+  readonly createdAt: number;
+}
+
+export interface TaskDetail {
+  readonly task: TaskRecord;
+  readonly revisions: readonly TaskRevisionRecord[];
+}
+
+export type HandSessionRole = 'reader' | 'writer' | 'verifier' | 'maintenance';
+export type HandSessionStatus = 'idle' | 'running' | 'awaiting_approval' | 'draining' | 'superseded' | 'closed';
+
+export interface HandSessionRecord {
+  readonly handSessionId: HandSessionId;
+  readonly peerId: PeerId;
+  readonly workspaceId: WorkspaceId;
+  readonly taskId: TaskId | null;
+  readonly runnerKind: string;
+  readonly externalConvId: string | null;
+  readonly role: HandSessionRole;
+  readonly model: string;
+  readonly status: HandSessionStatus;
+  readonly turnCount: number;
+  readonly lastSummary: string | null;
+  readonly lastHeartbeatAt: number;
+  readonly createdAt: number;
+}
+
+export type MaintenanceAuditKind = 'worktree_gc' | 'merge_stack';
+export type MaintenanceAuditStatus = 'pending_confirm' | 'approved' | 'executed' | 'dismissed';
+
+export interface MaintenanceAuditRecord {
+  readonly auditId: AuditId;
+  readonly projectId: ProjectId;
+  readonly peerId: PeerId;
+  readonly kind: MaintenanceAuditKind;
+  readonly dfBefore: string | null;
+  readonly dfAfter: string | null;
+  readonly itemsJson: string;
+  readonly status: MaintenanceAuditStatus;
+  readonly createdAt: number;
+  readonly resolvedAt: number | null;
+}
+
+export interface FleetTaskCounts {
+  readonly drafting: number;
+  readonly queued: number;
+  readonly running: number;
+  readonly done: number;
+  readonly cancelled: number;
+  readonly total: number;
+}
+
+export interface FleetNodeSummary {
+  readonly peerId: PeerId;
+  readonly displayName: string;
+  readonly agentHandle: string;
+  readonly isSelf: boolean;
+  readonly online: boolean;
+  readonly trustSource?: TrustSource;
+  readonly sameAccount?: boolean;
+  readonly pluginVersion?: string;
+  readonly tailscale?: {
+    readonly nodeId: string;
+    readonly dnsName: string;
+    readonly hostName: string;
+    readonly userLogin: string;
+  };
+  readonly projects: readonly ProjectRecord[];
+  readonly workspaces: readonly WorkspaceRecord[];
+  readonly roomCount: number;
+  readonly taskCounts: FleetTaskCounts;
+  readonly settings?: NodeAgentSettings;
+  readonly playbooksAvailable?: boolean;
+  readonly playbooksCount?: number;
+}
+
+export interface FleetSnapshot {
+  readonly generatedAt: number;
+  readonly selfPeerId: PeerId;
+  readonly nodes: readonly FleetNodeSummary[];
 }
 
 export interface Logger {
@@ -664,7 +998,11 @@ export type TailAgentEvent =
   | { readonly type: 'room.agent_approval'; readonly approval: AgentWakeApprovalRecord }
   | { readonly type: 'room.agent_approval_resolved'; readonly approvalId: ApprovalId; readonly roomId: RoomId; readonly status: 'approved' | 'denied' }
   | { readonly type: 'room.guest_revoked'; readonly roomId: RoomId; readonly peerId: PeerId; readonly reason: string }
-  | { readonly type: 'agent.status'; readonly status: AgentStatusEvent };
+  | { readonly type: 'agent.status'; readonly status: AgentStatusEvent }
+  | { readonly type: 'workspace.updated'; readonly projects: readonly ProjectRecord[]; readonly workspaces: readonly WorkspaceRecord[] }
+  | { readonly type: 'room.workspaces_updated'; readonly roomId: RoomId; readonly workspaces: readonly RoomWorkspaceBindingView[] }
+  | { readonly type: 'task.updated'; readonly roomId: RoomId; readonly task: TaskRecord; readonly latestRevision?: TaskRevisionRecord }
+  | { readonly type: 'settings.updated'; readonly settings: NodeAgentSettings };
 
 export interface TailAgentStateSnapshot {
   readonly self: PublicNodeInfo;
@@ -687,6 +1025,12 @@ export interface TailAgentStateSnapshot {
   readonly roomGuests: readonly RoomGrantRecord[];
   readonly agentStatuses: readonly AgentStatusEvent[];
   readonly rooms: readonly Room[];
+  readonly nodeSettings: NodeAgentSettings;
+  readonly projects: readonly ProjectRecord[];
+  readonly workspaces: readonly WorkspaceRecord[];
+  readonly roomWorkspaces: Readonly<Record<string, readonly RoomWorkspaceBindingView[]>>;
+  readonly tasksByRoom: Readonly<Record<string, readonly TaskRecord[]>>;
+  readonly playbooksSummary: PlaybookCatalogSummary;
 }
 
 export interface TailAgentNodeConfig {
@@ -707,18 +1051,29 @@ export interface TailAgentNodeConfig {
   readonly pairingCodeTtlMs?: number;
   readonly logger?: Logger;
   readonly tailscaleBin?: string;
+  readonly moyuBin?: string;
+  readonly defaultNodeSettings?: Partial<NodeAgentSettings>;
   readonly now?: () => number;
 }
 
 export class TailAgentError extends Error {
   readonly code: string;
   readonly statusCode: number;
+  readonly details?: Record<string, unknown>;
 
-  constructor(code: string, message: string, statusCode = 400, options?: ErrorOptions) {
+  constructor(
+    code: string,
+    message: string,
+    statusCode = 400,
+    options?: ErrorOptions & { readonly details?: Record<string, unknown> },
+  ) {
     super(message, options);
     this.name = 'TailAgentError';
     this.code = code;
     this.statusCode = statusCode;
+    if (options?.details !== undefined) {
+      this.details = options.details;
+    }
   }
 }
 

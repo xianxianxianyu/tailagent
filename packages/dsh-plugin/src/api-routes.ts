@@ -7,10 +7,16 @@ import {
   isInviteId,
   isKnockId,
   isMemberId,
+  isNodePermissionPreset,
   isPeerId,
+  isProjectId,
   isRecord,
   isRoomId,
+  isTaskId,
+  isTaskMode,
+  isWorkspaceId,
   TailAgentError,
+  type NodeAgentSettings,
   type PeerId,
   type TailAgentNode,
 } from '@tailagent/core';
@@ -97,11 +103,27 @@ async function dispatchRpc(node: TailAgentNode, action: TailAgentRpcAction, payl
       }
       const peerIds = parsePeerIds(input.peerIds);
       const maxHops = typeof input.maxHops === 'number' && Number.isFinite(input.maxHops) ? input.maxHops : undefined;
-      return node.createRoom({
+      const room = node.createRoom({
         name: input.name,
         peerIds,
         ...(maxHops !== undefined ? { maxHops } : {}),
       });
+      if (Array.isArray(input.workspaceIds)) {
+        for (const wsId of input.workspaceIds) {
+          if (typeof wsId !== 'string' || !isWorkspaceId(wsId)) {
+            throw new TailAgentError('INVALID_WORKSPACE_ID', `Invalid workspaceId: ${String(wsId)}`, 400);
+          }
+          await node.bindWorkspaceToRoom({ roomId: room.roomId, workspaceId: wsId });
+        }
+      }
+      if (Array.isArray(input.workspacePaths)) {
+        for (const wsPath of input.workspacePaths) {
+          if (typeof wsPath === 'string' && wsPath.trim()) {
+            await node.bindWorkspaceToRoom({ roomId: room.roomId, path: wsPath.trim() });
+          }
+        }
+      }
+      return room;
     }
 
     case 'inviteRoomPeers': {
@@ -302,6 +324,221 @@ async function dispatchRpc(node: TailAgentNode, action: TailAgentRpcAction, payl
       return { ok: true as const, resolved: res.resolved, decision: res.decision };
     }
 
+    case 'playbookList': {
+      const query = typeof input.query === 'string' ? input.query : undefined;
+      const refresh = input.refresh === true;
+      return node.listPlaybooks({
+        ...(query !== undefined ? { query } : {}),
+        refresh,
+      });
+    }
+
+    case 'playbookGet': {
+      if (typeof input.name !== 'string' || !input.name.trim()) {
+        throw new TailAgentError('INVALID_PLAYBOOK_NAME', 'Playbook name is required', 400);
+      }
+      return node.getPlaybook(input.name, { refresh: input.refresh === true });
+    }
+
+    case 'workspaceList': {
+      if (input.roomId !== undefined) {
+        if (!isRoomId(input.roomId)) {
+          throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+        }
+        return {
+          projects: node.listProjects(),
+          workspaces: node.listWorkspaces(),
+          roomWorkspaces: node.listRoomWorkspaces(input.roomId),
+        };
+      }
+      return {
+        projects: node.listProjects(),
+        workspaces: node.listWorkspaces(),
+      };
+    }
+
+    case 'workspaceDiscover': {
+      if (typeof input.path !== 'string' || !input.path.trim()) {
+        throw new TailAgentError('INVALID_WORKSPACE_PATH', 'path is required', 400);
+      }
+      return node.registerProject({
+        path: input.path,
+        ...(typeof input.name === 'string' && input.name.trim() ? { name: input.name } : {}),
+      });
+    }
+
+    case 'workspaceRefresh': {
+      if (!isProjectId(input.projectId)) {
+        throw new TailAgentError('INVALID_PROJECT_ID', `Invalid projectId: ${String(input.projectId)}`, 400);
+      }
+      return node.refreshProject(input.projectId);
+    }
+
+    case 'roomBindWorkspace': {
+      if (!isRoomId(input.roomId)) {
+        throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+      }
+      if (input.workspaceId !== undefined && !isWorkspaceId(input.workspaceId)) {
+        throw new TailAgentError('INVALID_WORKSPACE_ID', `Invalid workspaceId: ${String(input.workspaceId)}`, 400);
+      }
+      return node.bindWorkspaceToRoom({
+        roomId: input.roomId,
+        ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
+        ...(typeof input.path === 'string' && input.path.trim() ? { path: input.path } : {}),
+        ...(typeof input.isDefault === 'boolean' ? { isDefault: input.isDefault } : {}),
+      });
+    }
+
+    case 'roomUnbindWorkspace': {
+      if (!isRoomId(input.roomId)) {
+        throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+      }
+      if (!isWorkspaceId(input.workspaceId)) {
+        throw new TailAgentError('INVALID_WORKSPACE_ID', `Invalid workspaceId: ${String(input.workspaceId)}`, 400);
+      }
+      return node.unbindWorkspaceFromRoom({
+        roomId: input.roomId,
+        workspaceId: input.workspaceId,
+      });
+    }
+
+    case 'taskList': {
+      if (input.roomId !== undefined) {
+        if (!isRoomId(input.roomId)) {
+          throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+        }
+        return node.listRoomTasks(input.roomId);
+      }
+      return node.listAllTasks();
+    }
+
+    case 'taskDetail': {
+      if (!isTaskId(input.taskId)) {
+        throw new TailAgentError('INVALID_TASK_ID', `Invalid taskId: ${String(input.taskId)}`, 400);
+      }
+      return node.getTaskDetail(input.taskId);
+    }
+
+    case 'taskCreate': {
+      if (!isRoomId(input.roomId)) {
+        throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+      }
+      if (typeof input.title !== 'string' || typeof input.playbookName !== 'string' || typeof input.specMarkdown !== 'string') {
+        throw new TailAgentError('INVALID_REQUEST', 'title, playbookName, and specMarkdown are required', 400);
+      }
+      if (input.workspaceId !== undefined && input.workspaceId !== null && !isWorkspaceId(input.workspaceId)) {
+        throw new TailAgentError('INVALID_WORKSPACE_ID', `Invalid workspaceId: ${String(input.workspaceId)}`, 400);
+      }
+      if (input.mode !== undefined && !isTaskMode(input.mode)) {
+        throw new TailAgentError('INVALID_TASK_MODE', `Invalid task mode: ${String(input.mode)}`, 400);
+      }
+      return node.createTaskDraft({
+        roomId: input.roomId,
+        title: input.title,
+        playbookName: input.playbookName,
+        specMarkdown: input.specMarkdown,
+        ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
+        ...(input.mode !== undefined ? { mode: input.mode } : {}),
+        ...(typeof input.changeNote === 'string' || input.changeNote === null ? { changeNote: input.changeNote } : {}),
+        authorKind: 'human',
+      });
+    }
+
+    case 'taskRevise': {
+      if (!isTaskId(input.taskId)) {
+        throw new TailAgentError('INVALID_TASK_ID', `Invalid taskId: ${String(input.taskId)}`, 400);
+      }
+      if (typeof input.expectedRev !== 'number' || !Number.isInteger(input.expectedRev) || input.expectedRev < 1) {
+        throw new TailAgentError('INVALID_EXPECTED_REV', 'expectedRev must be a positive integer', 400);
+      }
+      if (typeof input.specMarkdown !== 'string') {
+        throw new TailAgentError('INVALID_REQUEST', 'specMarkdown is required', 400);
+      }
+      if (input.workspaceId !== undefined && input.workspaceId !== null && !isWorkspaceId(input.workspaceId)) {
+        throw new TailAgentError('INVALID_WORKSPACE_ID', `Invalid workspaceId: ${String(input.workspaceId)}`, 400);
+      }
+      if (input.mode !== undefined && !isTaskMode(input.mode)) {
+        throw new TailAgentError('INVALID_TASK_MODE', `Invalid task mode: ${String(input.mode)}`, 400);
+      }
+      return node.reviseTask({
+        taskId: input.taskId,
+        expectedRev: input.expectedRev,
+        specMarkdown: input.specMarkdown,
+        ...(typeof input.title === 'string' ? { title: input.title } : {}),
+        ...(typeof input.playbookName === 'string' ? { playbookName: input.playbookName } : {}),
+        ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
+        ...(input.mode !== undefined ? { mode: input.mode } : {}),
+        ...(typeof input.changeNote === 'string' || input.changeNote === null ? { changeNote: input.changeNote } : {}),
+        authorKind: 'human',
+      });
+    }
+
+    case 'taskRequestMouthIterate': {
+      if (!isTaskId(input.taskId)) {
+        throw new TailAgentError('INVALID_TASK_ID', `Invalid taskId: ${String(input.taskId)}`, 400);
+      }
+      const instruction = typeof input.instruction === 'string' ? input.instruction.trim() : '';
+      if (!instruction) {
+        throw new TailAgentError('INVALID_REQUEST', 'instruction is required', 400);
+      }
+      const detail = node.getTaskDetail(input.taskId);
+      const task = detail.task;
+      const room = node.listRooms().find((r) => r.roomId === task.roomId);
+      if (!room) {
+        throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${task.roomId}`, 404);
+      }
+      const selfInfo = node.getSelfInfo();
+      const localAgent = room.members.find((m) => m.kind === 'agent' && m.peerId === selfInfo.peerId);
+      const mentionHandle = localAgent?.handle ?? selfInfo.agentHandle;
+      return node.sendHumanMessage(
+        task.roomId,
+        `@${mentionHandle} [Revise Task ${task.taskId} · expectedRev=${task.currentRev}] ${instruction}`,
+      );
+    }
+
+    case 'taskConfirm': {
+      if (!isTaskId(input.taskId)) {
+        throw new TailAgentError('INVALID_TASK_ID', `Invalid taskId: ${String(input.taskId)}`, 400);
+      }
+      if (typeof input.expectedRev !== 'number' || !Number.isInteger(input.expectedRev) || input.expectedRev < 1) {
+        throw new TailAgentError('INVALID_EXPECTED_REV', 'expectedRev must be a positive integer', 400);
+      }
+      return node.confirmTask({ taskId: input.taskId, expectedRev: input.expectedRev });
+    }
+
+    case 'taskCancel': {
+      if (!isTaskId(input.taskId)) {
+        throw new TailAgentError('INVALID_TASK_ID', `Invalid taskId: ${String(input.taskId)}`, 400);
+      }
+      return node.cancelTask({ taskId: input.taskId });
+    }
+
+    case 'nodeSettingsGet':
+      return node.getNodeSettings();
+
+    case 'nodeSettingsUpdate': {
+      const patch: Partial<NodeAgentSettings> = {};
+      if (typeof input.defaultWorkspaceRoot === 'string') {
+        Object.assign(patch, { defaultWorkspaceRoot: input.defaultWorkspaceRoot });
+      }
+      if (input.permissionPreset !== undefined) {
+        if (!isNodePermissionPreset(input.permissionPreset)) {
+          throw new TailAgentError('INVALID_PERMISSION_PRESET', 'Invalid permissionPreset', 400);
+        }
+        Object.assign(patch, { permissionPreset: input.permissionPreset });
+      }
+      if (typeof input.mouthProvider === 'string') Object.assign(patch, { mouthProvider: input.mouthProvider });
+      if (typeof input.mouthModel === 'string') Object.assign(patch, { mouthModel: input.mouthModel });
+      if (typeof input.brainCli === 'string') Object.assign(patch, { brainCli: input.brainCli });
+      if (typeof input.brainModel === 'string') Object.assign(patch, { brainModel: input.brainModel });
+      if (typeof input.handCli === 'string') Object.assign(patch, { handCli: input.handCli });
+      if (typeof input.handModel === 'string') Object.assign(patch, { handModel: input.handModel });
+      return node.updateNodeSettings(patch);
+    }
+
+    case 'fleetSnapshot':
+      return node.getFleetSnapshot();
+
     default:
       throw new TailAgentError('UNKNOWN_ACTION', `Unknown TailAgent RPC action: ${String(action)}`, 404);
   }
@@ -334,7 +571,26 @@ const VALID_ACTIONS = new Set<string>([
   'closeRoom',
   'stopAgentTurn',
   'decideAgentToolApproval',
+  'playbookList',
+  'playbookGet',
+  'workspaceList',
+  'workspaceDiscover',
+  'workspaceRefresh',
+  'roomBindWorkspace',
+  'roomUnbindWorkspace',
+  'taskList',
+  'taskDetail',
+  'taskCreate',
+  'taskRevise',
+  'taskRequestMouthIterate',
+  'taskConfirm',
+  'taskCancel',
+  'nodeSettingsGet',
+  'nodeSettingsUpdate',
+  'fleetSnapshot',
 ]);
+
+const MAX_RPC_BODY_BYTES = 512 * 1024;
 
 /**
  * Registers carrier-agnostic owner-authenticated routes under `/api/*` via
@@ -352,12 +608,12 @@ export function mountTailAgentApiRoutes(ctx: Context, node: TailAgentNode): () =
     fetch: async (request: Request): Promise<Response> => {
       try {
         const contentLength = Number(request.headers.get('content-length') ?? '0');
-        if (Number.isFinite(contentLength) && contentLength > 128 * 1024) {
-          throw new TailAgentError('PAYLOAD_TOO_LARGE', 'Request body exceeds 128 KiB', 413);
+        if (Number.isFinite(contentLength) && contentLength > MAX_RPC_BODY_BYTES) {
+          throw new TailAgentError('PAYLOAD_TOO_LARGE', 'Request body exceeds 512 KiB', 413);
         }
         const rawText = await request.text();
-        if (Buffer.byteLength(rawText, 'utf8') > 128 * 1024) {
-          throw new TailAgentError('PAYLOAD_TOO_LARGE', 'Request body exceeds 128 KiB', 413);
+        if (Buffer.byteLength(rawText, 'utf8') > MAX_RPC_BODY_BYTES) {
+          throw new TailAgentError('PAYLOAD_TOO_LARGE', 'Request body exceeds 512 KiB', 413);
         }
         let parsed: unknown;
         try {
@@ -372,7 +628,14 @@ export function mountTailAgentApiRoutes(ctx: Context, node: TailAgentNode): () =
         return jsonEnvelope(200, { ok: true, data });
       } catch (err) {
         if (err instanceof TailAgentError) {
-          return jsonEnvelope(err.statusCode, { ok: false, error: { code: err.code, message: err.message } });
+          return jsonEnvelope(err.statusCode, {
+            ok: false,
+            error: {
+              code: err.code,
+              message: err.message,
+              ...(err.details ? { details: err.details } : {}),
+            },
+          });
         }
         ctx.logger.warn('TailAgent RPC error', {
           error: err instanceof Error ? err.message : String(err),

@@ -12,10 +12,24 @@ import type {
   DiscoveredLanInvite,
   DiscoveredPeer,
   DismatchTombstone,
+  FleetNodeSummary,
+  FleetSnapshot,
+  FleetTaskCounts,
   GuestAgentPolicy,
   MatchedPeer,
+  NodeAgentSettings,
+  NodePermissionPreset,
   PairingCodeRecord,
   PendingMatchRequest,
+  PlaybookCatalogSummary,
+  PlaybookClassification,
+  PlaybookDetail,
+  PlaybookListResult,
+  PlaybookMutationMode,
+  PlaybookSessionPolicy,
+  PlaybookSummary,
+  PlaybookWorkspacePolicy,
+  ProjectRecord,
   PublicNodeInfo,
   Room,
   RoomGrantRecord,
@@ -23,8 +37,19 @@ import type {
   RoomKnockRecord,
   RoomMember,
   RoomMessage,
+  RoomWorkspaceBinding,
+  RoomWorkspaceBindingView,
   TailAgentEvent,
   TailAgentStateSnapshot,
+  TaskDetail,
+  TaskMode,
+  TaskRecord,
+  TaskRevisionAuthorKind,
+  TaskRevisionRecord,
+  TaskStatus,
+  WorkspaceKind,
+  WorkspaceRecord,
+  WorkspaceStatus,
 } from '@tailagent/core';
 
 export type {
@@ -41,10 +66,24 @@ export type {
   DiscoveredLanInvite,
   DiscoveredPeer,
   DismatchTombstone,
+  FleetNodeSummary,
+  FleetSnapshot,
+  FleetTaskCounts,
   GuestAgentPolicy,
   MatchedPeer,
+  NodeAgentSettings,
+  NodePermissionPreset,
   PairingCodeRecord,
   PendingMatchRequest,
+  PlaybookCatalogSummary,
+  PlaybookClassification,
+  PlaybookDetail,
+  PlaybookListResult,
+  PlaybookMutationMode,
+  PlaybookSessionPolicy,
+  PlaybookSummary,
+  PlaybookWorkspacePolicy,
+  ProjectRecord,
   PublicNodeInfo,
   Room,
   RoomGrantRecord,
@@ -52,8 +91,19 @@ export type {
   RoomKnockRecord,
   RoomMember,
   RoomMessage,
+  RoomWorkspaceBinding,
+  RoomWorkspaceBindingView,
   TailAgentEvent,
   TailAgentStateSnapshot,
+  TaskDetail,
+  TaskMode,
+  TaskRecord,
+  TaskRevisionAuthorKind,
+  TaskRevisionRecord,
+  TaskStatus,
+  WorkspaceKind,
+  WorkspaceRecord,
+  WorkspaceStatus,
 };
 
 /** Exact owner-authenticated routes registered via `@deepseek-ai/dsh-client-connection`. */
@@ -102,7 +152,13 @@ export interface TailAgentRpcMap {
     output: { readonly ok: true; readonly peerId: string };
   };
   createRoom: {
-    input: { readonly name: string; readonly peerIds: readonly string[]; readonly maxHops?: number };
+    input: {
+      readonly name: string;
+      readonly peerIds: readonly string[];
+      readonly maxHops?: number;
+      readonly workspaceIds?: readonly string[];
+      readonly workspacePaths?: readonly string[];
+    };
     output: Room;
   };
   inviteRoomPeers: {
@@ -191,13 +247,121 @@ export interface TailAgentRpcMap {
     };
     output: { readonly ok: true; readonly resolved: boolean; readonly decision: AgentToolApprovalDecision };
   };
+  playbookList: {
+    input: { readonly query?: string; readonly refresh?: boolean };
+    output: PlaybookListResult;
+  };
+  playbookGet: {
+    input: { readonly name: string; readonly refresh?: boolean };
+    output: PlaybookDetail;
+  };
+  workspaceList: {
+    input: { readonly roomId?: string };
+    output: {
+      readonly projects: readonly ProjectRecord[];
+      readonly workspaces: readonly WorkspaceRecord[];
+      readonly roomWorkspaces?: readonly RoomWorkspaceBindingView[];
+    };
+  };
+  workspaceDiscover: {
+    input: { readonly path: string; readonly name?: string };
+    output: {
+      readonly project: ProjectRecord;
+      readonly workspaces: readonly WorkspaceRecord[];
+      readonly matchedWorkspace: WorkspaceRecord;
+    };
+  };
+  workspaceRefresh: {
+    input: { readonly projectId: string };
+    output: {
+      readonly project: ProjectRecord;
+      readonly workspaces: readonly WorkspaceRecord[];
+    };
+  };
+  roomBindWorkspace: {
+    input: {
+      readonly roomId: string;
+      readonly workspaceId?: string;
+      readonly path?: string;
+      readonly isDefault?: boolean;
+    };
+    output: readonly RoomWorkspaceBindingView[];
+  };
+  roomUnbindWorkspace: {
+    input: { readonly roomId: string; readonly workspaceId: string };
+    output: readonly RoomWorkspaceBindingView[];
+  };
+  taskList: {
+    input: { readonly roomId?: string };
+    output: readonly TaskRecord[];
+  };
+  taskDetail: {
+    input: { readonly taskId: string };
+    output: TaskDetail;
+  };
+  taskCreate: {
+    input: {
+      readonly roomId: string;
+      readonly title: string;
+      readonly playbookName: string;
+      readonly specMarkdown: string;
+      readonly workspaceId?: string | null;
+      readonly mode?: TaskMode;
+      readonly changeNote?: string | null;
+    };
+    output: TaskDetail;
+  };
+  taskRevise: {
+    input: {
+      readonly taskId: string;
+      readonly expectedRev: number;
+      readonly specMarkdown: string;
+      readonly title?: string;
+      readonly playbookName?: string;
+      readonly workspaceId?: string | null;
+      readonly mode?: TaskMode;
+      readonly changeNote?: string | null;
+    };
+    output: { readonly task: TaskRecord; readonly revision: TaskRevisionRecord };
+  };
+  taskRequestMouthIterate: {
+    input: { readonly taskId: string; readonly instruction: string };
+    output: RoomMessage;
+  };
+  taskConfirm: {
+    input: { readonly taskId: string; readonly expectedRev: number };
+    output: TaskRecord;
+  };
+  taskCancel: {
+    input: { readonly taskId: string };
+    output: TaskRecord;
+  };
+  nodeSettingsGet: {
+    input: Record<string, never>;
+    output: NodeAgentSettings;
+  };
+  nodeSettingsUpdate: {
+    input: Partial<NodeAgentSettings>;
+    output: NodeAgentSettings;
+  };
+  fleetSnapshot: {
+    input: Record<string, never>;
+    output: FleetSnapshot;
+  };
 }
 
 export type TailAgentRpcAction = keyof TailAgentRpcMap;
 
 export type TailAgentRpcEnvelope<T> =
   | { readonly ok: true; readonly data: T }
-  | { readonly ok: false; readonly error: { readonly code: string; readonly message: string } };
+  | {
+      readonly ok: false;
+      readonly error: {
+        readonly code: string;
+        readonly message: string;
+        readonly details?: Record<string, unknown>;
+      };
+    };
 
 /** Mirrors `packages/core/src/router.ts` so composer guardrails match server dispatch 100%. */
 export const MENTION_PATTERN = /(?:^|[\s([【（,;:!?])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})(?![a-zA-Z0-9_@-])/g;
