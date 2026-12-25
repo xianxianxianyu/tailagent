@@ -1,6 +1,7 @@
 import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store';
 import type {
   AgentStatusEvent,
+  AgentToolApprovalDecision,
   AgentWakeApprovalRecord,
   DiscoveredLanInvite,
   GuestAgentPolicy,
@@ -811,5 +812,31 @@ export class TailAgentClientStore {
     const room = await rpcCall('closeRoom', { roomId, reason }, this.abort.signal);
     await this.refresh({ reloadActiveMessages: true });
     return room;
+  };
+
+  stopAgentTurn = async (roomId: string, agentMemberId?: string): Promise<{ readonly ok: true; readonly stopped: boolean }> => {
+    return rpcCall(
+      'stopAgentTurn',
+      agentMemberId !== undefined ? { roomId, agentMemberId } : { roomId },
+      this.abort.signal,
+    );
+  };
+
+  decideAgentToolApproval = async (input: {
+    readonly roomId: string;
+    readonly agentMemberId?: string;
+    readonly approvalId: string;
+    readonly decision: AgentToolApprovalDecision;
+  }): Promise<{ readonly ok: true; readonly resolved: boolean; readonly decision: AgentToolApprovalDecision }> => {
+    return rpcCall(
+      'decideAgentToolApproval',
+      {
+        roomId: input.roomId,
+        ...(input.agentMemberId !== undefined ? { agentMemberId: input.agentMemberId } : {}),
+        approvalId: input.approvalId,
+        decision: input.decision,
+      },
+      this.abort.signal,
+    );
   };
 }

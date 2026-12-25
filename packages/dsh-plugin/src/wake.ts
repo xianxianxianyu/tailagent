@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import type { Context } from '@deepseek-ai/cordis';
 import { installModelSelection, type AgentHandle, type AgentSetup } from '@deepseek-ai/dsh-agent';
 import '@deepseek-ai/dsh-agent-default-model';
@@ -5,15 +6,41 @@ import { brandString } from '@deepseek-ai/dsh-brand';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { SessionId } from '@deepseek-ai/dsh-session';
 import type {} from '@deepseek-ai/dsh-tools';
-import type { AgentWakeRequest, RoomId, TailAgentNode } from '@tailagent/core';
+import {
+  isRecord,
+  parseApprovalId,
+  sanitizeAgentExecutionTrace,
+  type AgentExecutionTrace,
+  type AgentToolApprovalDecision,
+  type AgentTraceStatus,
+  type AgentTraceStep,
+  type AgentWakeRequest,
+  type ApprovalId,
+  type MemberId,
+  type RoomId,
+  type TailAgentNode,
+} from '@tailagent/core';
 import { WAKE_SESSION_PREFIX } from './tools.ts';
 
 export const DEFAULT_AGENT_PRESET = 'standard';
-export const DEFAULT_WAKE_IDLE_TIMEOUT_MS = 90_000;
-export const DEFAULT_WAKE_TIMEOUT_MS = 300_000;
+export const DEFAULT_WAKE_IDLE_TIMEOUT_MS = 0;
+export const DEFAULT_WAKE_TIMEOUT_MS = 0;
 export const DEFAULT_CANCEL_DRAIN_TIMEOUT_MS = 5_000;
-const STATUS_PHASE_THROTTLE_MS = 1_500;
+const TRACE_EMIT_THROTTLE_MS = 200;
 const MAX_ERROR_NOTICE_CHARS = 200;
+const MAX_REASONING_BUFFER_CHARS = 1_200;
+const MAX_DETAIL_CHARS = 240;
+
+type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable';
+
+interface ApprovalRequestLike {
+  readonly agent?: { readonly id?: unknown };
+  readonly toolName: string;
+  readonly callId?: unknown;
+  readonly reason?: string;
+  readonly displayReason?: { readonly en: string; readonly [locale: string]: string };
+  readonly signal?: AbortSignal;
+}
 
 interface AgentPresetRegistryLike {
   readonly defaultId?: string;
@@ -45,6 +72,17 @@ function extractText(content: readonly { readonly type: string; readonly text?: 
   return parts.join('\n');
 }
 
+function extractReasoningText(content: readonly { readonly type: string; readonly text?: string }[]): string {
+  const parts: string[] = [];
+  for (const block of content) {
+    if ((block.type === 'reasoning' || block.type === 'thinking') && typeof block.text === 'string') {
+      const trimmed = block.text.trim();
+      if (trimmed) parts.push(trimmed);
+    }
+  }
+  return parts.join('\n');
+}
+
 function formatTimeoutDuration(ms: number): string {
   if (ms >= 60_000 && ms % 60_000 === 0) {
     return `${ms / 60_000}m`;
@@ -56,10 +94,69 @@ function formatTimeoutDuration(ms: number): string {
   return `${Math.max(1, Math.round(ms))}ms`;
 }
 
-function truncateError(raw: string): string {
+function truncateText(raw: string, maxLen: number): string {
   const clean = raw.replace(/\s+/g, ' ').trim();
-  if (!clean) return 'unexpected error';
-  return clean.length > MAX_ERROR_NOTICE_CHARS ? `${clean.slice(0, MAX_ERROR_NOTICE_CHARS - 1)}…` : clean;
+  if (!clean) return '';
+  return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
+}
+
+function truncateError(raw: string): string {
+  const clean = truncateText(raw, MAX_ERROR_NOTICE_CHARS);
+  return clean || 'unexpected error';
+}
+
+function formatReasoningPreview(buffer: string): string {
+  const clean = buffer.replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  if (clean.length <= MAX_DETAIL_CHARS) return clean;
+  return `…${clean.slice(clean.length - (MAX_DETAIL_CHARS - 1)).trimStart()}`;
+}
+
+function formatToolDetail(toolName: string, rawArgs: unknown): string | undefined {
+  let parsed: unknown = rawArgs;
+  if (typeof rawArgs === 'string') {
+    const trimmed = rawArgs.trim();
+    if (!trimmed) return undefined;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return truncateText(trimmed, MAX_DETAIL_CHARS) || undefined;
+    }
+  }
+  if (!isRecord(parsed)) return undefined;
+  const lower = toolName.toLowerCase();
+  if (lower.includes('bash') || lower.includes('pwsh') || lower.includes('shell')) {
+    const cmd = typeof parsed.command === 'string'
+      ? parsed.command
+      : (typeof parsed.cmd === 'string' ? parsed.cmd : undefined);
+    if (cmd) return truncateText(cmd, MAX_DETAIL_CHARS) || undefined;
+  }
+  for (const key of ['command', 'cmd', 'path', 'file_path', 'filePath', 'target', 'pattern', 'query', 'roomId']) {
+    const val = parsed[key];
+    if (typeof val === 'string' && val.trim()) {
+      return truncateText(val, MAX_DETAIL_CHARS) || undefined;
+    }
+  }
+  if (lower === 'tailagent_room_read') {
+    return 'Read room history';
+  }
+  for (const val of Object.values(parsed)) {
+    if (typeof val === 'string' && val.trim()) {
+      return truncateText(val, MAX_DETAIL_CHARS) || undefined;
+    }
+  }
+  return undefined;
+}
+
+function extractSandboxMode(reason: string | undefined): string | undefined {
+  if (!reason) return undefined;
+  const match = /escalate sandbox to ([a-z0-9-]+)/i.exec(reason);
+  return match?.[1];
+}
+
+function isUserStopReason(reason: unknown): boolean {
+  if (reason instanceof Error) return reason.message === 'user-stop';
+  return reason === 'user-stop';
 }
 
 function delay(ms: number): Promise<void> {
@@ -86,7 +183,7 @@ export type RoomWakeLifecycleState =
   | {
       readonly kind: 'cancel_draining';
       readonly expectedTurn: number | null;
-      readonly reason: 'human-takeover' | 'idle-timeout' | 'max-timeout' | 'dispose';
+      readonly reason: 'human-takeover' | 'user-stop' | 'idle-timeout' | 'max-timeout' | 'dispose';
     };
 
 export interface DshAgentWakeBridgeOptions {
@@ -96,11 +193,47 @@ export interface DshAgentWakeBridgeOptions {
   readonly cancelDrainTimeoutMs?: number;
 }
 
+type CancelReason = 'human-takeover' | 'user-stop' | 'idle-timeout' | 'max-timeout' | 'dispose';
+
 type WakeTurnOutcome =
   | { readonly kind: 'completed'; readonly replyText: string | null }
+  | { readonly kind: 'stopped' }
   | { readonly kind: 'aborted'; readonly reason: 'human-takeover' | 'dispose' }
   | { readonly kind: 'timed_out'; readonly mode: 'idle' | 'max'; readonly timeoutMs: number }
   | { readonly kind: 'error'; readonly message: string };
+
+interface MutableTraceStep {
+  id: string;
+  kind: AgentTraceStep['kind'];
+  title: string;
+  detail?: string;
+  status: AgentTraceStep['status'];
+  startedAt: number;
+  finishedAt?: number;
+  durationMs?: number;
+  approval?: AgentTraceStep['approval'];
+  reasoningBuf?: string;
+}
+
+interface PendingToolApproval {
+  readonly approvalId: ApprovalId;
+  readonly roomId: RoomId;
+  readonly step: MutableTraceStep;
+  readonly startedAt: number;
+  readonly resolve: (outcome: ApprovalOutcome) => void;
+  readonly onAbort: () => void;
+  readonly signal: AbortSignal | undefined;
+  settled: boolean;
+}
+
+interface ActiveTurnControl {
+  readonly roomId: RoomId;
+  readonly sessionId: string;
+  readonly done: Promise<void>;
+  readonly stopByUser: () => void;
+  readonly disposeCancel: () => void;
+  readonly onApprovalRequested: (req: ApprovalRequestLike) => Promise<ApprovalOutcome>;
+}
 
 export function formatWakePrompt(request: AgentWakeRequest): string {
   const selfHandle = request.targetAgent.handle;
@@ -124,8 +257,44 @@ export function formatWakePrompt(request: AgentWakeRequest): string {
     'Instructions:',
     `- Reply directly with your final assistant message text — TailAgent automatically posts your final reply to the room as @${selfHandle} (Agent).`,
     '- Do NOT call `tailagent_room_send` (it is disabled inside wake sessions because it posts as the human user). Use `tailagent_room_read` only if you need older history.',
+    '- Do NOT call `ask_user_question` (it is disabled inside room wake sessions). If you need clarification or confirmation from the human, ask directly in your normal reply text.',
     `- Do NOT @mention your own handle (@${selfHandle}). Only include another agent's @handle if you intentionally want to wake them for the next turn; omit @mentions to conclude cleanly.`,
   ].join('\n');
+}
+
+function toTraceSnapshot(params: {
+  readonly status: AgentTraceStatus;
+  readonly startedAt: number;
+  readonly finishedAt?: number;
+  readonly agentMemberId: MemberId;
+  readonly agentHandle: string;
+  readonly agentDisplayName: string;
+  readonly steps: readonly MutableTraceStep[];
+  readonly forPersistence?: boolean;
+}): AgentExecutionTrace {
+  const steps: AgentTraceStep[] = params.steps.map((s) => ({
+    id: s.id,
+    kind: s.kind,
+    title: s.title,
+    ...(s.detail !== undefined ? { detail: s.detail } : {}),
+    status: s.status,
+    startedAt: s.startedAt,
+    ...(s.finishedAt !== undefined ? { finishedAt: s.finishedAt } : {}),
+    ...(s.durationMs !== undefined ? { durationMs: s.durationMs } : {}),
+    ...(s.approval !== undefined ? { approval: s.approval } : {}),
+  }));
+  return sanitizeAgentExecutionTrace(
+    {
+      status: params.status,
+      startedAt: params.startedAt,
+      ...(params.finishedAt !== undefined ? { finishedAt: params.finishedAt } : {}),
+      agentMemberId: params.agentMemberId,
+      agentHandle: params.agentHandle,
+      agentDisplayName: params.agentDisplayName,
+      steps,
+    },
+    params.forPersistence ? { forPersistence: true } : undefined,
+  );
 }
 
 export class DshAgentWakeBridge {
@@ -138,7 +307,11 @@ export class DshAgentWakeBridge {
   private readonly handles = new Map<RoomId, AgentHandle>();
   private readonly creating = new Map<RoomId, Promise<AgentHandle>>();
   private readonly roomStates = new Map<RoomId, RoomWakeLifecycleState>();
-  private readonly activeCancels = new Map<RoomId, () => void>();
+  private readonly activeTurnsByRoom = new Map<RoomId, ActiveTurnControl>();
+  private readonly activeTurnsBySession = new Map<string, ActiveTurnControl>();
+  private readonly pendingApprovals = new Map<ApprovalId, PendingToolApproval>();
+  private readonly claimedApprovalEvents = new WeakSet<object>();
+  private readonly approvalDisposers: (() => void)[] = [];
   private readonly activeTurns = new Set<Promise<void>>();
   private disposed = false;
 
@@ -151,7 +324,7 @@ export class DshAgentWakeBridge {
     this.node = node;
     if (typeof optionsOrTimeout === 'number') {
       this.agentPreset = DEFAULT_AGENT_PRESET;
-      this.wakeIdleTimeoutMs = Math.min(DEFAULT_WAKE_IDLE_TIMEOUT_MS, optionsOrTimeout);
+      this.wakeIdleTimeoutMs = optionsOrTimeout;
       this.wakeTimeoutMs = optionsOrTimeout;
       this.cancelDrainTimeoutMs = DEFAULT_CANCEL_DRAIN_TIMEOUT_MS;
     } else {
@@ -161,10 +334,83 @@ export class DshAgentWakeBridge {
       this.wakeTimeoutMs = opts.wakeTimeoutMs ?? DEFAULT_WAKE_TIMEOUT_MS;
       this.cancelDrainTimeoutMs = opts.cancelDrainTimeoutMs ?? DEFAULT_CANCEL_DRAIN_TIMEOUT_MS;
     }
+    this.registerApprovalListener(this.ctx);
+  }
+
+  private registerApprovalListener(scopeCtx: Context): void {
+    const maybeOn = (scopeCtx as unknown as {
+      on?: (
+        event: string,
+        listener: (req: ApprovalRequestLike, next: () => Promise<ApprovalOutcome>) => Promise<ApprovalOutcome>,
+        options?: { prepend?: boolean },
+      ) => (() => void) | undefined;
+    }).on;
+    if (typeof maybeOn !== 'function') return;
+
+    const dispose = maybeOn.call(
+      scopeCtx,
+      'approval/request',
+      (req, next) => {
+        if (!req || typeof req !== 'object') return next();
+        if (this.claimedApprovalEvents.has(req)) return next();
+        const rawAgentId = req.agent?.id;
+        if (typeof rawAgentId !== 'string') return next();
+        const turn = this.activeTurnsBySession.get(rawAgentId);
+        if (!turn) return next();
+        this.claimedApprovalEvents.add(req);
+        return turn.onApprovalRequested(req);
+      },
+      { prepend: true },
+    );
+    if (typeof dispose === 'function') {
+      this.approvalDisposers.push(dispose);
+    }
   }
 
   getRoomState(roomId: RoomId): RoomWakeLifecycleState {
     return this.roomStates.get(roomId) ?? { kind: 'idle' };
+  }
+
+  async stopRoomTurn(roomId: RoomId): Promise<{ readonly stopped: boolean }> {
+    const active = this.activeTurnsByRoom.get(roomId);
+    if (!active) return { stopped: false };
+    active.stopByUser();
+    await Promise.race([
+      active.done.catch(() => {}),
+      delay(this.cancelDrainTimeoutMs + 1_000),
+    ]);
+    return { stopped: true };
+  }
+
+  async decideToolApproval(input: {
+    readonly roomId: RoomId;
+    readonly approvalId: ApprovalId;
+    readonly decision: AgentToolApprovalDecision;
+  }): Promise<{ readonly resolved: boolean; readonly decision: AgentToolApprovalDecision }> {
+    const pending = this.pendingApprovals.get(input.approvalId);
+    if (!pending || pending.roomId !== input.roomId || pending.settled) {
+      return { resolved: false, decision: input.decision };
+    }
+    this.settlePendingApproval(pending, input.decision === 'allow' ? 'allowed-once' : 'rejected');
+    return { resolved: true, decision: input.decision };
+  }
+
+  private settlePendingApproval(pending: PendingToolApproval, outcome: ApprovalOutcome): void {
+    if (pending.settled) return;
+    pending.settled = true;
+    this.pendingApprovals.delete(pending.approvalId);
+    if (pending.signal) {
+      pending.signal.removeEventListener('abort', pending.onAbort);
+    }
+    pending.resolve(outcome);
+  }
+
+  private cancelPendingApprovalsForRoom(roomId: RoomId): void {
+    for (const pending of [...this.pendingApprovals.values()]) {
+      if (pending.roomId === roomId) {
+        this.settlePendingApproval(pending, 'cancelled');
+      }
+    }
   }
 
   async handleWake(request: AgentWakeRequest): Promise<void> {
@@ -182,14 +428,150 @@ export class DshAgentWakeBridge {
   private async runWake(request: AgentWakeRequest): Promise<void> {
     const roomId = request.room.roomId;
     const startedAt = Date.now();
-    this.node.publishAgentStatus({ roomId, status: 'working', startedAt });
+    const agentMemberId = request.targetAgent.memberId;
+    const agentHandle = request.targetAgent.handle;
+    const agentDisplayName = request.targetAgent.displayName;
+    let publishedFinalIdle = false;
 
+    const steps: MutableTraceStep[] = [];
+    let traceStatus: AgentTraceStatus = 'running';
+    let lastTraceEmitAt = 0;
+    let pendingTraceTimer: NodeJS.Timeout | undefined;
+    let lastPhaseSent = '';
+    let activeThinkingStep: MutableTraceStep | null = null;
+    let stepSeq = 0;
+    const activeToolCalls = new Map<string, { readonly step: MutableTraceStep; readonly command?: string }>();
+    const waitingApprovalIds = new Set<ApprovalId>();
+
+    const clearTraceTimer = () => {
+      if (pendingTraceTimer) {
+        clearTimeout(pendingTraceTimer);
+        pendingTraceTimer = undefined;
+      }
+    };
+
+    const currentTrace = (finishedAt?: number, forPersistence?: boolean): AgentExecutionTrace =>
+      toTraceSnapshot({
+        status: traceStatus,
+        startedAt,
+        ...(finishedAt !== undefined ? { finishedAt } : {}),
+        agentMemberId,
+        agentHandle,
+        agentDisplayName,
+        steps,
+        ...(forPersistence ? { forPersistence: true } : {}),
+      });
+
+    const emitTrace = (immediate: boolean, phaseHint?: string) => {
+      if (publishedFinalIdle) return;
+      const push = () => {
+        clearTraceTimer();
+        lastTraceEmitAt = Date.now();
+        const phase = phaseHint ?? lastPhaseSent;
+        if (phase) lastPhaseSent = phase;
+        this.node.publishAgentStatus({
+          roomId,
+          status: 'working',
+          startedAt,
+          ...(phase ? { phase } : {}),
+          trace: currentTrace(),
+        });
+      };
+
+      if (immediate) {
+        push();
+        return;
+      }
+      const elapsed = Date.now() - lastTraceEmitAt;
+      if (elapsed >= TRACE_EMIT_THROTTLE_MS) {
+        push();
+        return;
+      }
+      if (!pendingTraceTimer) {
+        pendingTraceTimer = setTimeout(push, TRACE_EMIT_THROTTLE_MS - elapsed);
+        pendingTraceTimer.unref();
+      }
+    };
+
+    const finishStep = (step: MutableTraceStep, status: 'done' | 'error', nowMs = Date.now()) => {
+      if (step.finishedAt !== undefined) return;
+      step.status = status;
+      step.finishedAt = nowMs;
+      step.durationMs = Math.max(0, nowMs - step.startedAt);
+      if (activeThinkingStep === step) {
+        activeThinkingStep = null;
+      }
+    };
+
+    const closeRunningSteps = (status: 'done' | 'error', nowMs = Date.now()) => {
+      for (const step of steps) {
+        if (step.status === 'running' || step.status === 'waiting') {
+          step.status = status;
+          step.finishedAt = nowMs;
+          step.durationMs = Math.max(0, nowMs - step.startedAt);
+          if (step.approval) {
+            const { canApprove: _stripped, ...rest } = step.approval;
+            step.approval = rest;
+          }
+        }
+      }
+      activeThinkingStep = null;
+    };
+
+    const openThinkingStep = (nowMs = Date.now()): MutableTraceStep => {
+      if (activeThinkingStep && activeThinkingStep.status === 'running') {
+        return activeThinkingStep;
+      }
+      stepSeq += 1;
+      const step: MutableTraceStep = {
+        id: `think_${stepSeq}`,
+        kind: 'thinking',
+        title: 'Thinking',
+        status: 'running',
+        startedAt: nowMs,
+        reasoningBuf: '',
+      };
+      steps.push(step);
+      activeThinkingStep = step;
+      return step;
+    };
+
+    // Initial live card immediately appears when the agent begins working.
+    openThinkingStep(startedAt);
+    emitTrace(true, 'thinking');
+
+    let resolveDone!: () => void;
+    const donePromise = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+
+    let registeredSessionId: string | null = null;
     try {
       const handle = await this.getOrCreateHandle(roomId);
-      if (this.disposed || request.signal.aborted) return;
+      if (this.disposed || request.signal.aborted) {
+        if (isUserStopReason(request.signal.reason)) {
+          const nowMs = Date.now();
+          closeRunningSteps('done', nowMs);
+          traceStatus = 'stopped';
+          steps.push({
+            id: 'notice_stopped',
+            kind: 'notice',
+            title: 'Stopped by user',
+            status: 'done',
+            startedAt: nowMs,
+            finishedAt: nowMs,
+            durationMs: 0,
+          });
+          publishedFinalIdle = true;
+          this.node.publishAgentStatus({ roomId, status: 'idle', startedAt, trace: currentTrace(nowMs) });
+          await this.safePostRoomNotice(roomId, `@${agentHandle} stopped by user.`, request.chainId, request.triggerMessage.hop + 1);
+        }
+        return;
+      }
 
       const agent = handle.agent;
-      const sessionId = agent.id;
+      const sessionId = String(agent.id);
+      registeredSessionId = sessionId;
       const promptText = formatWakePrompt(request);
 
       // Ensure any prior cancelled turn has finished draining before binding our listener.
@@ -210,12 +592,10 @@ export class DshAgentWakeBridge {
         let expectedTurn: number | null = null;
         let lastFinalStepText: string | null = null;
         let lastAssistantText: string | null = null;
-        let cancelReason: 'human-takeover' | 'idle-timeout' | 'max-timeout' | 'dispose' | null = null;
+        let cancelReason: CancelReason | null = null;
         let idleTimer: NodeJS.Timeout | undefined;
         let maxTimer: NodeJS.Timeout | undefined;
         let drainTimer: NodeJS.Timeout | undefined;
-        let lastPhaseSent = '';
-        let lastPhaseAt = 0;
 
         const clearTimers = () => {
           if (idleTimer) {
@@ -232,7 +612,28 @@ export class DshAgentWakeBridge {
           }
         };
 
-        const outcomeForCancel = (reason: 'human-takeover' | 'idle-timeout' | 'max-timeout' | 'dispose'): WakeTurnOutcome => {
+        const pauseIdleTimer = () => {
+          if (idleTimer) {
+            clearTimeout(idleTimer);
+            idleTimer = undefined;
+          }
+        };
+
+        const resetIdleWatchdog = () => {
+          if (settled || cancelReason !== null) return;
+          if (this.wakeIdleTimeoutMs <= 0) return;
+          if (waitingApprovalIds.size > 0) return;
+          if (idleTimer) clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => {
+            beginCancelAndDrain('idle-timeout', 'tailagent-wake-idle-timeout');
+          }, this.wakeIdleTimeoutMs);
+          idleTimer.unref();
+        };
+
+        const outcomeForCancel = (reason: CancelReason): WakeTurnOutcome => {
+          if (reason === 'user-stop') {
+            return { kind: 'stopped' };
+          }
           if (reason === 'idle-timeout') {
             return { kind: 'timed_out', mode: 'idle', timeoutMs: this.wakeIdleTimeoutMs };
           }
@@ -246,8 +647,13 @@ export class DshAgentWakeBridge {
           if (settled) return;
           settled = true;
           clearTimers();
-          if (this.activeCancels.get(roomId) === disposeCancel) {
-            this.activeCancels.delete(roomId);
+          clearTraceTimer();
+          this.cancelPendingApprovalsForRoom(roomId);
+          if (this.activeTurnsByRoom.get(roomId) === turnControl) {
+            this.activeTurnsByRoom.delete(roomId);
+          }
+          if (this.activeTurnsBySession.get(sessionId) === turnControl) {
+            this.activeTurnsBySession.delete(sessionId);
           }
           request.signal.removeEventListener('abort', onAbort);
           unsubscribeSession();
@@ -255,23 +661,22 @@ export class DshAgentWakeBridge {
           resolve(value);
         };
 
-        const beginCancelAndDrain = (
-          reason: 'human-takeover' | 'idle-timeout' | 'max-timeout' | 'dispose',
-          hookReason: string,
-        ) => {
+        const beginCancelAndDrain = (reason: CancelReason, hookReason: string) => {
           if (settled || cancelReason !== null) return;
           cancelReason = reason;
-          if (idleTimer) {
-            clearTimeout(idleTimer);
-            idleTimer = undefined;
-          }
+          pauseIdleTimer();
           if (maxTimer) {
             clearTimeout(maxTimer);
             maxTimer = undefined;
           }
+          this.cancelPendingApprovalsForRoom(roomId);
           this.roomStates.set(roomId, { kind: 'cancel_draining', expectedTurn, reason });
           try {
-            agent.cancel({ kind: 'hook', reason: hookReason });
+            if (reason === 'user-stop') {
+              agent.cancel({ kind: 'user' });
+            } else {
+              agent.cancel({ kind: 'hook', reason: hookReason });
+            }
           } catch {
             // Ignore cancellation race on disposed agent.
           }
@@ -304,33 +709,125 @@ export class DshAgentWakeBridge {
           }
         };
 
-        const resetIdleWatchdog = () => {
-          if (settled || cancelReason !== null) return;
-          if (idleTimer) clearTimeout(idleTimer);
-          idleTimer = setTimeout(() => {
-            beginCancelAndDrain('idle-timeout', 'tailagent-wake-idle-timeout');
-          }, this.wakeIdleTimeoutMs);
-          idleTimer.unref();
+        const onApprovalRequested = (req: ApprovalRequestLike): Promise<ApprovalOutcome> => {
+          if (settled || cancelReason !== null || this.disposed) {
+            return Promise.resolve('cancelled');
+          }
+          const approvalId = parseApprovalId(`apr_${randomBytes(10).toString('base64url')}`);
+          const callIdStr = typeof req.callId === 'string' ? req.callId : undefined;
+          const trackedCall = callIdStr ? activeToolCalls.get(callIdStr) : undefined;
+          const command = trackedCall?.command;
+          const reason = typeof req.reason === 'string' && req.reason.trim()
+            ? truncateText(req.reason, 320)
+            : undefined;
+          const sandbox = extractSandboxMode(req.reason);
+          const nowMs = Date.now();
+
+          if (activeThinkingStep) {
+            finishStep(activeThinkingStep, 'done', nowMs);
+          }
+          const approvalStep: MutableTraceStep = {
+            id: `apr_step_${approvalId}`,
+            kind: 'approval',
+            title: 'Permission required',
+            detail: command ?? reason ?? req.toolName,
+            status: 'waiting',
+            startedAt: nowMs,
+            approval: {
+              approvalId,
+              toolName: req.toolName,
+              ...(command !== undefined ? { command } : {}),
+              ...(reason !== undefined ? { reason } : {}),
+              ...(sandbox !== undefined ? { sandbox } : {}),
+              canApprove: true,
+            },
+          };
+          steps.push(approvalStep);
+          waitingApprovalIds.add(approvalId);
+          traceStatus = 'awaiting_approval';
+          pauseIdleTimer();
+          emitTrace(true, `approval:${req.toolName}`);
+
+          return new Promise<ApprovalOutcome>((resolveApproval) => {
+            const onAbort = () => {
+              this.settlePendingApproval(pending, 'cancelled');
+            };
+            const pending: PendingToolApproval = {
+              approvalId,
+              roomId,
+              step: approvalStep,
+              startedAt: nowMs,
+              signal: req.signal,
+              onAbort,
+              settled: false,
+              resolve: (decisionOutcome) => {
+                waitingApprovalIds.delete(approvalId);
+                const settledAt = Date.now();
+                approvalStep.finishedAt = settledAt;
+                approvalStep.durationMs = Math.max(0, settledAt - nowMs);
+                if (approvalStep.approval) {
+                  const { canApprove: _stripped, ...rest } = approvalStep.approval;
+                  approvalStep.approval = rest;
+                }
+                if (decisionOutcome === 'allowed-once') {
+                  approvalStep.status = 'done';
+                  approvalStep.title = 'Permission allowed';
+                } else if (decisionOutcome === 'rejected') {
+                  approvalStep.status = 'error';
+                  approvalStep.title = 'Permission denied';
+                } else {
+                  approvalStep.status = 'error';
+                  approvalStep.title = 'Permission cancelled';
+                }
+                if (!settled && cancelReason === null) {
+                  traceStatus = waitingApprovalIds.size > 0 ? 'awaiting_approval' : 'running';
+                  resetIdleWatchdog();
+                  emitTrace(true, req.toolName);
+                }
+                resolveApproval(decisionOutcome);
+              },
+            };
+            this.pendingApprovals.set(approvalId, pending);
+            if (req.signal) {
+              if (req.signal.aborted) {
+                this.settlePendingApproval(pending, 'cancelled');
+              } else {
+                req.signal.addEventListener('abort', onAbort, { once: true });
+              }
+            }
+          });
         };
 
         const onAbort = () => {
-          beginCancelAndDrain('human-takeover', 'tailagent-human-takeover');
+          if (isUserStopReason(request.signal.reason)) {
+            beginCancelAndDrain('user-stop', 'tailagent-user-stop');
+          } else {
+            beginCancelAndDrain('human-takeover', 'tailagent-human-takeover');
+          }
         };
 
-        const disposeCancel = () => {
-          beginCancelAndDrain('dispose', 'tailagent-dispose');
+        const turnControl: ActiveTurnControl = {
+          roomId,
+          sessionId,
+          done: donePromise,
+          stopByUser: () => beginCancelAndDrain('user-stop', 'tailagent-user-stop'),
+          disposeCancel: () => beginCancelAndDrain('dispose', 'tailagent-dispose'),
+          onApprovalRequested,
         };
 
-        this.activeCancels.set(roomId, disposeCancel);
+        this.activeTurnsByRoom.set(roomId, turnControl);
+        this.activeTurnsBySession.set(sessionId, turnControl);
 
-        maxTimer = setTimeout(() => {
-          beginCancelAndDrain('max-timeout', 'tailagent-wake-timeout');
-        }, this.wakeTimeoutMs);
-        maxTimer.unref();
+        if (this.wakeTimeoutMs > 0) {
+          maxTimer = setTimeout(() => {
+            beginCancelAndDrain('max-timeout', 'tailagent-wake-timeout');
+          }, this.wakeTimeoutMs);
+          maxTimer.unref();
+        }
         resetIdleWatchdog();
 
         const unsubscribeSession = this.ctx.on('session/event', (session, event) => {
-          if (session.id !== sessionId) return;
+          if (String(session.id) !== sessionId) return;
 
           if (event.type === 'turn/start') {
             const turn = typeof event.data.turn === 'number' ? event.data.turn : null;
@@ -343,6 +840,7 @@ export class DshAgentWakeBridge {
               if (cancelReason === null) {
                 this.roomStates.set(roomId, { kind: 'running', expectedTurn, sawTurnStart: true });
                 resetIdleWatchdog();
+                emitTrace(true, 'thinking');
               }
             }
             return;
@@ -358,25 +856,58 @@ export class DshAgentWakeBridge {
             return;
           }
 
-          if (event.type === 'step/start' || event.type === 'tool/result') {
+          if (event.type === 'step/start') {
             resetIdleWatchdog();
+            if (cancelReason === null) {
+              const stepNum = typeof event.data.step === 'number' ? event.data.step : 1;
+              if (stepNum > 1 && !activeThinkingStep) {
+                openThinkingStep(Date.now());
+                emitTrace(false, 'thinking');
+              }
+            }
             return;
           }
 
           if (event.type === 'tool/call') {
             resetIdleWatchdog();
             if (cancelReason === null) {
-              const toolName = typeof event.data.name === 'string' ? event.data.name.trim() : '';
               const nowMs = Date.now();
-              if (toolName && (toolName !== lastPhaseSent || nowMs - lastPhaseAt >= STATUS_PHASE_THROTTLE_MS)) {
-                lastPhaseSent = toolName;
-                lastPhaseAt = nowMs;
-                this.node.publishAgentStatus({
-                  roomId,
-                  status: 'working',
-                  startedAt,
-                  phase: toolName,
-                });
+              if (activeThinkingStep) {
+                finishStep(activeThinkingStep, 'done', nowMs);
+              }
+              const toolName = typeof event.data.name === 'string' ? event.data.name.trim() : '';
+              const callId = typeof event.data.callId === 'string' ? event.data.callId : undefined;
+              const detail = toolName ? formatToolDetail(toolName, event.data.arguments) : undefined;
+              stepSeq += 1;
+              const step: MutableTraceStep = {
+                id: callId ?? `tool_${stepSeq}`,
+                kind: 'tool',
+                title: toolName || 'tool',
+                ...(detail !== undefined ? { detail } : {}),
+                status: 'running',
+                startedAt: nowMs,
+              };
+              steps.push(step);
+              if (callId) {
+                activeToolCalls.set(callId, { step, ...(detail !== undefined ? { command: detail } : {}) });
+              }
+              emitTrace(activeToolCalls.size === 1, toolName || 'tool');
+            }
+            return;
+          }
+
+          if (event.type === 'tool/result') {
+            resetIdleWatchdog();
+            if (cancelReason === null) {
+              const nowMs = Date.now();
+              const msgObj = isRecord(event.data.message) ? event.data.message : undefined;
+              const toolCallId = typeof msgObj?.toolCallId === 'string' ? msgObj.toolCallId : undefined;
+              const isErr = Boolean(msgObj?.isError) || Boolean(event.data.error);
+              const tracked = toolCallId ? activeToolCalls.get(toolCallId) : undefined;
+              const targetStep = tracked?.step ?? [...steps].reverse().find((s) => s.kind === 'tool' && s.status === 'running');
+              if (targetStep) {
+                finishStep(targetStep, isErr ? 'error' : 'done', nowMs);
+                emitTrace(false);
               }
             }
             return;
@@ -385,6 +916,18 @@ export class DshAgentWakeBridge {
           if (event.type === 'assistant/message') {
             resetIdleWatchdog();
             if (cancelReason === null) {
+              const nowMs = Date.now();
+              const reasoning = extractReasoningText(event.data.message.content);
+              if (reasoning) {
+                const thinkStep = activeThinkingStep ?? openThinkingStep(nowMs);
+                if (!thinkStep.detail) {
+                  thinkStep.detail = formatReasoningPreview(reasoning);
+                }
+              }
+              if (activeThinkingStep) {
+                finishStep(activeThinkingStep, 'done', nowMs);
+                emitTrace(false);
+              }
               const text = extractText(event.data.message.content).trim();
               const hasToolCalls = event.data.message.content.some((b) => b.type === 'tool-call');
               if (text) {
@@ -415,10 +958,19 @@ export class DshAgentWakeBridge {
           }
         });
 
-        const unsubscribeStream = this.ctx.on('agent/assistant-stream', ({ agent: streamAgent }) => {
-          if (streamAgent.id !== sessionId) return;
+        const unsubscribeStream = this.ctx.on('agent/assistant-stream', ({ agent: streamAgent, frame }) => {
+          if (String(streamAgent.id) !== sessionId) return;
           if (!sawTurnStart || cancelReason !== null) return;
           resetIdleWatchdog();
+          if (frame.type === 'chunk' && frame.chunk.type === 'reasoning-delta' && typeof frame.chunk.text === 'string') {
+            const thinkStep = activeThinkingStep ?? openThinkingStep(Date.now());
+            const combined = `${thinkStep.reasoningBuf ?? ''}${frame.chunk.text}`;
+            thinkStep.reasoningBuf = combined.length > MAX_REASONING_BUFFER_CHARS
+              ? combined.slice(combined.length - MAX_REASONING_BUFFER_CHARS)
+              : combined;
+            thinkStep.detail = formatReasoningPreview(thinkStep.reasoningBuf);
+            emitTrace(false, 'thinking');
+          }
         });
 
         request.signal.addEventListener('abort', onAbort, { once: true });
@@ -445,14 +997,47 @@ export class DshAgentWakeBridge {
         }
       });
 
+      const finishedAt = Date.now();
+
       if (outcome.kind === 'completed') {
         if (this.disposed || request.signal.aborted || !outcome.replyText) return;
+        closeRunningSteps('done', finishedAt);
+        traceStatus = 'completed';
+        const finalTrace = currentTrace(finishedAt, true);
+        publishedFinalIdle = true;
         await this.node.postAgentReply({
           roomId,
           content: outcome.replyText,
           chainId: request.chainId,
           hop: request.triggerMessage.hop + 1,
+          trace: finalTrace,
         });
+        this.node.publishAgentStatus({ roomId, status: 'idle', startedAt });
+        return;
+      }
+
+      if (outcome.kind === 'stopped') {
+        closeRunningSteps('done', finishedAt);
+        traceStatus = 'stopped';
+        steps.push({
+          id: 'notice_stopped',
+          kind: 'notice',
+          title: 'Stopped by user',
+          status: 'done',
+          startedAt: finishedAt,
+          finishedAt,
+          durationMs: 0,
+        });
+        publishedFinalIdle = true;
+        this.node.publishAgentStatus({ roomId, status: 'idle', startedAt, trace: currentTrace(finishedAt) });
+        if (!this.disposed) {
+          await this.safePostRoomNotice(
+            roomId,
+            `@${agentHandle} stopped by user.`,
+            request.chainId,
+            request.triggerMessage.hop + 1,
+          );
+        }
         return;
       }
 
@@ -461,56 +1046,84 @@ export class DshAgentWakeBridge {
       }
 
       if (outcome.kind === 'timed_out') {
-        const elapsedMs = Date.now() - startedAt;
+        closeRunningSteps('error', finishedAt);
+        traceStatus = 'error';
+        publishedFinalIdle = true;
+        this.node.publishAgentStatus({ roomId, status: 'idle', startedAt, trace: currentTrace(finishedAt) });
+        const elapsedMs = finishedAt - startedAt;
         const duration = formatTimeoutDuration(outcome.timeoutMs);
         this.ctx.logger.warn('TailAgent wake turn timed out', {
           roomId,
-          agent: request.targetAgent.handle,
+          agent: agentHandle,
           mode: outcome.mode,
           timeoutMs: outcome.timeoutMs,
           elapsedMs,
         });
         if (!this.disposed && !request.signal.aborted) {
           const notice = outcome.mode === 'idle'
-            ? `@${request.targetAgent.handle} timed out after ${duration} idle while processing — try narrowing the request.`
-            : `@${request.targetAgent.handle} timed out after ${duration} (max turn limit) while processing — try narrowing the request.`;
+            ? `@${agentHandle} timed out after ${duration} idle while processing — try narrowing the request.`
+            : `@${agentHandle} timed out after ${duration} (max turn limit) while processing — try narrowing the request.`;
           await this.safePostRoomNotice(roomId, notice, request.chainId, request.triggerMessage.hop + 1);
         }
         return;
       }
 
+      closeRunningSteps('error', finishedAt);
+      traceStatus = 'error';
+      publishedFinalIdle = true;
+      this.node.publishAgentStatus({ roomId, status: 'idle', startedAt, trace: currentTrace(finishedAt) });
       const shortError = truncateError(outcome.message);
       this.ctx.logger.warn('TailAgent wake turn failed', {
         roomId,
-        agent: request.targetAgent.handle,
+        agent: agentHandle,
         error: shortError,
       });
       if (!this.disposed && !request.signal.aborted) {
         await this.safePostRoomNotice(
           roomId,
-          `@${request.targetAgent.handle} failed while processing: ${shortError}`,
+          `@${agentHandle} failed while processing: ${shortError}`,
           request.chainId,
           request.triggerMessage.hop + 1,
         );
       }
     } catch (err) {
+      const finishedAt = Date.now();
+      closeRunningSteps('error', finishedAt);
+      traceStatus = 'error';
+      publishedFinalIdle = true;
+      this.node.publishAgentStatus({ roomId, status: 'idle', startedAt, trace: currentTrace(finishedAt) });
       const shortError = truncateError(err instanceof Error ? err.message : String(err));
       this.ctx.logger.warn('TailAgent wake handler threw unexpected error', {
         roomId,
-        agent: request.targetAgent.handle,
+        agent: agentHandle,
         error: shortError,
       });
       if (!this.disposed && !request.signal.aborted) {
         await this.safePostRoomNotice(
           roomId,
-          `@${request.targetAgent.handle} failed while processing: ${shortError}`,
+          `@${agentHandle} failed while processing: ${shortError}`,
           request.chainId,
           request.triggerMessage.hop + 1,
         );
       }
     } finally {
+      clearTraceTimer();
+      this.cancelPendingApprovalsForRoom(roomId);
+      if (registeredSessionId) {
+        const current = this.activeTurnsBySession.get(registeredSessionId);
+        if (current && current.done === donePromise) {
+          this.activeTurnsBySession.delete(registeredSessionId);
+        }
+      }
+      const roomCtrl = this.activeTurnsByRoom.get(roomId);
+      if (roomCtrl && roomCtrl.done === donePromise) {
+        this.activeTurnsByRoom.delete(roomId);
+      }
       this.roomStates.set(roomId, { kind: 'idle' });
-      this.node.publishAgentStatus({ roomId, status: 'idle', startedAt });
+      if (!publishedFinalIdle) {
+        this.node.publishAgentStatus({ roomId, status: 'idle', startedAt });
+      }
+      resolveDone();
     }
   }
 
@@ -582,7 +1195,8 @@ export class DshAgentWakeBridge {
         if (presets && resolvedPresetId) {
           await presets.mount(agentCtx, resolvedPresetId);
         }
-        agentCtx.get('tools')?.restrict({ deny: ['tailagent_room_send'] });
+        agentCtx.get('tools')?.restrict({ deny: ['tailagent_room_send', 'ask_user_question'] });
+        this.registerApprovalListener(agentCtx);
       };
 
       let handle: AgentHandle | undefined;
@@ -633,15 +1247,22 @@ export class DshAgentWakeBridge {
 
   async dispose(): Promise<void> {
     this.disposed = true;
-    for (const cancel of [...this.activeCancels.values()]) {
-      cancel();
+    for (const approval of [...this.pendingApprovals.values()]) {
+      this.settlePendingApproval(approval, 'cancelled');
     }
-    this.activeCancels.clear();
+    for (const ctrl of [...this.activeTurnsByRoom.values()]) {
+      ctrl.disposeCancel();
+    }
+    this.activeTurnsByRoom.clear();
+    this.activeTurnsBySession.clear();
     if (this.activeTurns.size > 0) {
       await Promise.race([
         Promise.allSettled([...this.activeTurns]),
         delay(this.cancelDrainTimeoutMs),
       ]);
+    }
+    for (const dispose of this.approvalDisposers.splice(0)) {
+      dispose();
     }
     const handles = [...this.handles.values()];
     this.handles.clear();

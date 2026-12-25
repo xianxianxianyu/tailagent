@@ -1,4 +1,9 @@
 import {
+  isAgentToolApprovalDecision,
+  isAgentTraceStatus,
+  isAgentTraceStepKind,
+  isAgentTraceStepStatus,
+  isApprovalId,
   isChainId,
   isChallengeId,
   isGuestAgentPolicy,
@@ -10,6 +15,12 @@ import {
   isRecord,
   isRoomId,
   isValidAgentHandle,
+  sanitizeAgentExecutionTrace,
+  type AgentExecutionTrace,
+  type AgentToolApprovalDecision,
+  type AgentToolApprovalPayload,
+  type AgentTraceStep,
+  type ApprovalId,
   type ChainId,
   type ChallengeId,
   type GuestAgentPolicy,
@@ -257,6 +268,98 @@ export function parseRoom(raw: unknown): Room | undefined {
   };
 }
 
+export function parseAgentExecutionTrace(raw: unknown): AgentExecutionTrace | undefined {
+  if (!isRecord(raw)) return undefined;
+  const status = raw.status;
+  const startedAt = readNumber(raw, 'startedAt');
+  const agentMemberId = raw.agentMemberId;
+  const agentHandle = readString(raw, 'agentHandle');
+  if (
+    !isAgentTraceStatus(status) ||
+    startedAt === undefined ||
+    !isMemberId(agentMemberId) ||
+    !agentHandle ||
+    !Array.isArray(raw.steps)
+  ) {
+    return undefined;
+  }
+  const finishedAt = raw.finishedAt !== undefined ? readNumber(raw, 'finishedAt') : undefined;
+  if (raw.finishedAt !== undefined && finishedAt === undefined) return undefined;
+  const agentDisplayName = raw.agentDisplayName !== undefined ? readString(raw, 'agentDisplayName') : undefined;
+  if (raw.agentDisplayName !== undefined && agentDisplayName === undefined) return undefined;
+
+  const steps: AgentTraceStep[] = [];
+  for (const item of raw.steps) {
+    if (!isRecord(item)) return undefined;
+    const id = readString(item, 'id');
+    const kind = item.kind;
+    const title = readString(item, 'title');
+    const stepStatus = item.status;
+    const stepStartedAt = readNumber(item, 'startedAt');
+    if (
+      !id ||
+      !isAgentTraceStepKind(kind) ||
+      !title ||
+      !isAgentTraceStepStatus(stepStatus) ||
+      stepStartedAt === undefined
+    ) {
+      return undefined;
+    }
+    const detail = item.detail !== undefined ? readString(item, 'detail') : undefined;
+    if (item.detail !== undefined && detail === undefined) return undefined;
+    const stepFinishedAt = item.finishedAt !== undefined ? readNumber(item, 'finishedAt') : undefined;
+    if (item.finishedAt !== undefined && stepFinishedAt === undefined) return undefined;
+    const durationMs = item.durationMs !== undefined ? readNumber(item, 'durationMs') : undefined;
+    if (item.durationMs !== undefined && durationMs === undefined) return undefined;
+
+    let approval: AgentToolApprovalPayload | undefined;
+    if (item.approval !== undefined) {
+      if (!isRecord(item.approval)) return undefined;
+      const approvalId = item.approval.approvalId;
+      const toolName = readString(item.approval, 'toolName');
+      if (!isApprovalId(approvalId) || !toolName) return undefined;
+      const command = item.approval.command !== undefined ? readString(item.approval, 'command') : undefined;
+      if (item.approval.command !== undefined && command === undefined) return undefined;
+      const reason = item.approval.reason !== undefined ? readString(item.approval, 'reason') : undefined;
+      if (item.approval.reason !== undefined && reason === undefined) return undefined;
+      const sandbox = item.approval.sandbox !== undefined ? readString(item.approval, 'sandbox') : undefined;
+      if (item.approval.sandbox !== undefined && sandbox === undefined) return undefined;
+      const canApprove = item.approval.canApprove;
+      if (canApprove !== undefined && typeof canApprove !== 'boolean') return undefined;
+      approval = {
+        approvalId,
+        toolName,
+        ...(command !== undefined ? { command } : {}),
+        ...(reason !== undefined ? { reason } : {}),
+        ...(sandbox !== undefined ? { sandbox } : {}),
+        ...(canApprove !== undefined ? { canApprove } : {}),
+      };
+    }
+
+    steps.push({
+      id,
+      kind,
+      title,
+      ...(detail !== undefined ? { detail } : {}),
+      status: stepStatus,
+      startedAt: stepStartedAt,
+      ...(stepFinishedAt !== undefined ? { finishedAt: stepFinishedAt } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(approval !== undefined ? { approval } : {}),
+    });
+  }
+
+  return sanitizeAgentExecutionTrace({
+    status,
+    startedAt,
+    ...(finishedAt !== undefined ? { finishedAt } : {}),
+    agentMemberId,
+    agentHandle,
+    ...(agentDisplayName !== undefined ? { agentDisplayName } : {}),
+    steps,
+  });
+}
+
 export function parseRoomMessage(raw: unknown): RoomMessage | undefined {
   if (!isRecord(raw)) return undefined;
   const roomId = raw.roomId;
@@ -298,6 +401,11 @@ export function parseRoomMessage(raw: unknown): RoomMessage | undefined {
   if (rawDevicePeerId !== undefined && !isPeerId(rawDevicePeerId)) return undefined;
   const rawDeviceName = raw.senderDeviceName;
   if (rawDeviceName !== undefined && typeof rawDeviceName !== 'string') return undefined;
+  let trace: AgentExecutionTrace | undefined;
+  if (raw.trace !== undefined) {
+    trace = parseAgentExecutionTrace(raw.trace);
+    if (!trace) return undefined;
+  }
   const mentions: MemberId[] = [];
   for (const m of raw.mentions) {
     if (!isMemberId(m)) return undefined;
@@ -319,6 +427,7 @@ export function parseRoomMessage(raw: unknown): RoomMessage | undefined {
     createdAt,
     ...(rawDevicePeerId !== undefined ? { senderDevicePeerId: rawDevicePeerId } : {}),
     ...(rawDeviceName !== undefined ? { senderDeviceName: rawDeviceName } : {}),
+    ...(trace !== undefined ? { trace } : {}),
   };
 }
 
@@ -548,7 +657,7 @@ export type WsPromotedHostPeer = {
   readonly endpoints: readonly string[];
 };
 
-export const LOCAL_WS_FEATURES = ['agent-status', 'room-notice'] as const;
+export const LOCAL_WS_FEATURES = ['agent-status', 'room-notice', 'agent-trace', 'agent-control'] as const;
 
 export const KNOWN_WS_FRAME_TYPES = new Set<string>([
   'auth.challenge',
@@ -565,6 +674,9 @@ export const KNOWN_WS_FRAME_TYPES = new Set<string>([
   'room.closed',
   'room.guest_promoted',
   'room.agent_status',
+  'room.agent_stop',
+  'room.agent_approval_decide',
+  'room.control_ack',
 ]);
 
 export type WsFrame =
@@ -606,6 +718,7 @@ export type WsFrame =
       readonly chainId?: ChainId;
       readonly hop?: number;
       readonly messageId: MessageId;
+      readonly trace?: AgentExecutionTrace;
     }
   | { readonly type: 'room.ack'; readonly requestId: string; readonly ok: true; readonly message: RoomMessage }
   | { readonly type: 'room.ack'; readonly requestId: string; readonly ok: false; readonly error: string }
@@ -620,6 +733,35 @@ export type WsFrame =
       readonly status: 'working' | 'idle';
       readonly startedAt: number;
       readonly phase?: string;
+      readonly trace?: AgentExecutionTrace;
+    }
+  | {
+      readonly type: 'room.agent_stop';
+      readonly requestId: string;
+      readonly roomId: RoomId;
+      readonly agentMemberId?: MemberId;
+    }
+  | {
+      readonly type: 'room.agent_approval_decide';
+      readonly requestId: string;
+      readonly roomId: RoomId;
+      readonly agentMemberId: MemberId;
+      readonly approvalId: ApprovalId;
+      readonly decision: AgentToolApprovalDecision;
+    }
+  | {
+      readonly type: 'room.control_ack';
+      readonly requestId: string;
+      readonly ok: true;
+      readonly status?: string;
+    }
+  | {
+      readonly type: 'room.control_ack';
+      readonly requestId: string;
+      readonly ok: false;
+      readonly code: string;
+      readonly statusCode: number;
+      readonly error: string;
     };
 
 export function parseWsFrame(raw: unknown): WsFrame | undefined {
@@ -727,6 +869,11 @@ export function parseWsFrame(raw: unknown): WsFrame | undefined {
       const hop = readNumber(raw, 'hop');
       if (rawChain !== undefined && !isChainId(rawChain)) return undefined;
       if (hop !== undefined && (!Number.isInteger(hop) || hop < 0)) return undefined;
+      let trace: AgentExecutionTrace | undefined;
+      if (raw.trace !== undefined) {
+        trace = parseAgentExecutionTrace(raw.trace);
+        if (!trace) return undefined;
+      }
       return {
         type: 'room.send',
         requestId,
@@ -736,6 +883,7 @@ export function parseWsFrame(raw: unknown): WsFrame | undefined {
         messageId,
         ...(rawChain !== undefined ? { chainId: rawChain } : {}),
         ...(hop !== undefined ? { hop } : {}),
+        ...(trace !== undefined ? { trace } : {}),
       };
     }
     case 'room.ack': {
@@ -811,6 +959,11 @@ export function parseWsFrame(raw: unknown): WsFrame | undefined {
         const trimmed = raw.phase.trim().slice(0, 80);
         if (trimmed) phase = trimmed;
       }
+      let trace: AgentExecutionTrace | undefined;
+      if (raw.trace !== undefined) {
+        trace = parseAgentExecutionTrace(raw.trace);
+        if (!trace) return undefined;
+      }
       return {
         type: 'room.agent_status',
         roomId,
@@ -819,6 +972,69 @@ export function parseWsFrame(raw: unknown): WsFrame | undefined {
         status,
         startedAt,
         ...(phase !== undefined ? { phase } : {}),
+        ...(trace !== undefined ? { trace } : {}),
+      };
+    }
+    case 'room.agent_stop': {
+      const requestId = readString(raw, 'requestId');
+      const roomId = raw.roomId;
+      const agentMemberId = raw.agentMemberId;
+      if (!requestId || !isRoomId(roomId)) return undefined;
+      if (agentMemberId !== undefined && !isMemberId(agentMemberId)) return undefined;
+      return {
+        type: 'room.agent_stop',
+        requestId,
+        roomId,
+        ...(agentMemberId !== undefined ? { agentMemberId } : {}),
+      };
+    }
+    case 'room.agent_approval_decide': {
+      const requestId = readString(raw, 'requestId');
+      const roomId = raw.roomId;
+      const agentMemberId = raw.agentMemberId;
+      const approvalId = raw.approvalId;
+      const decision = raw.decision;
+      if (
+        !requestId ||
+        !isRoomId(roomId) ||
+        !isMemberId(agentMemberId) ||
+        !isApprovalId(approvalId) ||
+        !isAgentToolApprovalDecision(decision)
+      ) {
+        return undefined;
+      }
+      return {
+        type: 'room.agent_approval_decide',
+        requestId,
+        roomId,
+        agentMemberId,
+        approvalId,
+        decision,
+      };
+    }
+    case 'room.control_ack': {
+      const requestId = readString(raw, 'requestId');
+      if (!requestId || typeof raw.ok !== 'boolean') return undefined;
+      if (raw.ok) {
+        const status = raw.status !== undefined ? readString(raw, 'status') : undefined;
+        if (raw.status !== undefined && status === undefined) return undefined;
+        return {
+          type: 'room.control_ack',
+          requestId,
+          ok: true,
+          ...(status !== undefined ? { status } : {}),
+        };
+      }
+      const code = readString(raw, 'code') ?? 'CONTROL_REJECTED';
+      const statusCode = readNumber(raw, 'statusCode') ?? 403;
+      const error = readString(raw, 'error') ?? 'control request rejected';
+      return {
+        type: 'room.control_ack',
+        requestId,
+        ok: false,
+        code,
+        statusCode: Math.floor(statusCode),
+        error,
       };
     }
     default:

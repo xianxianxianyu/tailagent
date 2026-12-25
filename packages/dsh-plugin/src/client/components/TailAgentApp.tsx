@@ -3,7 +3,7 @@ import { IconInfoOutlineRegular, IconWarningOutlineRegular, Toast } from '@deeps
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client';
 import type { SnapshotSelectorHook } from '@deepseek-ai/dsh-client-store';
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client';
-import type { GuestAgentPolicy } from '../../shared/api.ts';
+import type { AgentToolApprovalDecision, GuestAgentPolicy } from '../../shared/api.ts';
 import type { TailAgentClientState, TailAgentClientStore } from '../store.ts';
 import type { TailAgentLocaleKey } from '../locales.ts';
 import { formatTemplate, resolveActiveRoom } from '../utils.ts';
@@ -282,6 +282,33 @@ export function TailAgentApp({
     }
   }, [store, t]);
 
+  const handleStopAgentTurn = useCallback(async (roomId: string, agentMemberId: string, agentHandle: string) => {
+    try {
+      const res = await store.stopAgentTurn(roomId, agentMemberId);
+      if (res.stopped) {
+        store.showToast(formatTemplate(t('toast.agentStopped'), { handle: agentHandle }), 'info');
+      }
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+      throw err;
+    }
+  }, [store, t]);
+
+  const handleDecideToolApproval = useCallback(async (
+    roomId: string,
+    agentMemberId: string,
+    approvalId: string,
+    decision: AgentToolApprovalDecision,
+  ) => {
+    try {
+      await store.decideAgentToolApproval({ roomId, agentMemberId, approvalId, decision });
+      store.showToast(decision === 'allow' ? t('toast.toolAllowed') : t('toast.toolDenied'), decision === 'allow' ? 'success' : 'info');
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+      throw err;
+    }
+  }, [store, t]);
+
   const showDrawer = Boolean(activeRoom && state.memberDrawerOpen);
 
   return (
@@ -343,6 +370,8 @@ export function TailAgentApp({
         onDenyAgentWake={handleDenyAgentWake}
         onCopied={() => store.showToast(t('toast.copied'), 'success')}
         onSendMessage={handleSendMessage}
+        onStopAgentTurn={handleStopAgentTurn}
+        onDecideToolApproval={handleDecideToolApproval}
       />
 
       {activeRoom && (

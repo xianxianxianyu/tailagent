@@ -41,6 +41,9 @@ import {
   parseLanJoinInput,
   sanitizePublicAlias,
   TailAgentError,
+  type AgentControlHandler,
+  type AgentExecutionTrace,
+  type AgentToolApprovalDecision,
   type AgentWakeApprovalRecord,
   type AgentWakeHandler,
   type AgentWorkingStatus,
@@ -53,6 +56,7 @@ import {
   type KnockId,
   type Logger,
   type MatchedPeer,
+  type MemberId,
   type PairingCodeRecord,
   type PeerId,
   type PendingMatchRequest,
@@ -637,6 +641,10 @@ export class TailAgentNode {
 
   setAgentWakeHandler(handler: AgentWakeHandler | null): void {
     this.router.setWakeHandler(handler);
+  }
+
+  setAgentControlHandler(handler: AgentControlHandler | null): void {
+    this.rooms.setAgentControlHandler(handler);
   }
 
   async start(): Promise<void> {
@@ -1532,6 +1540,7 @@ export class TailAgentNode {
     readonly content: string;
     readonly chainId: ChainId;
     readonly hop: number;
+    readonly trace?: AgentExecutionTrace;
   }): Promise<RoomMessage> {
     return this.rooms.sendAgentMessage(input);
   }
@@ -1550,8 +1559,25 @@ export class TailAgentNode {
     readonly status: AgentWorkingStatus;
     readonly startedAt?: number;
     readonly phase?: string;
+    readonly trace?: AgentExecutionTrace;
   }): void {
     this.rooms.publishLocalAgentStatus(input);
+  }
+
+  stopAgentTurn(input: {
+    readonly roomId: RoomId;
+    readonly agentMemberId?: MemberId;
+  }): Promise<{ readonly stopped: boolean }> {
+    return this.rooms.stopAgentTurn(input);
+  }
+
+  decideAgentToolApproval(input: {
+    readonly roomId: RoomId;
+    readonly agentMemberId?: MemberId;
+    readonly approvalId: ApprovalId;
+    readonly decision: AgentToolApprovalDecision;
+  }): Promise<{ readonly resolved: boolean; readonly decision: AgentToolApprovalDecision }> {
+    return this.rooms.decideAgentToolApproval(input);
   }
 
   async refreshDiscovery(): Promise<DiscoveredPeer[]> {

@@ -482,7 +482,11 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
     assert.equal(mockBLogs1.length, 1, 'Node B agent must wake exactly once');
     const toolsB = mockBLogs1[0].toolNames ?? [];
     assert.equal(toolsB.includes('tailagent_room_send'), false, `Wake session must hide tailagent_room_send; got: ${toolsB.join(', ')}`);
+    assert.equal(toolsB.includes('ask_user_question'), false, `Wake session must hide ask_user_question; got: ${toolsB.join(', ')}`);
     assert.equal(toolsB.includes('tailagent_room_read'), true, `Wake session must keep tailagent_room_read; got: ${toolsB.join(', ')}`);
+    assert.ok(nodeBReply.trace, 'Completed agent reply must persist compact CoT trace');
+    assert.ok(Array.isArray(nodeBReply.trace.steps) && nodeBReply.trace.steps.length >= 1);
+    assert.equal(nodeBReply.trace.status, 'completed');
     assert.equal(
       toolsB.includes('bash') || toolsB.includes('pwsh'),
       true,
@@ -509,7 +513,95 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
       assert.match(projRaw, /"agentPreset":\{"ver":\d+,"seq":\d+,"val":"standard"\}/, 'Session projcache must record agentPreset=standard');
     }
 
-    // 8b. Self-@mention in agent reply must NOT re-wake Node B and must record mentions: [].
+    // 8b. Multi-step tool trace persistence check.
+    await nodeA.rpc('sendMessage', { roomId, content: '@node-b tool-trace-test' });
+    await waitFor(async () => {
+      const msgsA = await nodeA.rpc('roomMessages', { roomId });
+      return msgsA.json.data.some(
+        (m) => m.senderKind === 'agent' && m.senderHandle === 'node-b' && m.content.includes('tool-trace verified'),
+      );
+    }, 'Node B tool-trace-test reply replicated to Node A', 10_000);
+    const toolTraceReply = (await nodeA.rpc('roomMessages', { roomId })).json.data.find(
+      (m) => m.senderKind === 'agent' && m.content.includes('tool-trace verified'),
+    );
+    assert.ok(toolTraceReply.trace);
+    assert.ok(toolTraceReply.trace.steps.some((s) => s.kind === 'tool' && s.title === 'tailagent_room_read'), 'Persisted trace must include tailagent_room_read tool step');
+
+    // 8c. Real dsh ApprovalService bridge: non-same-account LAN peer MUST get 403; host owner Allow/Deny resolves cleanly.
+    const findWaitingApprovalOn = async (nodeClient) => {
+      const state = (await nodeClient.rpc('state')).json.data;
+      const status = state.agentStatuses.find((s) => s.roomId === roomId && s.agentHandle === 'node-b');
+      const step = status?.trace?.steps?.find((st) => st.kind === 'approval' && st.status === 'waiting' && st.approval);
+      return step ? { agentMemberId: status.agentMemberId, approval: step.approval } : null;
+    };
+
+    await nodeA.rpc('sendMessage', { roomId, content: '@node-b approval-allow-test' });
+    let pendingAllow = null;
+    await waitFor(async () => {
+      pendingAllow = await findWaitingApprovalOn(nodeB);
+      return Boolean(pendingAllow);
+    }, 'Node B entered awaiting_approval via real dsh ApprovalService', 10_000);
+    assert.equal(pendingAllow.approval.toolName, 'e2e_escalated_action');
+    assert.equal(pendingAllow.approval.sandbox, 'danger-full-access');
+    assert.equal(pendingAllow.approval.canApprove, true);
+
+    // Non-same-account LAN peer (Node A) MUST be rejected with 403!
+    const forbiddenApprove = await nodeA.rpc('decideAgentToolApproval', {
+      roomId,
+      agentMemberId: pendingAllow.agentMemberId,
+      approvalId: pendingAllow.approval.approvalId,
+      decision: 'allow',
+    });
+    assert.equal(forbiddenApprove.status, 403, `Non-same-account peer must receive 403, got ${forbiddenApprove.status}: ${forbiddenApprove.text}`);
+
+    // Host node owner (Node B) clicks Allow -> resolves real dsh approval and completes turn!
+    const hostAllow = await nodeB.rpc('decideAgentToolApproval', {
+      roomId,
+      agentMemberId: pendingAllow.agentMemberId,
+      approvalId: pendingAllow.approval.approvalId,
+      decision: 'allow',
+    });
+    assert.equal(hostAllow.status, 200);
+    await waitFor(async () => {
+      const msgsA = await nodeA.rpc('roomMessages', { roomId });
+      return msgsA.json.data.some((m) => m.senderKind === 'agent' && m.content.includes('Cleanup completed after owner approval'));
+    }, 'Node B completed turn after real dsh approval allow', 10_000);
+
+    // Deny flow on real dsh ApprovalService!
+    await nodeA.rpc('sendMessage', { roomId, content: '@node-b approval-deny-test' });
+    let pendingDeny = null;
+    await waitFor(async () => {
+      pendingDeny = await findWaitingApprovalOn(nodeB);
+      return Boolean(pendingDeny);
+    }, 'Node B entered second awaiting_approval', 10_000);
+    const hostDeny = await nodeB.rpc('decideAgentToolApproval', {
+      roomId,
+      agentMemberId: pendingDeny.agentMemberId,
+      approvalId: pendingDeny.approval.approvalId,
+      decision: 'deny',
+    });
+    assert.equal(hostDeny.status, 200);
+    await waitFor(async () => {
+      const msgsA = await nodeA.rpc('roomMessages', { roomId });
+      return msgsA.json.data.some((m) => m.senderKind === 'agent' && m.content.includes('Cleanup cancelled after approval was denied'));
+    }, 'Node B completed turn after real dsh approval deny', 10_000);
+
+    // 8d. Explicit manual stop over Peer WS cancels cleanly via Cancel-then-Drain and emits non-error notice!
+    await nodeA.rpc('sendMessage', { roomId, content: '@node-b manual-stop-test' });
+    await waitFor(async () => {
+      const s = (await nodeA.rpc('state')).json.data;
+      return s.agentStatuses.some((st) => st.roomId === roomId && st.agentHandle === 'node-b' && st.status === 'working');
+    }, 'Node B manual-stop-test is actively working', 10_000);
+    const stopRes = await nodeA.rpc('stopAgentTurn', { roomId });
+    assert.equal(stopRes.status, 200);
+    assert.equal(stopRes.json.data.stopped, true);
+    await waitFor(async () => {
+      const msgsA = await nodeA.rpc('roomMessages', { roomId });
+      return msgsA.json.data.some((m) => m.senderKind === 'system' && m.content.includes('@node-b stopped by user.'));
+    }, 'Stopped by user notice replicated to Node A', 10_000);
+
+    const mockCountBeforeSelfMention = readJsonLines(mockLogB).length;
+    // 8e. Self-@mention in agent reply must NOT re-wake Node B and must record mentions: [].
     await nodeA.rpc('sendMessage', { roomId, content: '@node-b self-mention-test' });
     await waitFor(async () => {
       const msgsA = await nodeA.rpc('roomMessages', { roomId });
@@ -518,7 +610,7 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
       );
     }, 'Node B self-mention-test reply replicated to Node A', 10_000);
     await new Promise((r) => setTimeout(r, 300));
-    assert.equal(readJsonLines(mockLogB).length, 2, 'Self-@node-b in agent reply must NOT trigger another turn');
+    assert.equal(readJsonLines(mockLogB).length, mockCountBeforeSelfMention + 1, 'Self-@node-b in agent reply must NOT trigger another turn');
     const selfMentionReply = (await nodeA.rpc('roomMessages', { roomId })).json.data.find(
       (m) => m.senderKind === 'agent' && m.senderHandle === 'node-b' && m.content.includes('self mention check'),
     );
@@ -669,6 +761,21 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
       'all E2E ports closed after teardown',
       5000,
     );
+  } catch (err) {
+    if (nodeA) console.error('=== nodeA logs ===\n' + nodeA.logs.join(''));
+    if (nodeB) console.error('=== nodeB logs ===\n' + nodeB.logs.join(''));
+    console.error('=== mockLogB ===\n' + (existsSync(mockLogB) ? readFileSync(mockLogB, 'utf8') : '(missing)'));
+    try {
+      if (nodeA) {
+        const sA = await nodeA.rpc('state');
+        console.error('=== nodeA state ===\n' + JSON.stringify({ agentStatuses: sA.json?.data?.agentStatuses, rooms: sA.json?.data?.rooms?.map((r) => ({ id: r.roomId, nextSeq: r.nextSeq })) }, null, 2));
+        for (const r of sA.json?.data?.rooms ?? []) {
+          const m = await nodeA.rpc('roomMessages', { roomId: r.roomId });
+          console.error(`=== room ${r.roomId} msgs ===\n` + JSON.stringify(m.json?.data, null, 2));
+        }
+      }
+    } catch {}
+    throw err;
   } finally {
     sseAbort?.abort();
     await Promise.allSettled([nodeA?.stop(), nodeB?.stop()]);

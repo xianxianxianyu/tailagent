@@ -21,7 +21,9 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives/client';
 import {
   extractMentionHandles,
+  type AgentExecutionTrace,
   type AgentStatusEvent,
+  type AgentToolApprovalDecision,
   type AgentWakeApprovalRecord,
   type GuestAgentPolicy,
   type Room,
@@ -46,6 +48,7 @@ import {
   resolveMessageMember,
   shouldGroupMessage,
 } from '../utils.ts';
+import { ChainOfThoughtCard } from './ChainOfThoughtCard.tsx';
 import { MessageBody } from './MessageBody.tsx';
 
 interface ChatPaneProps {
@@ -70,6 +73,13 @@ interface ChatPaneProps {
   readonly onDenyAgentWake: (approvalId: string) => Promise<void>;
   readonly onCopied: () => void;
   readonly onSendMessage: (roomId: string, content: string) => Promise<void>;
+  readonly onStopAgentTurn: (roomId: string, agentMemberId: string, agentHandle: string) => Promise<void>;
+  readonly onDecideToolApproval: (
+    roomId: string,
+    agentMemberId: string,
+    approvalId: string,
+    decision: AgentToolApprovalDecision,
+  ) => Promise<void>;
 }
 
 const POLICY_CYCLE: readonly GuestAgentPolicy[] = ['h2h_only', 'approve_on_mention', 'open_a2a'];
@@ -112,6 +122,8 @@ export function ChatPane({
   onDenyAgentWake,
   onCopied,
   onSendMessage,
+  onStopAgentTurn,
+  onDecideToolApproval,
 }: ChatPaneProps) {
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
@@ -141,7 +153,19 @@ export function ChatPane({
     [t],
   );
 
-  // Auto-scroll on room switch and on new messages when user is near bottom.
+  const liveTraceFingerprint = useMemo(
+    () =>
+      workingAgents
+        .map((a) => {
+          const steps = a.trace?.steps ?? [];
+          const last = steps.at(-1);
+          return `${a.agentMemberId}:${a.trace?.status ?? a.status}:${steps.length}:${last?.id ?? ''}:${last?.status ?? ''}:${last?.detail?.length ?? 0}`;
+        })
+        .join('|'),
+    [workingAgents],
+  );
+
+  // Auto-scroll on room switch, new messages, and live CoT trace updates when user is near bottom.
   useEffect(() => {
     const el = feedRef.current;
     if (!el) return;
@@ -156,7 +180,7 @@ export function ChatPane({
     if (stickBottomRef.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [room?.roomId, messages.length]);
+  }, [room?.roomId, messages.length, liveTraceFingerprint]);
 
   const handleFeedScroll = useCallback(() => {
     const el = feedRef.current;
@@ -267,6 +291,19 @@ export function ChatPane({
   const maxHops = room?.maxHops ?? 6;
   const isOwner = Boolean(room && snapshot && room.ownerPeerId === snapshot.self.peerId);
   const isClosed = Boolean(room && room.closedAt !== null);
+  const isSelfGuestInRoom = Boolean(
+    room && snapshot && room.members.some((m) => m.peerId === snapshot.self.peerId && m.isGuest),
+  );
+  const isSameAccountWithAgent = useCallback(
+    (agentPeerId: string): boolean => {
+      if (!snapshot) return false;
+      if (agentPeerId === snapshot.self.peerId) return true;
+      if (isSelfGuestInRoom) return false;
+      const peer = snapshot.peers.find((p) => p.peerId === agentPeerId);
+      return Boolean(peer && peer.sameAccount);
+    },
+    [snapshot, isSelfGuestInRoom],
+  );
 
   const roomInvites: readonly RoomInviteRecord[] = useMemo(
     () => (room && snapshot?.roomInvites ? snapshot.roomInvites.filter((inv) => inv.roomId === room.roomId) : []),
@@ -575,100 +612,171 @@ export function ChatPane({
 
       <div className="ta-feed-wrap">
         <div className="ta-feed" ref={feedRef} onScroll={handleFeedScroll} data-testid="ta-message-feed">
-          {loadingMessages && messages.length === 0 ? (
+          {loadingMessages && messages.length === 0 && workingAgents.length === 0 ? (
             <div className="ta-empty-room"><p>{t('common.loading')}</p></div>
-          ) : messages.length === 0 ? (
+          ) : messages.length === 0 && workingAgents.length === 0 ? (
             <div className="ta-empty-room">
               <h3>#{room.name}</h3>
               <p>{t('room.empty')}</p>
             </div>
           ) : (
-            messages.map((msg, idx) => {
-              if (msg.senderKind === 'system') {
-                const lower = msg.content.toLowerCase();
-                const isWarnNotice =
-                  lower.includes('circuit breaker') ||
-                  lower.includes('timed out') ||
-                  lower.includes('failed while processing');
+            <>
+              {messages.map((msg, idx) => {
+                if (msg.senderKind === 'system') {
+                  const lower = msg.content.toLowerCase();
+                  const isWarnNotice =
+                    lower.includes('circuit breaker') ||
+                    lower.includes('timed out') ||
+                    lower.includes('failed while processing');
+                  return (
+                    <div key={msg.messageId} className="ta-system-row">
+                      <span className="ta-system-line" />
+                      <span className={`ta-system-pill${isWarnNotice ? ' ta-warn' : ''}`}>
+                        {isWarnNotice && <IconWarningOutlineRegular size={13} />}
+                        <span>{msg.content}</span>
+                      </span>
+                      <span className="ta-system-line" />
+                    </div>
+                  );
+                }
+
+                const prev = messages[idx - 1];
+                const grouped = shouldGroupMessage(prev, msg, room);
+                const member = resolveMessageMember(msg, room);
+                const effectiveMemberId = member?.memberId ?? msg.senderMemberId;
+                const effectiveHandle = member?.handle ?? msg.senderHandle;
+                const displayName = memberDisplayName(member, msg.senderHandle);
+                const devicePeerId = msg.senderDevicePeerId ?? msg.senderPeerId;
+                const peerInfo = peerBadgeInfo(devicePeerId, snapshot);
+                const deviceName = msg.senderDeviceName || peerInfo.machine;
+                const isAgent = msg.senderKind === 'agent';
+                const isMultiDeviceHuman = !isAgent && Boolean(member && (member.devicePeerIds?.length ?? 0) > 1);
+                const isH2hZeroToken = msg.senderKind === 'human' && msg.mentions.length === 0;
+
                 return (
-                  <div key={msg.messageId} className="ta-system-row">
-                    <span className="ta-system-line" />
-                    <span className={`ta-system-pill${isWarnNotice ? ' ta-warn' : ''}`}>
-                      {isWarnNotice && <IconWarningOutlineRegular size={13} />}
-                      <span>{msg.content}</span>
-                    </span>
-                    <span className="ta-system-line" />
-                  </div>
+                  <article
+                    key={msg.messageId}
+                    data-testid={`ta-msg-${msg.seq}`}
+                    className={`ta-msg-row${grouped ? '' : ' ta-group-start'}${isAgent ? ' ta-kind-agent' : ''}`}
+                  >
+                    <div className="ta-msg-gutter">
+                      {grouped ? (
+                        <span className="ta-hover-time">{formatGutterTime(msg.createdAt)}</span>
+                      ) : (
+                        <div
+                          className={`ta-avatar${isAgent ? ' ta-agent' : ''}`}
+                          style={{ background: avatarBackground(effectiveMemberId) }}
+                          aria-hidden="true"
+                        >
+                          {avatarInitials(displayName)}
+                        </div>
+                      )}
+                    </div>
+                    <div className="ta-msg-content">
+                      {!grouped && (
+                        <div className="ta-msg-head">
+                          <span className="ta-msg-author">{displayName}</span>
+                          <Tag tone={isAgent ? 'info' : 'neutral'}>
+                            {isAgent ? t('msg.agent') : t('msg.human')}
+                          </Tag>
+                          {member?.isGuest && <Tag tone="warning">{t('msg.guest')}</Tag>}
+                          <span className="ta-msg-handle">@{effectiveHandle}</span>
+                          <span className={isMultiDeviceHuman ? 'ta-msg-via' : 'ta-msg-machine'}>
+                            {isMultiDeviceHuman
+                              ? formatTemplate(t('msg.viaDevice'), { device: deviceName })
+                              : deviceName}
+                          </span>
+                          <span className="ta-msg-time">{formatShortTime(msg.createdAt)}</span>
+                          {isH2hZeroToken && (
+                            <span className="ta-msg-token-chip">{t('msg.zeroTokens')}</span>
+                          )}
+                          {isAgent && (
+                            <Tag tone={msg.hop >= msg.maxHops ? 'danger' : 'success'}>
+                              {formatTemplate(t('msg.hopBadge'), { hop: msg.hop, max: msg.maxHops })}
+                            </Tag>
+                          )}
+                        </div>
+                      )}
+                      {isAgent && msg.trace && msg.trace.steps.length > 0 && (
+                        <ChainOfThoughtCard
+                          mode="completed"
+                          trace={msg.trace}
+                          testIdPrefix={`ta-cot-completed-${msg.seq}`}
+                          t={t}
+                        />
+                      )}
+                      <MessageBody
+                        content={msg.content}
+                        members={room.members}
+                        markdownLabels={markdownLabels}
+                        onMentionClick={insertMentionToken}
+                      />
+                    </div>
+                  </article>
                 );
-              }
+              })}
 
-              const prev = messages[idx - 1];
-              const grouped = shouldGroupMessage(prev, msg, room);
-              const member = resolveMessageMember(msg, room);
-              const effectiveMemberId = member?.memberId ?? msg.senderMemberId;
-              const effectiveHandle = member?.handle ?? msg.senderHandle;
-              const displayName = memberDisplayName(member, msg.senderHandle);
-              const devicePeerId = msg.senderDevicePeerId ?? msg.senderPeerId;
-              const peerInfo = peerBadgeInfo(devicePeerId, snapshot);
-              const deviceName = msg.senderDeviceName || peerInfo.machine;
-              const isAgent = msg.senderKind === 'agent';
-              const isMultiDeviceHuman = !isAgent && Boolean(member && (member.devicePeerIds?.length ?? 0) > 1);
-              const isH2hZeroToken = msg.senderKind === 'human' && msg.mentions.length === 0;
-
-              return (
-                <article
-                  key={msg.messageId}
-                  data-testid={`ta-msg-${msg.seq}`}
-                  className={`ta-msg-row${grouped ? '' : ' ta-group-start'}${isAgent ? ' ta-kind-agent' : ''}`}
-                >
-                  <div className="ta-msg-gutter">
-                    {grouped ? (
-                      <span className="ta-hover-time">{formatGutterTime(msg.createdAt)}</span>
-                    ) : (
+              {workingAgents.map((status) => {
+                const member = room.members.find((m) => m.memberId === status.agentMemberId);
+                const displayName = memberDisplayName(member, status.agentHandle);
+                const peerInfo = peerBadgeInfo(status.peerId, snapshot);
+                const canStop = !isClosed && !isSelfGuestInRoom && (isOwner || isSameAccountWithAgent(status.peerId));
+                const canApprove = !isClosed && !isSelfGuestInRoom && isSameAccountWithAgent(status.peerId);
+                const liveTrace: AgentExecutionTrace = status.trace ?? {
+                  status: 'running',
+                  startedAt: status.startedAt,
+                  agentMemberId: status.agentMemberId,
+                  agentHandle: status.agentHandle,
+                  agentDisplayName: displayName,
+                  steps: [
+                    {
+                      id: 'fallback_running',
+                      kind: status.phase && status.phase !== 'thinking' ? 'tool' : 'thinking',
+                      title: status.phase && status.phase !== 'thinking' ? status.phase : 'Thinking',
+                      status: 'running',
+                      startedAt: status.startedAt,
+                    },
+                  ],
+                };
+                return (
+                  <article
+                    key={`live-cot-${status.agentMemberId}`}
+                    className="ta-msg-row ta-group-start ta-kind-agent ta-live-cot-row"
+                    data-testid={`ta-live-cot-${status.agentHandle}`}
+                  >
+                    <div className="ta-msg-gutter">
                       <div
-                        className={`ta-avatar${isAgent ? ' ta-agent' : ''}`}
-                        style={{ background: avatarBackground(effectiveMemberId) }}
+                        className="ta-avatar ta-agent"
+                        style={{ background: avatarBackground(status.agentMemberId) }}
                         aria-hidden="true"
                       >
                         {avatarInitials(displayName)}
                       </div>
-                    )}
-                  </div>
-                  <div className="ta-msg-content">
-                    {!grouped && (
+                    </div>
+                    <div className="ta-msg-content">
                       <div className="ta-msg-head">
                         <span className="ta-msg-author">{displayName}</span>
-                        <Tag tone={isAgent ? 'info' : 'neutral'}>
-                          {isAgent ? t('msg.agent') : t('msg.human')}
-                        </Tag>
-                        {member?.isGuest && <Tag tone="warning">{t('msg.guest')}</Tag>}
-                        <span className="ta-msg-handle">@{effectiveHandle}</span>
-                        <span className={isMultiDeviceHuman ? 'ta-msg-via' : 'ta-msg-machine'}>
-                          {isMultiDeviceHuman
-                            ? formatTemplate(t('msg.viaDevice'), { device: deviceName })
-                            : deviceName}
-                        </span>
-                        <span className="ta-msg-time">{formatShortTime(msg.createdAt)}</span>
-                        {isH2hZeroToken && (
-                          <span className="ta-msg-token-chip">{t('msg.zeroTokens')}</span>
-                        )}
-                        {isAgent && (
-                          <Tag tone={msg.hop >= msg.maxHops ? 'danger' : 'success'}>
-                            {formatTemplate(t('msg.hopBadge'), { hop: msg.hop, max: msg.maxHops })}
-                          </Tag>
-                        )}
+                        <Tag tone="info">{t('msg.agent')}</Tag>
+                        <span className="ta-msg-handle">@{status.agentHandle}</span>
+                        <span className="ta-msg-machine">{peerInfo.machine}</span>
                       </div>
-                    )}
-                    <MessageBody
-                      content={msg.content}
-                      members={room.members}
-                      markdownLabels={markdownLabels}
-                      onMentionClick={insertMentionToken}
-                    />
-                  </div>
-                </article>
-              );
-            })
+                      <ChainOfThoughtCard
+                        mode="live"
+                        trace={liveTrace}
+                        canStop={canStop}
+                        canApprove={canApprove}
+                        testIdPrefix="ta-cot-live-card"
+                        t={t}
+                        onStop={() => onStopAgentTurn(room.roomId, status.agentMemberId, status.agentHandle)}
+                        onDecideApproval={(approvalId, decision) =>
+                          onDecideToolApproval(room.roomId, status.agentMemberId, approvalId, decision)
+                        }
+                      />
+                    </div>
+                  </article>
+                );
+              })}
+            </>
           )}
         </div>
 
@@ -682,35 +790,6 @@ export function ChatPane({
       </div>
 
       <div className="ta-composer-wrap">
-        {workingAgents.length > 0 && (
-          <div
-            className="ta-working-bar"
-            data-testid="ta-agent-working-indicator"
-            role="status"
-            aria-live="polite"
-          >
-            <span className="ta-working-dots" aria-hidden="true">
-              <span className="ta-working-dot" />
-              <span className="ta-working-dot" />
-              <span className="ta-working-dot" />
-            </span>
-            <span className="ta-working-text">
-              {workingAgents.length === 1
-                ? (workingAgents[0]!.phase
-                    ? formatTemplate(t('composer.agentWorkingOnePhase'), {
-                        handle: workingAgents[0]!.agentHandle,
-                        phase: workingAgents[0]!.phase,
-                      })
-                    : formatTemplate(t('composer.agentWorkingOne'), {
-                        handle: workingAgents[0]!.agentHandle,
-                      }))
-                : formatTemplate(t('composer.agentWorkingMany'), {
-                    handles: workingAgents.map((a) => `@${a.agentHandle}`).join(', '),
-                  })}
-            </span>
-          </div>
-        )}
-
         {mentionOptions.flat.length > 0 && (
           <div className="ta-mention-menu" role="listbox" data-testid="ta-mention-menu">
             {mentionOptions.agents.length > 0 && (

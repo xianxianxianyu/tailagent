@@ -508,7 +508,7 @@ test('v0.3.1 Bug 2B regression: turn-scoped state machine + cancel-then-drain ig
     assert.deepEqual(fake.resolveCalls, ['standard']);
     assert.deepEqual(fake.mountCalls, ['standard']);
     assert.equal(fake.createCalls[0].meta.agentPreset, 'standard');
-    assert.deepEqual(fake.restrictedHistory, [{ deny: ['tailagent_room_send'] }]);
+    assert.deepEqual(fake.restrictedHistory, [{ deny: ['tailagent_room_send', 'ask_user_question'] }]);
 
     const trigger2 = await node.sendHumanMessage(room.roomId, '@alpha second');
     await bridge.handleWake({
@@ -597,7 +597,7 @@ test('v0.3.1 resume applies coding preset + deny restriction, and falls back to 
     assert.equal(fake.resumeCalls[0].resumeSessionId, `tailagent-${room.roomId}`);
     assert.equal(fake.createCalls.length, 0);
     assert.deepEqual(fake.mountCalls, ['standard']);
-    assert.deepEqual(fake.restrictedHistory, [{ deny: ['tailagent_room_send'] }]);
+    assert.deepEqual(fake.restrictedHistory, [{ deny: ['tailagent_room_send', 'ask_user_question'] }]);
     const reply = node.getRoomMessages(room.roomId).find((m) => m.senderKind === 'agent');
     assert.equal(reply.content, 'Resumed with standard preset.');
     await bridge.dispose();

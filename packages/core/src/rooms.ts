@@ -15,13 +15,18 @@ import {
   isTaggedTailscaleLogin,
   memberHasDevice,
   noopLogger,
+  normalizeTailscaleLogin,
   parseApprovalId,
   parseChainId,
   parseMemberId,
   parseMessageId,
   parseRoomId,
+  sanitizeAgentExecutionTrace,
   TailAgentError,
+  type AgentControlHandler,
+  type AgentExecutionTrace,
   type AgentStatusEvent,
+  type AgentToolApprovalDecision,
   type AgentWakeApprovalRecord,
   type AgentWorkingStatus,
   type ApprovalId,
@@ -169,7 +174,18 @@ export interface RoomEventCallbacks {
   readonly onGuestPromotedByHost?: (roomId: RoomId, hostPeer: WsPromotedHostPeer) => void;
 }
 
-const STALE_AGENT_STATUS_MS = 6 * 60_000;
+const STALE_AGENT_STATUS_MS = 60 * 60_000;
+
+interface StoredAgentStatus {
+  readonly event: AgentStatusEvent;
+  readonly updatedAt: number;
+}
+
+interface PendingControlAck {
+  readonly resolve: (value: { readonly status?: string }) => void;
+  readonly reject: (err: TailAgentError) => void;
+  readonly timer: NodeJS.Timeout;
+}
 
 function agentStatusKey(roomId: RoomId, agentMemberId: MemberId): string {
   return `${roomId}:${agentMemberId}`;
@@ -186,11 +202,13 @@ export class RoomEngine {
   private readonly callbacks: RoomEventCallbacks;
   private readonly resolvePeerTailscaleLogin: (peerId: PeerId) => string | null;
   private readonly resolvePeerDisplayName: (peerId: PeerId) => string;
+  private agentControlHandler: AgentControlHandler | null = null;
   private readonly pendingAcks = new Map<
     string,
     { resolve: (msg: RoomMessage) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
   >();
-  private readonly agentStatuses = new Map<string, AgentStatusEvent>();
+  private readonly pendingControlAcks = new Map<string, PendingControlAck>();
+  private readonly agentStatuses = new Map<string, StoredAgentStatus>();
 
   constructor(options: {
     readonly identity: LocalIdentity;
@@ -216,24 +234,46 @@ export class RoomEngine {
     this.now = options.now ?? Date.now;
   }
 
+  setAgentControlHandler(handler: AgentControlHandler | null): void {
+    this.agentControlHandler = handler;
+  }
+
   stop(): void {
     for (const [id, pending] of this.pendingAcks) {
       clearTimeout(pending.timer);
       pending.reject(new TailAgentError('SHUTDOWN', 'Node shutting down', 503));
       this.pendingAcks.delete(id);
     }
+    for (const [id, pending] of this.pendingControlAcks) {
+      clearTimeout(pending.timer);
+      pending.reject(new TailAgentError('SHUTDOWN', 'Node shutting down', 503));
+      this.pendingControlAcks.delete(id);
+    }
     this.agentStatuses.clear();
+  }
+
+  isSameAccountPeer(peerId: PeerId): boolean {
+    if (peerId === this.identity.peerId) return true;
+    const peer = this.storage.getPeer(peerId);
+    if (!peer || !peer.sameAccount) return false;
+    if (this.storage.findTombstone(peer.peerId, peer.tailscaleNodeId)) return false;
+    const remoteLogin = normalizeTailscaleLogin(peer.tailscaleLogin ?? this.resolvePeerTailscaleLogin(peerId));
+    if (remoteLogin && isTaggedTailscaleLogin(remoteLogin)) return false;
+    const localLogin = normalizeTailscaleLogin(this.resolvePeerTailscaleLogin(this.identity.peerId));
+    if (localLogin && isTaggedTailscaleLogin(localLogin)) return false;
+    if (localLogin && remoteLogin && localLogin !== remoteLogin) return false;
+    return true;
   }
 
   listAgentStatuses(): AgentStatusEvent[] {
     const cutoff = this.now() - STALE_AGENT_STATUS_MS;
     const out: AgentStatusEvent[] = [];
     for (const [key, entry] of this.agentStatuses) {
-      if (entry.startedAt < cutoff) {
+      if (entry.updatedAt < cutoff) {
         this.agentStatuses.delete(key);
         continue;
       }
-      out.push(entry);
+      out.push(entry.event);
     }
     return out;
   }
@@ -243,6 +283,7 @@ export class RoomEngine {
     readonly status: AgentWorkingStatus;
     readonly startedAt?: number;
     readonly phase?: string;
+    readonly trace?: AgentExecutionTrace;
   }): void {
     const room = this.storage.getRoom(input.roomId);
     if (!room) return;
@@ -250,6 +291,9 @@ export class RoomEngine {
     if (!agentMember) return;
     const startedAt = input.startedAt ?? this.now();
     const trimmedPhase = input.phase?.trim().slice(0, 80);
+    const trace = input.trace
+      ? sanitizeAgentExecutionTrace(input.trace)
+      : undefined;
     const event: AgentStatusEvent = {
       roomId: room.roomId,
       peerId: this.identity.peerId,
@@ -258,6 +302,7 @@ export class RoomEngine {
       status: input.status,
       startedAt,
       ...(trimmedPhase ? { phase: trimmedPhase } : {}),
+      ...(trace !== undefined ? { trace } : {}),
     };
     this.applyAgentStatus(event);
     this.sendAgentStatusFrame(room, {
@@ -268,36 +313,37 @@ export class RoomEngine {
       status: event.status,
       startedAt: event.startedAt,
       ...(event.phase !== undefined ? { phase: event.phase } : {}),
+      ...(event.trace !== undefined ? { trace: event.trace } : {}),
     });
   }
 
   clearPeerAgentStatuses(peerId: PeerId, scopedRoomId?: RoomId): void {
     for (const [key, entry] of [...this.agentStatuses]) {
-      if (entry.peerId !== peerId) continue;
-      if (scopedRoomId !== undefined && entry.roomId !== scopedRoomId) continue;
+      if (entry.event.peerId !== peerId) continue;
+      if (scopedRoomId !== undefined && entry.event.roomId !== scopedRoomId) continue;
       this.agentStatuses.delete(key);
       this.callbacks.onAgentStatus?.({
-        roomId: entry.roomId,
-        peerId: entry.peerId,
-        agentMemberId: entry.agentMemberId,
-        agentHandle: entry.agentHandle,
+        roomId: entry.event.roomId,
+        peerId: entry.event.peerId,
+        agentMemberId: entry.event.agentMemberId,
+        agentHandle: entry.event.agentHandle,
         status: 'idle',
-        startedAt: entry.startedAt,
+        startedAt: entry.event.startedAt,
       });
     }
   }
 
   private clearRoomAgentStatuses(roomId: RoomId): void {
     for (const [key, entry] of [...this.agentStatuses]) {
-      if (entry.roomId !== roomId) continue;
+      if (entry.event.roomId !== roomId) continue;
       this.agentStatuses.delete(key);
       this.callbacks.onAgentStatus?.({
-        roomId: entry.roomId,
-        peerId: entry.peerId,
-        agentMemberId: entry.agentMemberId,
-        agentHandle: entry.agentHandle,
+        roomId: entry.event.roomId,
+        peerId: entry.event.peerId,
+        agentMemberId: entry.event.agentMemberId,
+        agentHandle: entry.event.agentHandle,
         status: 'idle',
-        startedAt: entry.startedAt,
+        startedAt: entry.event.startedAt,
       });
     }
   }
@@ -305,10 +351,10 @@ export class RoomEngine {
   private applyAgentStatus(event: AgentStatusEvent): void {
     const key = agentStatusKey(event.roomId, event.agentMemberId);
     if (event.status === 'idle') {
-      if (!this.agentStatuses.has(key)) return;
+      if (!this.agentStatuses.has(key) && event.trace === undefined) return;
       this.agentStatuses.delete(key);
     } else {
-      this.agentStatuses.set(key, event);
+      this.agentStatuses.set(key, { event, updatedAt: this.now() });
     }
     this.callbacks.onAgentStatus?.(event);
   }
@@ -320,13 +366,28 @@ export class RoomEngine {
     if (!existing) return;
     this.agentStatuses.delete(key);
     this.callbacks.onAgentStatus?.({
-      roomId: existing.roomId,
-      peerId: existing.peerId,
-      agentMemberId: existing.agentMemberId,
-      agentHandle: existing.agentHandle,
+      roomId: existing.event.roomId,
+      peerId: existing.event.peerId,
+      agentMemberId: existing.event.agentMemberId,
+      agentHandle: existing.event.agentHandle,
       status: 'idle',
-      startedAt: existing.startedAt,
+      startedAt: existing.event.startedAt,
     });
+  }
+
+  private projectStatusFrameForTarget(
+    frame: Extract<WsFrame, { readonly type: 'room.agent_status' }>,
+    supportsTrace: boolean,
+    allowApprove: boolean,
+  ): Extract<WsFrame, { readonly type: 'room.agent_status' }> {
+    if (!supportsTrace || frame.trace === undefined) {
+      const { trace: _omitted, ...withoutTrace } = frame;
+      return withoutTrace;
+    }
+    const sanitized = allowApprove
+      ? sanitizeAgentExecutionTrace(frame.trace)
+      : sanitizeAgentExecutionTrace(frame.trace, { forGuest: true });
+    return { ...frame, trace: sanitized };
   }
 
   private sendAgentStatusFrame(room: Room, frame: Extract<WsFrame, { readonly type: 'room.agent_status' }>, excludePeerId?: PeerId): void {
@@ -334,12 +395,19 @@ export class RoomEngine {
       for (const peerId of this.uniqueRemoteTrustedPeerIds(room)) {
         if (peerId === excludePeerId) continue;
         if (!this.transport.peerSupportsFeature(peerId, 'agent-status')) continue;
-        this.transport.sendFrame(peerId, frame);
+        const supportsTrace = this.transport.peerSupportsFeature(peerId, 'agent-trace');
+        const allowApprove = this.isSameAccountPeer(peerId);
+        this.transport.sendFrame(peerId, this.projectStatusFrameForTarget(frame, supportsTrace, allowApprove));
       }
       for (const grant of this.storage.listRoomGrants({ roomId: room.roomId, role: 'guest', activeOnly: true })) {
         if (grant.peerId === excludePeerId) continue;
         if (!this.transport.roomGuestSupportsFeature(room.roomId, grant.peerId, 'agent-status')) continue;
-        this.transport.sendFrameToRoomGuest(room.roomId, grant.peerId, frame);
+        const supportsTrace = this.transport.roomGuestSupportsFeature(room.roomId, grant.peerId, 'agent-trace');
+        this.transport.sendFrameToRoomGuest(
+          room.roomId,
+          grant.peerId,
+          this.projectStatusFrameForTarget(frame, supportsTrace, false),
+        );
       }
       return;
     }
@@ -347,10 +415,17 @@ export class RoomEngine {
     const isHostGrant = this.storage.getActiveRoomGrant(room.roomId, room.ownerPeerId, 'host') !== undefined;
     if (isHostGrant) {
       if (this.transport.roomGuestSupportsFeature(room.roomId, room.ownerPeerId, 'agent-status')) {
-        this.transport.sendFrameToRoomHost(room.roomId, room.ownerPeerId, frame);
+        const supportsTrace = this.transport.roomGuestSupportsFeature(room.roomId, room.ownerPeerId, 'agent-trace');
+        this.transport.sendFrameToRoomHost(
+          room.roomId,
+          room.ownerPeerId,
+          this.projectStatusFrameForTarget(frame, supportsTrace, false),
+        );
       }
     } else if (this.transport.peerSupportsFeature(room.ownerPeerId, 'agent-status')) {
-      this.transport.sendFrame(room.ownerPeerId, frame);
+      const supportsTrace = this.transport.peerSupportsFeature(room.ownerPeerId, 'agent-trace');
+      const allowApprove = this.isSameAccountPeer(room.ownerPeerId);
+      this.transport.sendFrame(room.ownerPeerId, this.projectStatusFrameForTarget(frame, supportsTrace, allowApprove));
     }
   }
 
@@ -847,18 +922,192 @@ export class RoomEngine {
     readonly content: string;
     readonly chainId: ChainId;
     readonly hop: number;
+    readonly trace?: AgentExecutionTrace;
   }): Promise<RoomMessage> {
     const trimmed = input.content.trim();
     if (!trimmed) {
       throw new TailAgentError('EMPTY_MESSAGE', 'Agent reply cannot be empty', 400);
     }
+    const sanitizedTrace = input.trace
+      ? sanitizeAgentExecutionTrace(input.trace, { forPersistence: true })
+      : undefined;
     return this.sendMessage({
       roomId: input.roomId,
       senderKind: 'agent',
       content: trimmed,
       chainId: input.chainId,
       hop: input.hop,
+      ...(sanitizedTrace !== undefined ? { trace: sanitizedTrace } : {}),
     });
+  }
+
+  async stopAgentTurn(input: {
+    readonly roomId: RoomId;
+    readonly agentMemberId?: MemberId;
+  }): Promise<{ readonly stopped: boolean }> {
+    const room = this.storage.getRoom(input.roomId);
+    if (!room) {
+      throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${input.roomId}`, 404);
+    }
+    if (room.closedAt !== null) {
+      throw new TailAgentError('ROOM_CLOSED', 'Room is closed', 409);
+    }
+
+    const targetAgent = this.resolveTargetAgentMember(room, input.agentMemberId);
+    if (!targetAgent) {
+      return { stopped: false };
+    }
+
+    if (targetAgent.peerId === this.identity.peerId) {
+      const stopRes = this.agentControlHandler
+        ? await this.agentControlHandler.stopRoomTurn(room.roomId)
+        : { stopped: false };
+      this.router.interruptRoom(room.roomId, 'user-stop');
+      return stopRes;
+    }
+
+    if (this.storage.getActiveRoomGrant(room.roomId, room.ownerPeerId, 'host') !== undefined) {
+      throw new TailAgentError('FORBIDDEN', 'Room guests cannot stop host agent turns', 403);
+    }
+    const allowedDirect = room.ownerPeerId === this.identity.peerId || this.isSameAccountPeer(targetAgent.peerId);
+    const allowedViaOwner = this.isSameAccountPeer(room.ownerPeerId);
+    if (!allowedDirect && !allowedViaOwner) {
+      throw new TailAgentError('FORBIDDEN', 'Only the room owner or a verified same-account Tailnet peer may stop an agent turn', 403);
+    }
+
+    const requestId = `ctl_${randomBytes(8).toString('base64url')}`;
+    const frame: Extract<WsFrame, { readonly type: 'room.agent_stop' }> = {
+      type: 'room.agent_stop',
+      requestId,
+      roomId: room.roomId,
+      agentMemberId: targetAgent.memberId,
+    };
+    const ack = await this.sendControlFrame(room, targetAgent.peerId, requestId, frame);
+    return { stopped: ack.status !== 'idle' };
+  }
+
+  async decideAgentToolApproval(input: {
+    readonly roomId: RoomId;
+    readonly agentMemberId?: MemberId;
+    readonly approvalId: ApprovalId;
+    readonly decision: AgentToolApprovalDecision;
+  }): Promise<{ readonly resolved: boolean; readonly decision: AgentToolApprovalDecision }> {
+    const room = this.storage.getRoom(input.roomId);
+    if (!room) {
+      throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${input.roomId}`, 404);
+    }
+    if (room.closedAt !== null) {
+      throw new TailAgentError('ROOM_CLOSED', 'Room is closed', 409);
+    }
+
+    const targetAgent = this.resolveTargetAgentMember(room, input.agentMemberId);
+    if (!targetAgent) {
+      throw new TailAgentError('APPROVAL_NOT_FOUND', 'Target agent not found in room', 404);
+    }
+
+    if (targetAgent.peerId === this.identity.peerId) {
+      if (!this.agentControlHandler) {
+        throw new TailAgentError('APPROVAL_UNAVAILABLE', 'Agent control handler is not active', 503);
+      }
+      const res = await this.agentControlHandler.decideToolApproval({
+        roomId: room.roomId,
+        approvalId: input.approvalId,
+        decision: input.decision,
+      });
+      if (!res.resolved) {
+        throw new TailAgentError('APPROVAL_NOT_FOUND', 'Pending tool approval not found or already resolved', 404);
+      }
+      return res;
+    }
+
+    if (this.storage.getActiveRoomGrant(room.roomId, room.ownerPeerId, 'host') !== undefined) {
+      throw new TailAgentError('FORBIDDEN', 'Room guests cannot approve or deny host tool escalations', 403);
+    }
+    const localLogin = normalizeTailscaleLogin(this.resolvePeerTailscaleLogin(this.identity.peerId));
+    const directSameAccount = this.isSameAccountPeer(targetAgent.peerId);
+    const sameAccountViaOwner =
+      room.ownerPeerId !== this.identity.peerId &&
+      this.isSameAccountPeer(room.ownerPeerId) &&
+      localLogin !== null &&
+      !isTaggedTailscaleLogin(localLogin) &&
+      normalizeTailscaleLogin(this.resolvePeerTailscaleLogin(targetAgent.peerId)) === localLogin;
+    if (!directSameAccount && !sameAccountViaOwner) {
+      throw new TailAgentError(
+        'FORBIDDEN',
+        'Only the host node owner or a verified same-account Tailnet peer may decide tool approvals',
+        403,
+      );
+    }
+
+    const requestId = `ctl_${randomBytes(8).toString('base64url')}`;
+    const frame: Extract<WsFrame, { readonly type: 'room.agent_approval_decide' }> = {
+      type: 'room.agent_approval_decide',
+      requestId,
+      roomId: room.roomId,
+      agentMemberId: targetAgent.memberId,
+      approvalId: input.approvalId,
+      decision: input.decision,
+    };
+    await this.sendControlFrame(room, targetAgent.peerId, requestId, frame);
+    return { resolved: true, decision: input.decision };
+  }
+
+  private resolveTargetAgentMember(room: Room, agentMemberId?: MemberId): RoomMember | undefined {
+    if (agentMemberId !== undefined) {
+      return room.members.find((m) => m.kind === 'agent' && m.memberId === agentMemberId);
+    }
+    const activeInRoom = this.listAgentStatuses().filter((s) => s.roomId === room.roomId);
+    if (activeInRoom.length > 0) {
+      const targetId = activeInRoom[0]!.agentMemberId;
+      return room.members.find((m) => m.kind === 'agent' && m.memberId === targetId);
+    }
+    return room.members.find((m) => m.kind === 'agent' && m.peerId === this.identity.peerId);
+  }
+
+  private sendControlFrame(
+    room: Room,
+    targetPeerId: PeerId,
+    requestId: string,
+    frame:
+      | Extract<WsFrame, { readonly type: 'room.agent_stop' }>
+      | Extract<WsFrame, { readonly type: 'room.agent_approval_decide' }>,
+  ): Promise<{ readonly status?: string }> {
+    const directReady =
+      this.transport.isConnected(targetPeerId) &&
+      this.transport.peerSupportsFeature(targetPeerId, 'agent-control');
+    const relayPeerId = !directReady && room.ownerPeerId !== this.identity.peerId && room.ownerPeerId !== targetPeerId
+      ? room.ownerPeerId
+      : null;
+    const destPeerId = directReady
+      ? targetPeerId
+      : (relayPeerId && this.transport.isConnected(relayPeerId) && this.transport.peerSupportsFeature(relayPeerId, 'agent-control')
+          ? relayPeerId
+          : null);
+    if (!destPeerId) {
+      throw new TailAgentError(
+        'PEER_UNAVAILABLE',
+        `Target peer ${targetPeerId} is offline or does not support v0.3.2 agent control`,
+        503,
+      );
+    }
+    const ackPromise = new Promise<{ readonly status?: string }>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingControlAcks.delete(requestId);
+        reject(new TailAgentError('CONTROL_TIMEOUT', 'Timed out waiting for agent control acknowledgement', 504));
+      }, 10_000);
+      timer.unref();
+      this.pendingControlAcks.set(requestId, { resolve, reject, timer });
+    });
+    const sent = this.transport.sendFrame(destPeerId, frame);
+    if (!sent) {
+      const pending = this.pendingControlAcks.get(requestId);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.pendingControlAcks.delete(requestId);
+      }
+      throw new TailAgentError('PEER_UNAVAILABLE', `Target peer ${destPeerId} is not connected`, 503);
+    }
+    return ackPromise;
   }
 
   async sendSystemNotice(input: {
@@ -1346,8 +1595,21 @@ export class RoomEngine {
 
     if (auth.kind === 'room-guest') {
       const scopedRoomId = auth.scopedRoomId;
-      // Guest -> Host: strictly permit room.send and room.agent_status targeting scopedRoomId only.
+      // Guest -> Host: strictly permit room.send and room.agent_status targeting scopedRoomId only; reject control frames with 403.
       if (this.storage.getActiveRoomGrant(scopedRoomId, fromPeerId, 'guest')) {
+        if (frame.type === 'room.agent_approval_decide' || frame.type === 'room.agent_stop') {
+          this.transport.sendFrameToRoomGuest(scopedRoomId, fromPeerId, {
+            type: 'room.control_ack',
+            requestId: frame.requestId,
+            ok: false,
+            code: 'FORBIDDEN',
+            statusCode: 403,
+            error: frame.type === 'room.agent_approval_decide'
+              ? 'Room guests cannot approve or deny host tool escalations'
+              : 'Room guests cannot stop host agent turns',
+          });
+          return;
+        }
         if (frame.type === 'room.agent_status') {
           if (frame.roomId !== scopedRoomId) return;
           const room = this.storage.getRoom(scopedRoomId);
@@ -1356,6 +1618,9 @@ export class RoomEngine {
             (m) => m.kind === 'agent' && m.memberId === frame.agentMemberId && m.peerId === fromPeerId,
           );
           if (!agentMember) return;
+          const sanitizedTrace = frame.trace
+            ? sanitizeAgentExecutionTrace(frame.trace, { forGuest: true })
+            : undefined;
           const statusEvent: AgentStatusEvent = {
             roomId: room.roomId,
             peerId: fromPeerId,
@@ -1364,6 +1629,7 @@ export class RoomEngine {
             status: frame.status,
             startedAt: frame.startedAt,
             ...(frame.phase !== undefined ? { phase: frame.phase } : {}),
+            ...(sanitizedTrace !== undefined ? { trace: sanitizedTrace } : {}),
           };
           this.applyAgentStatus(statusEvent);
           this.sendAgentStatusFrame(room, {
@@ -1374,6 +1640,7 @@ export class RoomEngine {
             status: statusEvent.status,
             startedAt: statusEvent.startedAt,
             ...(statusEvent.phase !== undefined ? { phase: statusEvent.phase } : {}),
+            ...(statusEvent.trace !== undefined ? { trace: statusEvent.trace } : {}),
           }, fromPeerId);
           return;
         }
@@ -1407,6 +1674,7 @@ export class RoomEngine {
             messageId: frame.messageId,
             ...(frame.chainId ? { chainId: frame.chainId } : {}),
             ...(frame.hop !== undefined ? { hop: frame.hop } : {}),
+            ...(frame.trace !== undefined ? { trace: frame.trace } : {}),
           });
           const grant = this.storage.getActiveRoomGrant(scopedRoomId, fromPeerId, 'guest');
           this.transport.sendFrameToRoomGuest(scopedRoomId, fromPeerId, {
@@ -1441,6 +1709,8 @@ export class RoomEngine {
           break;
         case 'room.ack':
           if (frame.ok && frame.message.roomId !== scopedRoomId) return;
+          break;
+        case 'room.control_ack':
           break;
         case 'room.member_removed':
           if (frame.roomId !== scopedRoomId) return;
@@ -1524,6 +1794,10 @@ export class RoomEngine {
             (m) => m.kind === 'agent' && m.memberId === frame.agentMemberId && m.peerId === fromPeerId,
           );
           if (!agentMember) return;
+          const allowApprove = this.isSameAccountPeer(fromPeerId);
+          const sanitizedTrace = frame.trace
+            ? sanitizeAgentExecutionTrace(frame.trace, allowApprove ? undefined : { forGuest: true })
+            : undefined;
           const statusEvent: AgentStatusEvent = {
             roomId: room.roomId,
             peerId: fromPeerId,
@@ -1532,6 +1806,7 @@ export class RoomEngine {
             status: frame.status,
             startedAt: frame.startedAt,
             ...(frame.phase !== undefined ? { phase: frame.phase } : {}),
+            ...(sanitizedTrace !== undefined ? { trace: sanitizedTrace } : {}),
           };
           this.applyAgentStatus(statusEvent);
           this.sendAgentStatusFrame(room, {
@@ -1542,6 +1817,7 @@ export class RoomEngine {
             status: statusEvent.status,
             startedAt: statusEvent.startedAt,
             ...(statusEvent.phase !== undefined ? { phase: statusEvent.phase } : {}),
+            ...(statusEvent.trace !== undefined ? { trace: statusEvent.trace } : {}),
           }, fromPeerId);
           return;
         }
@@ -1550,6 +1826,11 @@ export class RoomEngine {
           (m) => m.kind === 'agent' && m.memberId === frame.agentMemberId,
         );
         if (!agentMember) return;
+        const allowApprove =
+          auth.kind === 'trusted' && this.isSameAccountPeer(agentMember.peerId);
+        const sanitizedTrace = frame.trace
+          ? sanitizeAgentExecutionTrace(frame.trace, allowApprove ? undefined : { forGuest: true })
+          : undefined;
         this.applyAgentStatus({
           roomId: room.roomId,
           peerId: agentMember.peerId,
@@ -1558,7 +1839,211 @@ export class RoomEngine {
           status: frame.status,
           startedAt: frame.startedAt,
           ...(frame.phase !== undefined ? { phase: frame.phase } : {}),
+          ...(sanitizedTrace !== undefined ? { trace: sanitizedTrace } : {}),
         });
+        return;
+      }
+
+      case 'room.agent_approval_decide': {
+        const reject = (code: string, statusCode: number, error: string) => {
+          this.transport.sendFrame(fromPeerId, {
+            type: 'room.control_ack',
+            requestId: frame.requestId,
+            ok: false,
+            code,
+            statusCode,
+            error,
+          });
+        };
+        const room = this.storage.getRoom(frame.roomId);
+        if (!room || room.closedAt !== null) {
+          reject('ROOM_NOT_FOUND', 404, 'Room not found or closed');
+          return;
+        }
+        if (
+          this.storage.findTombstone(fromPeerId) ||
+          !this.storage.getPeer(fromPeerId) ||
+          !getRoomPeerIds(room).has(fromPeerId)
+        ) {
+          reject('FORBIDDEN', 403, 'Peer is not a trusted member of this room');
+          return;
+        }
+        // Non-negotiable security invariant: strictly same-account Tailnet peer only!
+        if (!this.isSameAccountPeer(fromPeerId)) {
+          reject(
+            'FORBIDDEN',
+            403,
+            'Only the host node owner or a verified same-account Tailnet peer may decide tool approvals',
+          );
+          return;
+        }
+        const targetAgent = room.members.find(
+          (m) => m.kind === 'agent' && m.memberId === frame.agentMemberId,
+        );
+        if (!targetAgent) {
+          reject('APPROVAL_NOT_FOUND', 404, 'Target agent not found in room');
+          return;
+        }
+        if (targetAgent.peerId === this.identity.peerId) {
+          if (!this.agentControlHandler) {
+            reject('APPROVAL_UNAVAILABLE', 503, 'Agent control handler is not active');
+            return;
+          }
+          void this.agentControlHandler
+            .decideToolApproval({
+              roomId: room.roomId,
+              approvalId: frame.approvalId,
+              decision: frame.decision,
+            })
+            .then((res) => {
+              if (!res.resolved) {
+                reject('APPROVAL_NOT_FOUND', 404, 'Pending tool approval not found or already resolved');
+                return;
+              }
+              this.transport.sendFrame(fromPeerId, {
+                type: 'room.control_ack',
+                requestId: frame.requestId,
+                ok: true,
+                status: res.decision,
+              });
+            })
+            .catch((err) => {
+              reject('INTERNAL_ERROR', 500, err instanceof Error ? err.message : String(err));
+            });
+          return;
+        }
+        if (room.ownerPeerId === this.identity.peerId) {
+          if (!this.isSameAccountPeer(targetAgent.peerId)) {
+            reject('FORBIDDEN', 403, 'Cannot relay tool approval across different accounts');
+            return;
+          }
+          const relayRequestId = `ctl_${randomBytes(8).toString('base64url')}`;
+          void this.sendControlFrame(room, targetAgent.peerId, relayRequestId, {
+            type: 'room.agent_approval_decide',
+            requestId: relayRequestId,
+            roomId: room.roomId,
+            agentMemberId: targetAgent.memberId,
+            approvalId: frame.approvalId,
+            decision: frame.decision,
+          })
+            .then((ack) => {
+              this.transport.sendFrame(fromPeerId, {
+                type: 'room.control_ack',
+                requestId: frame.requestId,
+                ok: true,
+                ...(ack.status !== undefined ? { status: ack.status } : {}),
+              });
+            })
+            .catch((err) => {
+              if (err instanceof TailAgentError) {
+                reject(err.code, err.statusCode, err.message);
+                return;
+              }
+              reject('INTERNAL_ERROR', 500, err instanceof Error ? err.message : String(err));
+            });
+          return;
+        }
+        reject('FORBIDDEN', 403, 'Agent does not reside on this host');
+        return;
+      }
+
+      case 'room.agent_stop': {
+        const reject = (code: string, statusCode: number, error: string) => {
+          this.transport.sendFrame(fromPeerId, {
+            type: 'room.control_ack',
+            requestId: frame.requestId,
+            ok: false,
+            code,
+            statusCode,
+            error,
+          });
+        };
+        const room = this.storage.getRoom(frame.roomId);
+        if (!room || room.closedAt !== null) {
+          reject('ROOM_NOT_FOUND', 404, 'Room not found or closed');
+          return;
+        }
+        if (
+          this.storage.findTombstone(fromPeerId) ||
+          !this.storage.getPeer(fromPeerId) ||
+          !getRoomPeerIds(room).has(fromPeerId)
+        ) {
+          reject('FORBIDDEN', 403, 'Peer is not a trusted member of this room');
+          return;
+        }
+        const authorized = fromPeerId === room.ownerPeerId || this.isSameAccountPeer(fromPeerId);
+        if (!authorized) {
+          reject('FORBIDDEN', 403, 'Only the room owner or a verified same-account Tailnet peer may stop an agent turn');
+          return;
+        }
+        const targetAgent = this.resolveTargetAgentMember(room, frame.agentMemberId);
+        if (!targetAgent) {
+          this.transport.sendFrame(fromPeerId, {
+            type: 'room.control_ack',
+            requestId: frame.requestId,
+            ok: true,
+            status: 'idle',
+          });
+          return;
+        }
+        if (targetAgent.peerId === this.identity.peerId) {
+          void (async () => {
+            try {
+              const res = this.agentControlHandler
+                ? await this.agentControlHandler.stopRoomTurn(room.roomId)
+                : { stopped: false };
+              this.router.interruptRoom(room.roomId, 'user-stop');
+              this.transport.sendFrame(fromPeerId, {
+                type: 'room.control_ack',
+                requestId: frame.requestId,
+                ok: true,
+                status: res.stopped ? 'stopped' : 'idle',
+              });
+            } catch (err) {
+              reject('INTERNAL_ERROR', 500, err instanceof Error ? err.message : String(err));
+            }
+          })();
+          return;
+        }
+        if (room.ownerPeerId === this.identity.peerId) {
+          const relayRequestId = `ctl_${randomBytes(8).toString('base64url')}`;
+          void this.sendControlFrame(room, targetAgent.peerId, relayRequestId, {
+            type: 'room.agent_stop',
+            requestId: relayRequestId,
+            roomId: room.roomId,
+            agentMemberId: targetAgent.memberId,
+          })
+            .then((ack) => {
+              this.transport.sendFrame(fromPeerId, {
+                type: 'room.control_ack',
+                requestId: frame.requestId,
+                ok: true,
+                ...(ack.status !== undefined ? { status: ack.status } : {}),
+              });
+            })
+            .catch((err) => {
+              if (err instanceof TailAgentError) {
+                reject(err.code, err.statusCode, err.message);
+                return;
+              }
+              reject('INTERNAL_ERROR', 500, err instanceof Error ? err.message : String(err));
+            });
+          return;
+        }
+        reject('FORBIDDEN', 403, 'Agent does not reside on this host');
+        return;
+      }
+
+      case 'room.control_ack': {
+        const pending = this.pendingControlAcks.get(frame.requestId);
+        if (!pending) return;
+        this.pendingControlAcks.delete(frame.requestId);
+        clearTimeout(pending.timer);
+        if (frame.ok) {
+          pending.resolve({ ...(frame.status !== undefined ? { status: frame.status } : {}) });
+        } else {
+          pending.reject(new TailAgentError(frame.code, frame.error, frame.statusCode));
+        }
         return;
       }
 
@@ -1591,6 +2076,7 @@ export class RoomEngine {
             messageId: frame.messageId,
             ...(frame.chainId ? { chainId: frame.chainId } : {}),
             ...(frame.hop !== undefined ? { hop: frame.hop } : {}),
+            ...(frame.trace !== undefined ? { trace: frame.trace } : {}),
           });
           this.transport.sendFrame(fromPeerId, {
             type: 'room.ack',
@@ -1659,6 +2145,7 @@ export class RoomEngine {
     readonly content: string;
     readonly chainId?: ChainId;
     readonly hop?: number;
+    readonly trace?: AgentExecutionTrace;
   }): Promise<RoomMessage> {
     const room = this.storage.getRoom(input.roomId);
     if (!room) {
@@ -1677,11 +2164,16 @@ export class RoomEngine {
         messageId: makeMessageId(),
         ...(input.chainId ? { chainId: input.chainId } : {}),
         ...(input.hop !== undefined ? { hop: input.hop } : {}),
+        ...(input.trace !== undefined ? { trace: input.trace } : {}),
       });
     }
 
     const requestId = `req_${randomBytes(8).toString('base64url')}`;
     const messageId = makeMessageId();
+    const isHostGrant = this.storage.getActiveRoomGrant(room.roomId, room.ownerPeerId, 'host') !== undefined;
+    const ownerSupportsTrace = isHostGrant
+      ? this.transport.roomGuestSupportsFeature(room.roomId, room.ownerPeerId, 'agent-trace')
+      : this.transport.peerSupportsFeature(room.ownerPeerId, 'agent-trace');
     const frame: WsFrame = {
       type: 'room.send',
       requestId,
@@ -1691,6 +2183,7 @@ export class RoomEngine {
       messageId,
       ...(input.chainId ? { chainId: input.chainId } : {}),
       ...(input.hop !== undefined ? { hop: input.hop } : {}),
+      ...(ownerSupportsTrace && input.trace !== undefined ? { trace: input.trace } : {}),
     };
 
     const ackPromise = new Promise<RoomMessage>((resolve, reject) => {
@@ -1702,7 +2195,6 @@ export class RoomEngine {
       this.pendingAcks.set(requestId, { resolve, reject, timer });
     });
 
-    const isHostGrant = this.storage.getActiveRoomGrant(room.roomId, room.ownerPeerId, 'host') !== undefined;
     const sent = isHostGrant
       ? this.transport.sendFrameToRoomHost(room.roomId, room.ownerPeerId, frame)
       : this.transport.sendFrame(room.ownerPeerId, frame);
@@ -1760,6 +2252,7 @@ export class RoomEngine {
     readonly messageId: MessageId;
     readonly chainId?: ChainId;
     readonly hop?: number;
+    readonly trace?: AgentExecutionTrace;
   }): RoomMessage {
     const { room } = this.normalizeRoom(input.room, { persist: true });
     if (room.closedAt !== null) {
@@ -1832,6 +2325,9 @@ export class RoomEngine {
             senderDeviceName,
             resetCircuitBreaker: !isSenderGuest || room.guestAgentPolicy === 'open_a2a',
           }
+        : {}),
+      ...(input.senderKind === 'agent' && input.trace !== undefined
+        ? { trace: sanitizeAgentExecutionTrace(input.trace, { forPersistence: true }) }
         : {}),
     });
 

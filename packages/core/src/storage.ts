@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { parseAgentExecutionTrace } from './protocol.ts';
 import {
   formatTaShareLink,
   getMemberDevicePeerIds,
@@ -16,6 +17,8 @@ import {
   parseMessageId,
   parsePeerId,
   parseRoomId,
+  sanitizeAgentExecutionTrace,
+  type AgentExecutionTrace,
   type AgentWakeApprovalRecord,
   type AgentWakeApprovalStatus,
   type ApprovalId,
@@ -190,6 +193,16 @@ function rowToMessage(row: unknown): RoomMessage {
   const rawDevicePeerId = asNullableString(row.sender_device_peer_id);
   const senderDevicePeerId = rawDevicePeerId && isPeerId(rawDevicePeerId) ? rawDevicePeerId : undefined;
   const senderDeviceName = asNullableString(row.sender_device_name);
+  let trace: AgentExecutionTrace | undefined;
+  const rawTraceJson = asNullableString(row.trace_json);
+  if (rawTraceJson) {
+    try {
+      const parsed: unknown = JSON.parse(rawTraceJson);
+      trace = parseAgentExecutionTrace(parsed);
+    } catch {
+      trace = undefined;
+    }
+  }
   return {
     roomId: parseRoomId(row.room_id),
     seq: asNumber(row.seq),
@@ -206,6 +219,7 @@ function rowToMessage(row: unknown): RoomMessage {
     createdAt: asNumber(row.created_at),
     ...(senderDevicePeerId ? { senderDevicePeerId } : {}),
     ...(senderDeviceName ? { senderDeviceName } : {}),
+    ...(trace ? { trace } : {}),
   };
 }
 
@@ -238,6 +252,7 @@ export interface AppendRoomMessageInput {
   readonly createdAt: number;
   readonly senderDevicePeerId?: PeerId;
   readonly senderDeviceName?: string;
+  readonly trace?: AgentExecutionTrace;
   readonly resetCircuitBreaker?: boolean;
   readonly setCircuitBrokenChainId?: ChainId | null;
 }
@@ -500,6 +515,7 @@ export class TailAgentStorage {
         created_at INTEGER NOT NULL,
         sender_device_peer_id TEXT,
         sender_device_name TEXT,
+        trace_json TEXT,
         PRIMARY KEY (room_id, seq),
         FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
       );
@@ -620,6 +636,7 @@ export class TailAgentStorage {
     this.ensureColumn('room_members', 'guest_invite_id', 'TEXT');
     this.ensureColumn('messages', 'sender_device_peer_id', 'TEXT');
     this.ensureColumn('messages', 'sender_device_name', 'TEXT');
+    this.ensureColumn('messages', 'trace_json', 'TEXT');
   }
 
   private ensureColumn(table: 'rooms' | 'room_members' | 'messages', column: string, definition: string): void {
@@ -1072,8 +1089,8 @@ export class TailAgentStorage {
         INSERT INTO messages (
           room_id, seq, message_id, sender_member_id, sender_peer_id,
           sender_kind, sender_handle, content, mentions_json, hop,
-          max_hops, chain_id, created_at, sender_device_peer_id, sender_device_name
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          max_hops, chain_id, created_at, sender_device_peer_id, sender_device_name, trace_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         input.roomId,
         seq,
@@ -1090,6 +1107,7 @@ export class TailAgentStorage {
         input.createdAt,
         input.senderDevicePeerId ?? null,
         input.senderDeviceName ?? null,
+        input.trace ? JSON.stringify(sanitizeAgentExecutionTrace(input.trace, { forPersistence: true })) : null,
       );
 
       this.db.prepare(`
@@ -1124,8 +1142,8 @@ export class TailAgentStorage {
         INSERT INTO messages (
           room_id, seq, message_id, sender_member_id, sender_peer_id,
           sender_kind, sender_handle, content, mentions_json, hop,
-          max_hops, chain_id, created_at, sender_device_peer_id, sender_device_name
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          max_hops, chain_id, created_at, sender_device_peer_id, sender_device_name, trace_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         message.roomId,
         message.seq,
@@ -1142,6 +1160,7 @@ export class TailAgentStorage {
         message.createdAt,
         message.senderDevicePeerId ?? null,
         message.senderDeviceName ?? null,
+        message.trace ? JSON.stringify(sanitizeAgentExecutionTrace(message.trace, { forPersistence: true })) : null,
       );
 
       const nextSeq = Math.max(room.nextSeq, message.seq + 1);

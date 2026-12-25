@@ -98,10 +98,10 @@ export class RoomRouter {
     this.wakeHandler = handler;
   }
 
-  interruptRoom(roomId: RoomId): void {
+  interruptRoom(roomId: RoomId, reason = 'human-takeover'): void {
     const active = this.activeRoomControllers.get(roomId);
     if (active) {
-      active.abort(new Error('human-takeover'));
+      active.abort(new Error(reason));
       this.activeRoomControllers.delete(roomId);
     }
   }

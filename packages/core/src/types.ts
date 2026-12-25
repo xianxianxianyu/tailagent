@@ -448,6 +448,7 @@ export interface RoomMessage {
   readonly createdAt: number;
   readonly senderDevicePeerId?: PeerId;
   readonly senderDeviceName?: string;
+  readonly trace?: AgentExecutionTrace;
 }
 
 export interface Room {
@@ -479,6 +480,160 @@ export type AgentWakeHandler = (request: AgentWakeRequest) => Promise<void> | vo
 
 export type AgentWorkingStatus = 'working' | 'idle';
 
+export type AgentTraceStatus =
+  | 'running'
+  | 'awaiting_approval'
+  | 'completed'
+  | 'stopped'
+  | 'error';
+
+export type AgentTraceStepKind = 'thinking' | 'tool' | 'approval' | 'notice';
+
+export type AgentTraceStepStatus = 'running' | 'done' | 'error' | 'waiting';
+
+export type AgentToolApprovalDecision = 'allow' | 'deny';
+
+export function isAgentTraceStatus(value: unknown): value is AgentTraceStatus {
+  return (
+    value === 'running' ||
+    value === 'awaiting_approval' ||
+    value === 'completed' ||
+    value === 'stopped' ||
+    value === 'error'
+  );
+}
+
+export function isAgentTraceStepKind(value: unknown): value is AgentTraceStepKind {
+  return value === 'thinking' || value === 'tool' || value === 'approval' || value === 'notice';
+}
+
+export function isAgentTraceStepStatus(value: unknown): value is AgentTraceStepStatus {
+  return value === 'running' || value === 'done' || value === 'error' || value === 'waiting';
+}
+
+export function isAgentToolApprovalDecision(value: unknown): value is AgentToolApprovalDecision {
+  return value === 'allow' || value === 'deny';
+}
+
+export interface AgentToolApprovalPayload {
+  readonly approvalId: ApprovalId;
+  readonly toolName: string;
+  readonly command?: string;
+  readonly reason?: string;
+  readonly sandbox?: string;
+  readonly canApprove?: boolean;
+}
+
+export interface AgentTraceStep {
+  readonly id: string;
+  readonly kind: AgentTraceStepKind;
+  readonly title: string;
+  readonly detail?: string;
+  readonly status: AgentTraceStepStatus;
+  readonly startedAt: number;
+  readonly finishedAt?: number;
+  readonly durationMs?: number;
+  readonly approval?: AgentToolApprovalPayload;
+}
+
+export interface AgentExecutionTrace {
+  readonly status: AgentTraceStatus;
+  readonly startedAt: number;
+  readonly finishedAt?: number;
+  readonly agentMemberId: MemberId;
+  readonly agentHandle: string;
+  readonly agentDisplayName?: string;
+  readonly steps: readonly AgentTraceStep[];
+}
+
+export interface AgentControlHandler {
+  readonly stopRoomTurn: (roomId: RoomId) => Promise<{ readonly stopped: boolean }>;
+  readonly decideToolApproval: (input: {
+    readonly roomId: RoomId;
+    readonly approvalId: ApprovalId;
+    readonly decision: AgentToolApprovalDecision;
+  }) => Promise<{ readonly resolved: boolean; readonly decision: AgentToolApprovalDecision }>;
+}
+
+const TRACE_MAX_STEPS = 32;
+
+function clipTraceText(raw: string | undefined, maxLen: number): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length <= maxLen) return trimmed;
+  return `${trimmed.slice(0, maxLen - 1)}…`;
+}
+
+export function sanitizeAgentExecutionTrace(
+  trace: AgentExecutionTrace,
+  options?: { readonly forGuest?: boolean; readonly forPersistence?: boolean },
+): AgentExecutionTrace {
+  const forGuest = options?.forGuest === true;
+  const forPersistence = options?.forPersistence === true;
+  const sliced = trace.steps.length > TRACE_MAX_STEPS
+    ? trace.steps.slice(trace.steps.length - TRACE_MAX_STEPS)
+    : trace.steps;
+
+  const steps: AgentTraceStep[] = sliced.map((step) => {
+    const id = step.id.trim().slice(0, 64) || 'step';
+    const title = step.title.trim().slice(0, 80) || step.kind;
+    const detail = clipTraceText(step.detail, 320);
+    const durationMs = step.durationMs !== undefined && Number.isFinite(step.durationMs)
+      ? Math.max(0, Math.round(step.durationMs))
+      : undefined;
+    const finishedAt = step.finishedAt !== undefined && Number.isFinite(step.finishedAt)
+      ? Math.round(step.finishedAt)
+      : undefined;
+
+    let approval: AgentToolApprovalPayload | undefined;
+    if (step.approval) {
+      const toolName = step.approval.toolName.trim().slice(0, 80) || 'tool';
+      const command = clipTraceText(step.approval.command, 320);
+      const reason = clipTraceText(step.approval.reason, 320);
+      const sandbox = clipTraceText(step.approval.sandbox, 64);
+      const includeCanApprove = !forPersistence;
+      const canApproveValue = forGuest ? false : step.approval.canApprove;
+      approval = {
+        approvalId: step.approval.approvalId,
+        toolName,
+        ...(command !== undefined ? { command } : {}),
+        ...(reason !== undefined ? { reason } : {}),
+        ...(sandbox !== undefined ? { sandbox } : {}),
+        ...(includeCanApprove && canApproveValue !== undefined ? { canApprove: canApproveValue } : {}),
+      };
+    }
+
+    return {
+      id,
+      kind: step.kind,
+      title,
+      ...(detail !== undefined ? { detail } : {}),
+      status: step.status,
+      startedAt: Math.round(step.startedAt),
+      ...(finishedAt !== undefined ? { finishedAt } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(approval !== undefined ? { approval } : {}),
+    };
+  });
+
+  const agentHandle = trace.agentHandle.trim().slice(0, 64) || 'agent';
+  const agentDisplayName = clipTraceText(trace.agentDisplayName, 80);
+  const finishedAt = trace.finishedAt !== undefined && Number.isFinite(trace.finishedAt)
+    ? Math.round(trace.finishedAt)
+    : undefined;
+
+  return {
+    status: trace.status,
+    startedAt: Math.round(trace.startedAt),
+    ...(finishedAt !== undefined ? { finishedAt } : {}),
+    agentMemberId: trace.agentMemberId,
+    agentHandle,
+    ...(agentDisplayName !== undefined ? { agentDisplayName } : {}),
+    steps,
+  };
+}
+
 export interface AgentStatusEvent {
   readonly roomId: RoomId;
   readonly peerId: PeerId;
@@ -487,6 +642,7 @@ export interface AgentStatusEvent {
   readonly status: AgentWorkingStatus;
   readonly startedAt: number;
   readonly phase?: string;
+  readonly trace?: AgentExecutionTrace;
 }
 
 export type TailAgentEvent =

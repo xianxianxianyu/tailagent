@@ -875,6 +875,20 @@ export class PeerTransport {
 
       // Hard transport-layer sandbox for inbound room-guest sockets.
       if (authenticatedAuth.kind === 'room-guest') {
+        if (frame.type === 'room.agent_approval_decide' || frame.type === 'room.agent_stop') {
+          ws.send(JSON.stringify({
+            type: 'room.control_ack',
+            requestId: frame.requestId,
+            ok: false,
+            code: 'FORBIDDEN',
+            statusCode: 403,
+            error: frame.type === 'room.agent_approval_decide'
+              ? 'Room guests cannot approve or deny host tool escalations'
+              : 'Room guests cannot stop host agent turns',
+          } satisfies WsFrame));
+          ws.close(WS_CLOSE_UNAUTHORIZED, 'scope-violation');
+          return;
+        }
         if ((frame.type !== 'room.send' && frame.type !== 'room.agent_status') || frame.roomId !== authenticatedAuth.scopedRoomId) {
           if (frame.type === 'room.send') {
             ws.send(JSON.stringify({

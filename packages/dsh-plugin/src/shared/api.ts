@@ -1,5 +1,12 @@
 import type {
+  AgentExecutionTrace,
   AgentStatusEvent,
+  AgentToolApprovalDecision,
+  AgentToolApprovalPayload,
+  AgentTraceStatus,
+  AgentTraceStep,
+  AgentTraceStepKind,
+  AgentTraceStepStatus,
   AgentWakeApprovalRecord,
   AgentWorkingStatus,
   DiscoveredLanInvite,
@@ -21,7 +28,14 @@ import type {
 } from '@tailagent/core';
 
 export type {
+  AgentExecutionTrace,
   AgentStatusEvent,
+  AgentToolApprovalDecision,
+  AgentToolApprovalPayload,
+  AgentTraceStatus,
+  AgentTraceStep,
+  AgentTraceStepKind,
+  AgentTraceStepStatus,
   AgentWakeApprovalRecord,
   AgentWorkingStatus,
   DiscoveredLanInvite,
@@ -163,6 +177,19 @@ export interface TailAgentRpcMap {
   closeRoom: {
     input: { readonly roomId: string; readonly reason?: string };
     output: Room;
+  };
+  stopAgentTurn: {
+    input: { readonly roomId: string; readonly agentMemberId?: string };
+    output: { readonly ok: true; readonly stopped: boolean };
+  };
+  decideAgentToolApproval: {
+    input: {
+      readonly roomId: string;
+      readonly agentMemberId?: string;
+      readonly approvalId: string;
+      readonly decision: AgentToolApprovalDecision;
+    };
+    output: { readonly ok: true; readonly resolved: boolean; readonly decision: AgentToolApprovalDecision };
   };
 }
 

@@ -14,6 +14,8 @@ import {
 import { mountTailAgentWebUi } from './web-ui.ts';
 
 export {
+  DEFAULT_WAKE_IDLE_TIMEOUT_MS,
+  DEFAULT_WAKE_TIMEOUT_MS,
   DshAgentWakeBridge,
   formatWakePrompt,
   isTailAgentWakeSessionId,
@@ -90,7 +92,7 @@ export class TailAgentService extends Service {
 
     this.node = new TailAgentNode({
       dataDir,
-      pluginVersion: typeof __TAILAGENT_PLUGIN_VERSION__ === 'string' ? __TAILAGENT_PLUGIN_VERSION__ : '0.3.1',
+      pluginVersion: typeof __TAILAGENT_PLUGIN_VERSION__ === 'string' ? __TAILAGENT_PLUGIN_VERSION__ : '0.3.2',
       ...(config.displayName?.trim() ? { displayName: config.displayName.trim() } : {}),
       ...(config.agentHandle?.trim() ? { agentHandle: config.agentHandle.trim() } : {}),
       peerHost: config.peerHost,
@@ -131,8 +133,13 @@ export class TailAgentService extends Service {
         wakeTimeoutMs: this.pluginConfig.wakeTimeoutMs,
       });
       this.node.setAgentWakeHandler((req) => bridge.handleWake(req));
+      this.node.setAgentControlHandler({
+        stopRoomTurn: (roomId) => bridge.stopRoomTurn(roomId),
+        decideToolApproval: (input) => bridge.decideToolApproval(input),
+      });
       agentCtx.effect(() => async () => {
         this.node.setAgentWakeHandler(null);
+        this.node.setAgentControlHandler(null);
         await bridge.dispose();
       }, 'tailagent: agent wake bridge');
     });

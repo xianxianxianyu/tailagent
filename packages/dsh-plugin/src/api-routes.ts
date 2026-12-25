@@ -1,10 +1,12 @@
 import type { Context } from '@deepseek-ai/cordis';
 import '@deepseek-ai/dsh-client-connection';
 import {
+  isAgentToolApprovalDecision,
   isApprovalId,
   isGuestAgentPolicy,
   isInviteId,
   isKnockId,
+  isMemberId,
   isPeerId,
   isRecord,
   isRoomId,
@@ -264,6 +266,42 @@ async function dispatchRpc(node: TailAgentNode, action: TailAgentRpcAction, payl
       return node.closeRoom(input.roomId, reason);
     }
 
+    case 'stopAgentTurn': {
+      if (!isRoomId(input.roomId)) {
+        throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+      }
+      if (input.agentMemberId !== undefined && !isMemberId(input.agentMemberId)) {
+        throw new TailAgentError('INVALID_MEMBER_ID', `Invalid agentMemberId: ${String(input.agentMemberId)}`, 400);
+      }
+      const res = await node.stopAgentTurn({
+        roomId: input.roomId,
+        ...(input.agentMemberId !== undefined ? { agentMemberId: input.agentMemberId } : {}),
+      });
+      return { ok: true as const, stopped: res.stopped };
+    }
+
+    case 'decideAgentToolApproval': {
+      if (!isRoomId(input.roomId)) {
+        throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+      }
+      if (input.agentMemberId !== undefined && !isMemberId(input.agentMemberId)) {
+        throw new TailAgentError('INVALID_MEMBER_ID', `Invalid agentMemberId: ${String(input.agentMemberId)}`, 400);
+      }
+      if (!isApprovalId(input.approvalId)) {
+        throw new TailAgentError('INVALID_APPROVAL_ID', `Invalid approvalId: ${String(input.approvalId)}`, 400);
+      }
+      if (!isAgentToolApprovalDecision(input.decision)) {
+        throw new TailAgentError('INVALID_DECISION', 'decision must be "allow" or "deny"', 400);
+      }
+      const res = await node.decideAgentToolApproval({
+        roomId: input.roomId,
+        ...(input.agentMemberId !== undefined ? { agentMemberId: input.agentMemberId } : {}),
+        approvalId: input.approvalId,
+        decision: input.decision,
+      });
+      return { ok: true as const, resolved: res.resolved, decision: res.decision };
+    }
+
     default:
       throw new TailAgentError('UNKNOWN_ACTION', `Unknown TailAgent RPC action: ${String(action)}`, 404);
   }
@@ -294,6 +332,8 @@ const VALID_ACTIONS = new Set<string>([
   'kickRoomGuest',
   'promoteGuestToPeer',
   'closeRoom',
+  'stopAgentTurn',
+  'decideAgentToolApproval',
 ]);
 
 /**
