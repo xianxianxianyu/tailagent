@@ -14,6 +14,7 @@ import {
   type MarkdownLabels,
 } from '@deepseek-ai/dsh-client-ui-primitives/client';
 import type {
+  HandSessionRecord,
   PlaybookListResult,
   Room,
   RoomWorkspaceBindingView,
@@ -32,6 +33,7 @@ interface TaskSpecPanelProps {
   readonly selectedTaskId: string | null;
   readonly taskDetailById: Readonly<Record<string, TaskDetail>>;
   readonly roomWorkspaces: readonly RoomWorkspaceBindingView[];
+  readonly handSessions: readonly HandSessionRecord[];
   readonly playbooks: PlaybookListResult | null;
   readonly isGuest: boolean;
   readonly t: (key: TailAgentLocaleKey, vars?: Readonly<Record<string, string | number>>) => string;
@@ -56,6 +58,7 @@ interface TaskSpecPanelProps {
   readonly onRequestMouthIterate: (taskId: string, instruction: string) => Promise<void>;
   readonly onConfirmTask: (taskId: string, expectedRev: number) => Promise<TaskRecord>;
   readonly onCancelTask: (taskId: string) => Promise<TaskRecord>;
+  readonly onStopTask: (taskId: string) => Promise<TaskRecord>;
 }
 
 interface ConflictBannerState {
@@ -113,6 +116,7 @@ export function TaskSpecPanel({
   selectedTaskId,
   taskDetailById,
   roomWorkspaces,
+  handSessions,
   playbooks,
   isGuest,
   t,
@@ -123,6 +127,7 @@ export function TaskSpecPanel({
   onRequestMouthIterate,
   onConfirmTask,
   onCancelTask,
+  onStopTask,
 }: TaskSpecPanelProps) {
   const effectiveSelectedId =
     selectedTaskId && tasks.some((item) => item.taskId === selectedTaskId)
@@ -319,20 +324,38 @@ export function TaskSpecPanel({
   const workspaceBoundForTask = Boolean(
     selectedTask?.workspaceId && roomWorkspaces.some((b) => b.workspaceId === selectedTask.workspaceId),
   );
-  const canConfirm = Boolean(
-    !isGuest &&
-    selectedTask &&
-    (selectedTask.status === 'drafting' || selectedTask.status === 'ready') &&
-    workspaceBoundForTask &&
-    latestRevision?.specMarkdown.trim(),
-  );
   const isTerminal = Boolean(
     selectedTask &&
-    (selectedTask.status === 'completed' ||
-      selectedTask.status === 'merged' ||
+    (selectedTask.status === 'merged' ||
       selectedTask.status === 'cancelled' ||
       selectedTask.status === 'archived'),
   );
+  const isRunning = Boolean(
+    selectedTask &&
+    (selectedTask.status === 'dispatching' ||
+      selectedTask.status === 'running' ||
+      selectedTask.status === 'awaiting_approval' ||
+      selectedTask.status === 'verifying'),
+  );
+  const canConfirm = Boolean(
+    !isGuest &&
+    selectedTask &&
+    !isTerminal &&
+    !isRunning &&
+    workspaceBoundForTask &&
+    latestRevision?.specMarkdown.trim() &&
+    (selectedTask.status === 'drafting' ||
+      selectedTask.status === 'ready' ||
+      selectedTask.status === 'stopped' ||
+      selectedTask.status === 'failed' ||
+      selectedTask.status === 'completed'),
+  );
+  const activeHandSession = selectedTask?.activeHandSessionId
+    ? handSessions.find((s) => s.handSessionId === selectedTask.activeHandSessionId) ?? null
+    : null;
+  const boundWorkspace = selectedTask?.workspaceId
+    ? roomWorkspaces.find((b) => b.workspaceId === selectedTask.workspaceId) ?? null
+    : null;
 
   return (
     <div className="ta-task-panel" data-testid="ta-task-panel">
@@ -472,6 +495,31 @@ export function TaskSpecPanel({
           {selectedTask.status === 'queued' && (
             <div className="ta-info-banner" data-testid="ta-task-queued-banner">
               <span>{t('task.queuedBanner')}</span>
+            </div>
+          )}
+
+          {(activeHandSession || selectedTask.headSha || selectedTask.summary || selectedTask.errorMessage) && (
+            <div className="ta-task-exec-meta" data-testid="ta-task-exec-meta">
+              <div className="ta-chip-row">
+                {boundWorkspace && (
+                  <Tag tone={boundWorkspace.workspace.kind === 'main' ? 'neutral' : 'info'}>
+                    {boundWorkspace.workspace.kind} · {boundWorkspace.workspace.branch ?? 'detached'}
+                  </Tag>
+                )}
+                {selectedTask.headSha && <Tag tone="neutral">{selectedTask.headSha}</Tag>}
+                {activeHandSession && (
+                  <Tag tone={activeHandSession.status === 'running' ? 'warning' : 'success'}>
+                    {activeHandSession.handSessionId.slice(0, 10)}
+                    {activeHandSession.externalConvId ? ` · conv:${activeHandSession.externalConvId.slice(0, 8)}` : ''}
+                  </Tag>
+                )}
+              </div>
+              {selectedTask.summary && (
+                <div className="ta-task-exec-summary">{selectedTask.summary}</div>
+              )}
+              {selectedTask.errorMessage && (
+                <div className="ta-form-error">{selectedTask.errorMessage}</div>
+              )}
             </div>
           )}
 
@@ -658,7 +706,19 @@ export function TaskSpecPanel({
           )}
 
           <div className="ta-task-actions">
-            {!isTerminal && (
+            {isRunning && !isGuest && (
+              <Button
+                variant="outline"
+                size="sm"
+                data-testid="ta-task-stop-btn"
+                icon={<IconStopFillRegular size={11} />}
+                disabled={submitting}
+                onClick={() => void onStopTask(selectedTask.taskId).catch(() => {})}
+              >
+                {t('cot.stop')}
+              </Button>
+            )}
+            {!isTerminal && !isRunning && (
               <Button
                 variant="primary"
                 size="sm"

@@ -489,7 +489,6 @@ export class WorkspaceManager {
     this.assertRoomMutationAllowed(existing.roomId, input.actorPeerId);
 
     if (
-      existing.status === 'completed' ||
       existing.status === 'merged' ||
       existing.status === 'cancelled' ||
       existing.status === 'archived'

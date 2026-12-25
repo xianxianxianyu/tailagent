@@ -181,6 +181,8 @@ function rowToTask(row: unknown): TaskRecord {
     patchId: asNullableString(row.patch_id),
     verdict: parseVerdict(row.verdict),
     verifierPeerId: rawVerifier && isPeerId(rawVerifier) ? rawVerifier : null,
+    summary: asNullableString(row.summary),
+    errorMessage: asNullableString(row.error_message),
     createdAt: asNumber(row.created_at),
     updatedAt: asNumber(row.updated_at),
   };
@@ -215,6 +217,7 @@ function rowToHandSession(row: unknown): HandSessionRecord {
     status: parseHandStatus(row.status),
     turnCount: asNumber(row.turn_count, 0),
     lastSummary: asNullableString(row.last_summary),
+    pid: asNullableNumber(row.pid),
     lastHeartbeatAt: asNumber(row.last_heartbeat_at),
     createdAt: asNumber(row.created_at),
   };
@@ -345,6 +348,7 @@ export interface UpsertHandSessionInput {
   readonly status: HandSessionStatus;
   readonly turnCount?: number;
   readonly lastSummary?: string | null;
+  readonly pid?: number | null;
   readonly lastHeartbeatAt: number;
   readonly createdAt: number;
 }
@@ -699,9 +703,19 @@ export class WorkspaceTaskStore {
       const nextPlaybook = input.playbookName !== undefined ? input.playbookName : existing.playbookName;
       const nextMode = input.mode !== undefined ? input.mode : existing.mode;
       const nextWorkspaceId = input.workspaceId !== undefined ? input.workspaceId : existing.workspaceId;
-      const resetConfirm = existing.status === 'queued' || existing.status === 'ready';
+      const resetConfirm =
+        existing.status === 'queued' ||
+        existing.status === 'ready' ||
+        existing.status === 'completed' ||
+        existing.status === 'stopped' ||
+        existing.status === 'failed';
+      const clearConfirmedInFlight =
+        existing.status === 'running' ||
+        existing.status === 'dispatching' ||
+        existing.status === 'awaiting_approval' ||
+        existing.status === 'verifying';
       const nextStatus: TaskStatus = resetConfirm ? 'drafting' : existing.status;
-      const nextConfirmedRev: number | null = resetConfirm ? null : existing.confirmedRev;
+      const nextConfirmedRev: number | null = (resetConfirm || clearConfirmedInFlight) ? null : existing.confirmedRev;
 
       this.db.prepare(`
         INSERT INTO task_revisions (
@@ -776,7 +790,16 @@ export class WorkspaceTaskStore {
           },
         );
       }
-      if (existing.status !== 'drafting' && existing.status !== 'ready') {
+      const canReconfirmFollowup =
+        (existing.status === 'running' ||
+          existing.status === 'dispatching' ||
+          existing.status === 'awaiting_approval' ||
+          existing.status === 'verifying' ||
+          existing.status === 'stopped' ||
+          existing.status === 'failed' ||
+          existing.status === 'completed') &&
+        existing.confirmedRev !== existing.currentRev;
+      if (existing.status !== 'drafting' && existing.status !== 'ready' && !canReconfirmFollowup) {
         throw new TailAgentError(
           'INVALID_TASK_TRANSITION',
           `Task ${existing.taskId} cannot be confirmed from status "${existing.status}"`,
@@ -785,7 +808,7 @@ export class WorkspaceTaskStore {
       }
       this.db.prepare(`
         UPDATE tasks
-        SET status = 'queued', confirmed_rev = ?, updated_at = ?
+        SET status = 'queued', confirmed_rev = ?, error_message = NULL, updated_at = ?
         WHERE task_id = ?
       `).run(existing.currentRev, input.nowMs, existing.taskId);
       return this.getTask(existing.taskId)!;
@@ -900,20 +923,94 @@ export class WorkspaceTaskStore {
     return row ? rowToTaskRevision(row) : undefined;
   }
 
+  saveTaskRevisionBrief(taskId: TaskId, rev: number, briefMarkdown: string): TaskRevisionRecord {
+    const existing = this.getTaskRevision(taskId, rev);
+    if (!existing) {
+      throw new TailAgentError('TASK_REVISION_NOT_FOUND', `Task revision not found: ${taskId} rev ${rev}`, 404);
+    }
+    this.db.prepare(`
+      UPDATE task_revisions
+      SET brief_markdown = ?
+      WHERE task_id = ? AND rev = ?
+    `).run(briefMarkdown, taskId, rev);
+    return this.getTaskRevision(taskId, rev)!;
+  }
+
+  updateTaskExecutionState(
+    taskId: TaskId,
+    patch: {
+      readonly status?: TaskStatus;
+      readonly workspaceId?: WorkspaceId | null;
+      readonly writeLockHeld?: boolean;
+      readonly activeHandSessionId?: HandSessionId | null;
+      readonly authorHandSessionId?: HandSessionId | null;
+      readonly headSha?: string | null;
+      readonly summary?: string | null;
+      readonly errorMessage?: string | null;
+      readonly updatedAt: number;
+    },
+  ): TaskRecord {
+    return this.withTransaction(() => {
+      const existing = this.getTask(taskId);
+      if (!existing) {
+        throw new TailAgentError('TASK_NOT_FOUND', `Task not found: ${taskId}`, 404);
+      }
+      const nextStatus = patch.status ?? existing.status;
+      const nextWsId = patch.workspaceId !== undefined ? patch.workspaceId : existing.workspaceId;
+      const nextLock = patch.writeLockHeld !== undefined ? (patch.writeLockHeld ? 1 : 0) : (existing.writeLockHeld ? 1 : 0);
+      const nextActiveHs = patch.activeHandSessionId !== undefined ? patch.activeHandSessionId : existing.activeHandSessionId;
+      const nextAuthorHs = patch.authorHandSessionId !== undefined ? patch.authorHandSessionId : existing.authorHandSessionId;
+      const nextHeadSha = patch.headSha !== undefined ? patch.headSha : existing.headSha;
+      const nextSummary = patch.summary !== undefined ? patch.summary : existing.summary;
+      const nextError = patch.errorMessage !== undefined ? patch.errorMessage : existing.errorMessage;
+      try {
+        this.db.prepare(`
+          UPDATE tasks
+          SET status = ?, workspace_id = ?, write_lock_held = ?,
+              active_hand_session_id = ?, author_hand_session_id = ?,
+              head_sha = ?, summary = ?, error_message = ?, updated_at = ?
+          WHERE task_id = ?
+        `).run(
+          nextStatus,
+          nextWsId,
+          nextLock,
+          nextActiveHs,
+          nextAuthorHs,
+          nextHeadSha,
+          nextSummary,
+          nextError,
+          patch.updatedAt,
+          taskId,
+        );
+      } catch (err) {
+        if (isWriteLockUniqueConstraintError(err)) {
+          throw new TailAgentError(
+            'WORKSPACE_WRITE_LOCKED',
+            `Workspace ${nextWsId ?? ''} already has an active write task`,
+            409,
+          );
+        }
+        throw err;
+      }
+      return this.getTask(taskId)!;
+    });
+  }
+
   upsertHandSession(input: UpsertHandSessionInput): HandSessionRecord {
     const handSessionId = input.handSessionId ?? makeHandSessionId();
     this.db.prepare(`
       INSERT INTO hand_sessions (
         hand_session_id, peer_id, workspace_id, task_id, runner_kind,
         external_conv_id, role, model, status, turn_count, last_summary,
-        last_heartbeat_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        pid, last_heartbeat_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(hand_session_id) DO UPDATE SET
         task_id = excluded.task_id,
         external_conv_id = COALESCE(excluded.external_conv_id, hand_sessions.external_conv_id),
         status = excluded.status,
         turn_count = excluded.turn_count,
         last_summary = excluded.last_summary,
+        pid = excluded.pid,
         last_heartbeat_at = excluded.last_heartbeat_at
     `).run(
       handSessionId,
@@ -927,6 +1024,7 @@ export class WorkspaceTaskStore {
       input.status,
       input.turnCount ?? 0,
       input.lastSummary ?? null,
+      input.pid ?? null,
       input.lastHeartbeatAt,
       input.createdAt,
     );
@@ -934,10 +1032,91 @@ export class WorkspaceTaskStore {
     return rowToHandSession(row);
   }
 
-  listHandSessions(workspaceId?: WorkspaceId): HandSessionRecord[] {
-    const rows = workspaceId
-      ? this.db.prepare('SELECT * FROM hand_sessions WHERE workspace_id = ? ORDER BY last_heartbeat_at DESC').all(workspaceId)
-      : this.db.prepare('SELECT * FROM hand_sessions ORDER BY last_heartbeat_at DESC').all();
+  getHandSession(handSessionId: HandSessionId): HandSessionRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM hand_sessions WHERE hand_session_id = ?').get(handSessionId);
+    return row ? rowToHandSession(row) : undefined;
+  }
+
+  updateHandSession(
+    handSessionId: HandSessionId,
+    patch: {
+      readonly taskId?: TaskId | null;
+      readonly externalConvId?: string | null;
+      readonly status?: HandSessionStatus;
+      readonly turnCount?: number;
+      readonly lastSummary?: string | null;
+      readonly pid?: number | null;
+      readonly lastHeartbeatAt: number;
+    },
+  ): HandSessionRecord {
+    return this.withTransaction(() => {
+      const existing = this.getHandSession(handSessionId);
+      if (!existing) {
+        throw new TailAgentError('HAND_SESSION_NOT_FOUND', `Hand session not found: ${handSessionId}`, 404);
+      }
+      const nextTaskId = patch.taskId !== undefined ? patch.taskId : existing.taskId;
+      const nextConvId = patch.externalConvId !== undefined ? patch.externalConvId : existing.externalConvId;
+      const nextStatus = patch.status ?? existing.status;
+      const nextTurnCount = patch.turnCount !== undefined ? Math.max(0, Math.floor(patch.turnCount)) : existing.turnCount;
+      const nextSummary = patch.lastSummary !== undefined ? patch.lastSummary : existing.lastSummary;
+      const nextPid = patch.pid !== undefined ? patch.pid : existing.pid;
+      this.db.prepare(`
+        UPDATE hand_sessions
+        SET task_id = ?, external_conv_id = ?, status = ?, turn_count = ?,
+            last_summary = ?, pid = ?, last_heartbeat_at = ?
+        WHERE hand_session_id = ?
+      `).run(
+        nextTaskId,
+        nextConvId,
+        nextStatus,
+        nextTurnCount,
+        nextSummary,
+        nextPid,
+        patch.lastHeartbeatAt,
+        handSessionId,
+      );
+      return this.getHandSession(handSessionId)!;
+    });
+  }
+
+  listHandSessions(
+    filter?:
+      | WorkspaceId
+      | {
+          readonly peerId?: PeerId;
+          readonly workspaceId?: WorkspaceId;
+          readonly taskId?: TaskId;
+          readonly status?: HandSessionStatus;
+        },
+  ): HandSessionRecord[] {
+    if (typeof filter === 'string') {
+      const rows = this.db
+        .prepare('SELECT * FROM hand_sessions WHERE workspace_id = ? ORDER BY last_heartbeat_at DESC')
+        .all(filter);
+      return rows.map((row) => rowToHandSession(row));
+    }
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (filter?.peerId) {
+      clauses.push('peer_id = ?');
+      params.push(filter.peerId);
+    }
+    if (filter?.workspaceId) {
+      clauses.push('workspace_id = ?');
+      params.push(filter.workspaceId);
+    }
+    if (filter?.taskId) {
+      clauses.push('task_id = ?');
+      params.push(filter.taskId);
+    }
+    if (filter?.status) {
+      clauses.push('status = ?');
+      params.push(filter.status);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(`SELECT * FROM hand_sessions ${where} ORDER BY last_heartbeat_at DESC`)
+      .all(...params);
     return rows.map((row) => rowToHandSession(row));
   }
 

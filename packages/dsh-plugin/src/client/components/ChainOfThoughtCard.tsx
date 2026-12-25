@@ -9,6 +9,7 @@ import type { TailAgentLocaleKey } from '../locales.ts';
 interface ChainOfThoughtCardProps {
   readonly mode: 'live' | 'completed';
   readonly trace: AgentExecutionTrace;
+  readonly phase?: string | undefined;
   readonly canStop?: boolean;
   readonly canApprove?: boolean;
   readonly testIdPrefix?: string;
@@ -152,6 +153,7 @@ function renderStepNodeIcon(step: AgentTraceStep) {
 export const ChainOfThoughtCard = memo(function ChainOfThoughtCard({
   mode,
   trace,
+  phase,
   canStop = false,
   canApprove = false,
   testIdPrefix,
@@ -288,6 +290,11 @@ export const ChainOfThoughtCard = memo(function ChainOfThoughtCard({
           >
             @{trace.agentHandle} {headerLabel}
           </span>
+          {phase && (
+            <span className="ta-cot-header-chip ta-cot-phase-chip" data-testid="ta-cot-phase">
+              {phase}
+            </span>
+          )}
           <span className="ta-cot-header-chip">{stepCountLabel}</span>
           <span className="ta-cot-header-timer" data-testid="ta-cot-elapsed">
             {formatElapsedMs(totalElapsedMs)}

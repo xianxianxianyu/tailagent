@@ -310,7 +310,7 @@ export const en = {
   'task.mouthIterateBtn': 'Ask Mouth to Revise',
   'task.confirmDispatch': 'Confirm & Dispatch',
   'task.cancelTask': 'Cancel Task',
-  'task.queuedBanner': 'Queued for Brain execution (M2)',
+  'task.queuedBanner': 'Queued for Brain scheduler',
   'task.needWorkspaceHint': 'Bind and select a room workspace before confirming.',
   'task.conflictTitle': 'Revision conflict (409)',
   'task.conflictDesc': 'Your edit was based on rev {expected}, but the server is now at rev {current}. Nothing was overwritten.',
@@ -324,7 +324,7 @@ export const en = {
 
   'fleet.title': 'Fleet & Assets',
   'fleet.subtitle': 'Per-machine overview of registered Git projects, workspaces, tasks, and model configuration.',
-  'fleet.m2Hint': 'Live Brain/Hand execution telemetry & cross-node dispatch activate in M2/M3.',
+  'fleet.m2Hint': 'Live local Brain/Hand execution is active. Cross-node blind review & scheduled GC arrive in M3.',
   'fleet.registerRepoTitle': 'Register local Git repository',
   'fleet.registerRepoPlaceholder': '/path/to/git-repo',
   'fleet.registerRepoBtn': 'Discover',
@@ -340,6 +340,7 @@ export const en = {
   'fleet.openTask': 'Open',
   'fleet.refreshProject': 'Refresh worktrees',
   'fleet.recentTasks': 'Tasks on this node',
+  'fleet.handSessions': 'Hand sessions',
 
   'settings.title': 'Settings',
   'settings.subtitle': 'Identity, node permissions, model defaults, peer pairing, and local moyu playbooks.',
@@ -378,7 +379,7 @@ export const en = {
   'toast.taskCreated': 'Drafted task rev 1',
   'toast.taskSaved': 'Saved rev {rev}',
   'toast.taskMouthSent': 'Asked Mouth to revise task',
-  'toast.taskConfirmed': 'Task confirmed and queued for Brain (M2)',
+  'toast.taskConfirmed': 'Task confirmed — dispatching via Brain',
   'toast.taskCancelled': 'Task cancelled',
   'toast.settingsSaved': 'Node settings saved',
 } as const;
@@ -695,7 +696,7 @@ export const zh: Record<TailAgentLocaleKey, string> = {
   'task.mouthIterateBtn': '让嘴模型修订',
   'task.confirmDispatch': '确认并派发',
   'task.cancelTask': '取消任务',
-  'task.queuedBanner': '已入队等待脑层执行（M2）',
+  'task.queuedBanner': '已入队等待脑层调度执行',
   'task.needWorkspaceHint': '确认前请先为房间绑定并选择目标工作区。',
   'task.conflictTitle': '版本冲突 (409)',
   'task.conflictDesc': '当前编辑基于 rev {expected}，但服务端已更新为 rev {current}，未覆盖他人改动。',
@@ -709,7 +710,7 @@ export const zh: Record<TailAgentLocaleKey, string> = {
 
   'fleet.title': '设备与资产',
   'fleet.subtitle': '按设备查看已登记的 Git 项目、工作区、任务队列与模型配置。',
-  'fleet.m2Hint': '实时脑/手执行遥测与跨机派发将在 M2/M3 点亮。',
+  'fleet.m2Hint': '本机脑/手执行与实时遥测已启用；跨机盲审与定时 GC 将在 M3 落地。',
   'fleet.registerRepoTitle': '登记本地 Git 仓库',
   'fleet.registerRepoPlaceholder': '/path/to/git-repo',
   'fleet.registerRepoBtn': '发现',
@@ -725,6 +726,7 @@ export const zh: Record<TailAgentLocaleKey, string> = {
   'fleet.openTask': '查看',
   'fleet.refreshProject': '刷新 worktree',
   'fleet.recentTasks': '本机任务',
+  'fleet.handSessions': 'Hand 会话池',
 
   'settings.title': '设置',
   'settings.subtitle': '本机身份、权限与模型默认项、节点配对及本地 moyu playbook 状态。',
@@ -763,7 +765,7 @@ export const zh: Record<TailAgentLocaleKey, string> = {
   'toast.taskCreated': '已创建任务草案 rev 1',
   'toast.taskSaved': '已保存 rev {rev}',
   'toast.taskMouthSent': '已通知嘴模型修订任务单',
-  'toast.taskConfirmed': '任务已确认并入队等待脑层（M2）',
+  'toast.taskConfirmed': '任务已确认，正在由脑层派发执行',
   'toast.taskCancelled': '任务已取消',
   'toast.settingsSaved': '节点设置已保存',
 };

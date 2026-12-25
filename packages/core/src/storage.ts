@@ -703,6 +703,8 @@ export class TailAgentStorage {
         patch_id TEXT,
         verdict TEXT CHECK (verdict IN ('PASS','PASS+NOTES','FAIL')),
         verifier_peer_id TEXT,
+        summary TEXT,
+        error_message TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE,
@@ -741,6 +743,7 @@ export class TailAgentStorage {
         status TEXT NOT NULL CHECK (status IN ('idle','running','awaiting_approval','draining','superseded','closed')),
         turn_count INTEGER NOT NULL DEFAULT 0,
         last_summary TEXT,
+        pid INTEGER,
         last_heartbeat_at INTEGER NOT NULL,
         created_at INTEGER NOT NULL,
         FOREIGN KEY (workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
@@ -775,10 +778,13 @@ export class TailAgentStorage {
     this.ensureColumn('messages', 'sender_device_name', 'TEXT');
     this.ensureColumn('messages', 'trace_json', 'TEXT');
     this.ensureColumn('local_profile', 'node_settings_json', 'TEXT');
+    this.ensureColumn('tasks', 'summary', 'TEXT');
+    this.ensureColumn('tasks', 'error_message', 'TEXT');
+    this.ensureColumn('hand_sessions', 'pid', 'INTEGER');
   }
 
   private ensureColumn(
-    table: 'rooms' | 'room_members' | 'messages' | 'local_profile',
+    table: 'rooms' | 'room_members' | 'messages' | 'local_profile' | 'tasks' | 'hand_sessions',
     column: string,
     definition: string,
   ): void {

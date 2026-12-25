@@ -59,6 +59,8 @@ export interface Config {
   permissionPreset: NodePermissionPreset;
   brainModel: string;
   handModel: string;
+  agyBin?: string;
+  brainAutoDispatch: boolean;
   wakeIdleTimeoutMs: number;
   wakeTimeoutMs: number;
   tailscaleBin?: string;
@@ -84,6 +86,8 @@ export const Config: Schema<Config> = Schema.object({
   permissionPreset: Schema.union(['read-only', 'workspace-write', 'danger-full-access']).default('workspace-write').description('Node-level default execution permission preset.'),
   brainModel: Schema.string().default('gemini-4-neon-high').description('Default Brain CLI model preference.'),
   handModel: Schema.string().default('gemini-4-neon-high').description('Default Hand CLI model preference.'),
+  agyBin: Schema.string().description('Optional explicit path to the agy CLI binary used for Brain preflight and Hand execution.'),
+  brainAutoDispatch: Schema.boolean().default(true).description('Automatically dispatch confirmed tasks through the Brain scheduler and HandRunner.'),
   wakeIdleTimeoutMs: Schema.number().default(DEFAULT_WAKE_IDLE_TIMEOUT_MS).description('Inactivity watchdog timeout between agent steps/tools/chunks (ms).'),
   wakeTimeoutMs: Schema.number().default(DEFAULT_WAKE_TIMEOUT_MS).description('Hard maximum wall-clock ceiling for an in-process agent turn (ms).'),
   tailscaleBin: Schema.string().description('Optional explicit path to the tailscale CLI binary.'),
@@ -112,7 +116,7 @@ export class TailAgentService extends Service {
 
     this.node = new TailAgentNode({
       dataDir,
-      pluginVersion: typeof __TAILAGENT_PLUGIN_VERSION__ === 'string' ? __TAILAGENT_PLUGIN_VERSION__ : '0.4.0',
+      pluginVersion: typeof __TAILAGENT_PLUGIN_VERSION__ === 'string' ? __TAILAGENT_PLUGIN_VERSION__ : '0.5.0',
       ...(config.displayName?.trim() ? { displayName: config.displayName.trim() } : {}),
       ...(config.agentHandle?.trim() ? { agentHandle: config.agentHandle.trim() } : {}),
       peerHost: config.peerHost,
@@ -123,6 +127,8 @@ export class TailAgentService extends Service {
       defaultMaxHops: config.defaultMaxHops,
       pairingCodeTtlMs: config.pairingCodeTtlMs,
       ...(config.tailscaleBin?.trim() ? { tailscaleBin: config.tailscaleBin.trim() } : {}),
+      ...(config.agyBin?.trim() ? { agyBin: config.agyBin.trim() } : {}),
+      brainAutoDispatch: config.brainAutoDispatch !== false,
       defaultNodeSettings: {
         ...(config.defaultWorkspaceRoot?.trim() ? { defaultWorkspaceRoot: config.defaultWorkspaceRoot.trim() } : {}),
         ...(isNodePermissionPreset(config.permissionPreset) ? { permissionPreset: config.permissionPreset } : {}),
@@ -154,6 +160,11 @@ export class TailAgentService extends Service {
       webCtx.effect(() => mountTailAgentWebUi(webCtx, this.node, this.pluginConfig.uiPath), 'tailagent: web UI');
     });
 
+    this.node.setAgentControlHandler({
+      stopRoomTurn: (roomId) => this.node.stopRoomTasks(roomId),
+      decideToolApproval: async (_input) => ({ resolved: false, decision: _input.decision }),
+    });
+
     this.ctx.inject(['agents', 'sessions'], (agentCtx) => {
       const bridge = new DshAgentWakeBridge(agentCtx, this.node, {
         agentPreset: this.pluginConfig.agentPreset,
@@ -165,12 +176,21 @@ export class TailAgentService extends Service {
       });
       this.node.setAgentWakeHandler((req) => bridge.handleWake(req));
       this.node.setAgentControlHandler({
-        stopRoomTurn: (roomId) => bridge.stopRoomTurn(roomId),
+        stopRoomTurn: async (roomId) => {
+          const [mouthRes, brainRes] = await Promise.all([
+            bridge.stopRoomTurn(roomId),
+            this.node.stopRoomTasks(roomId),
+          ]);
+          return { stopped: mouthRes.stopped || brainRes.stopped };
+        },
         decideToolApproval: (input) => bridge.decideToolApproval(input),
       });
       agentCtx.effect(() => async () => {
         this.node.setAgentWakeHandler(null);
-        this.node.setAgentControlHandler(null);
+        this.node.setAgentControlHandler({
+          stopRoomTurn: (roomId) => this.node.stopRoomTasks(roomId),
+          decideToolApproval: async (input) => ({ resolved: false, decision: input.decision }),
+        });
         await bridge.dispose();
       }, 'tailagent: agent wake bridge');
     });

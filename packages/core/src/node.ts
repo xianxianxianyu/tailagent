@@ -20,6 +20,11 @@ import {
   PairingManager,
 } from './pairing.ts';
 import { parsePublicNodeInfo, parseStealthHelloInfo, type WsPromotedHostPeer } from './protocol.ts';
+import { DeterministicControlShell, type StaleRecoverySummary } from './brain/control-shell.ts';
+import { AgyBrainPreflightRunner, type BrainPreflightRunner } from './brain/preflight.ts';
+import { BrainScheduler } from './brain/scheduler.ts';
+import { AgyDirectoryRunner } from './hand/agy-directory-runner.ts';
+import type { HandRunner } from './hand/runner.ts';
 import { PlaybookRegistry } from './playbooks.ts';
 import { RoomEngine } from './rooms.ts';
 import { RoomRouter } from './router.ts';
@@ -59,6 +64,7 @@ import {
   type FleetSnapshot,
   type FleetTaskCounts,
   type GuestAgentPolicy,
+  type HandSessionRecord,
   type InviteId,
   type KnockId,
   type Logger,
@@ -99,6 +105,8 @@ import {
 
 export interface ExtendedTailAgentNodeConfig extends TailAgentNodeConfig {
   readonly tailscaleClient?: TailscaleClient;
+  readonly handRunner?: HandRunner;
+  readonly brainPreflightRunner?: BrainPreflightRunner;
 }
 
 export type JoinLanRoomResult =
@@ -120,6 +128,9 @@ export class TailAgentNode {
   private readonly rooms: RoomEngine;
   private readonly playbooks: PlaybookRegistry;
   private readonly workspaceManager: WorkspaceManager;
+  private readonly controlShell: DeterministicControlShell;
+  private readonly brainScheduler: BrainScheduler;
+  private readonly brainAutoDispatch: boolean;
   private nodeSettings: NodeAgentSettings;
   private readonly tailscaleClient: TailscaleClient;
   private readonly tailnetDiscovery: TailnetDiscovery | null;
@@ -177,6 +188,8 @@ export class TailAgentNode {
       now: this.now,
     });
 
+    this.brainAutoDispatch = config.brainAutoDispatch === true;
+
     this.workspaceManager = new WorkspaceManager({
       localPeerId: this.identity.peerId,
       storage: this.storage,
@@ -193,6 +206,67 @@ export class TailAgentNode {
             task,
             ...(latestRevision ? { latestRevision } : {}),
           }),
+      },
+    });
+
+    this.controlShell = new DeterministicControlShell({
+      localPeerId: this.identity.peerId,
+      storage: this.storage,
+      workspaceManager: this.workspaceManager,
+      now: this.now,
+      callbacks: {
+        onWorkspacesUpdated: (projects, workspaces) =>
+          this.emit({ type: 'workspace.updated', projects, workspaces }),
+        onRoomWorkspacesUpdated: (roomId, workspaces) =>
+          this.emit({ type: 'room.workspaces_updated', roomId, workspaces }),
+        onTaskUpdated: (roomId, task) =>
+          this.emit({ type: 'task.updated', roomId, task }),
+        onHandSessionUpdated: (session) =>
+          this.emit({ type: 'hand_session.updated', session }),
+      },
+    });
+
+    const handRunner: HandRunner = config.handRunner ?? new AgyDirectoryRunner({
+      ...(config.agyBin?.trim() ? { agyBin: config.agyBin.trim() } : {}),
+    });
+    const preflightRunner: BrainPreflightRunner = config.brainPreflightRunner ?? new AgyBrainPreflightRunner({
+      runner: handRunner,
+    });
+
+    this.brainScheduler = new BrainScheduler({
+      localPeerId: this.identity.peerId,
+      storage: this.storage,
+      controlShell: this.controlShell,
+      playbooks: this.playbooks,
+      preflightRunner,
+      handRunner,
+      logger: this.logger,
+      now: this.now,
+      callbacks: {
+        getNodeSettings: () => this.getNodeSettings(),
+        onTaskUpdated: (roomId, task) =>
+          this.emit({ type: 'task.updated', roomId, task }),
+        onHandSessionUpdated: (session) =>
+          this.emit({ type: 'hand_session.updated', session }),
+        onWorkspacesUpdated: (projects, workspaces) =>
+          this.emit({ type: 'workspace.updated', projects, workspaces }),
+        onRoomWorkspacesUpdated: (roomId, workspaces) =>
+          this.emit({ type: 'room.workspaces_updated', roomId, workspaces }),
+        tracePublisher: {
+          publishWorking: ({ roomId, startedAt, phase, trace }) => {
+            this.rooms.publishLocalAgentStatus({ roomId, status: 'working', startedAt, phase, trace });
+          },
+          publishIdle: ({ roomId, startedAt, trace }) => {
+            this.rooms.publishLocalAgentStatus({
+              roomId,
+              status: 'idle',
+              startedAt,
+              ...(trace ? { trace } : {}),
+            });
+          },
+        },
+        postAgentReply: (input) => this.rooms.sendAgentMessage(input),
+        postRoomNotice: (input) => this.rooms.sendSystemNotice(input),
       },
     });
 
@@ -723,6 +797,7 @@ export class TailAgentNode {
     this.syncMdnsInviteAdvertising();
     this.transport.connectAllMatchedPeers();
     this.transport.connectAllRoomHostGrants();
+    this.brainScheduler.start();
     void this.playbooks.list().catch(() => {});
     this.started = true;
     this.logger.info('TailAgent node started', {
@@ -748,6 +823,7 @@ export class TailAgentNode {
     }
     this.knockWaiters.clear();
     this.router.stop();
+    await this.brainScheduler.stop();
     this.rooms.stop();
     await Promise.all([
       this.tailnetDiscovery?.stop(),
@@ -791,6 +867,7 @@ export class TailAgentNode {
       workspaces: this.listWorkspaces(),
       roomWorkspaces: this.workspaceManager.listAllRoomWorkspaces(),
       tasksByRoom: this.workspaceManager.listTasksByRoomMap(),
+      handSessions: this.listHandSessions(),
       playbooksSummary: this.getPlaybooksSummary(),
     };
   }
@@ -941,19 +1018,58 @@ export class TailAgentNode {
     return this.workspaceManager.reviseTask(input);
   }
 
+  isBrainAutoDispatchEnabled(): boolean {
+    return this.brainAutoDispatch;
+  }
+
   confirmTask(input: {
     readonly taskId: TaskId;
     readonly expectedRev: number;
     readonly actorPeerId?: PeerId;
   }): TaskRecord {
-    return this.workspaceManager.confirmTask(input);
+    const updated = this.workspaceManager.confirmTask(input);
+    if (this.brainAutoDispatch && !this.stopped) {
+      this.brainScheduler.enqueueTask(updated.taskId);
+    }
+    return updated;
+  }
+
+  runTask(taskId: TaskId): Promise<TaskRecord> {
+    return this.brainScheduler.runTask(taskId);
+  }
+
+  stopTask(taskId: TaskId): Promise<TaskRecord> {
+    const existing = this.storage.assets.getTask(taskId);
+    if (!existing) {
+      throw new TailAgentError('TASK_NOT_FOUND', `Task not found: ${taskId}`, 404);
+    }
+    this.workspaceManager.assertRoomMutationAllowed(existing.roomId);
+    return this.brainScheduler.stopTask(taskId);
+  }
+
+  stopRoomTasks(roomId: RoomId): Promise<{ readonly stopped: boolean }> {
+    return this.brainScheduler.stopRoomTasks(roomId);
+  }
+
+  listHandSessions(workspaceId?: WorkspaceId): HandSessionRecord[] {
+    return this.storage.assets.listHandSessions(
+      workspaceId ? { peerId: this.identity.peerId, workspaceId } : { peerId: this.identity.peerId },
+    );
+  }
+
+  reconcileStaleSessions(): StaleRecoverySummary {
+    return this.brainScheduler.reconcileStaleSessions();
   }
 
   cancelTask(input: {
     readonly taskId: TaskId;
     readonly actorPeerId?: PeerId;
   }): TaskRecord {
-    return this.workspaceManager.cancelTask(input);
+    const updated = this.workspaceManager.cancelTask(input);
+    if (this.brainScheduler.isTaskRunning(updated.taskId)) {
+      void this.brainScheduler.stopTask(updated.taskId).catch(() => {});
+    }
+    return updated;
   }
 
   acquireTaskWriteLock(taskId: TaskId): TaskRecord {
@@ -1018,6 +1134,7 @@ export class TailAgentNode {
         : {}),
       projects: this.listProjects(),
       workspaces: this.listWorkspaces(),
+      handSessions: this.listHandSessions(),
       roomCount: rooms.length,
       taskCounts: accumulateCounts(allTasks.filter((t) => t.ownerPeerId === selfInfo.peerId)),
       settings: this.getNodeSettings(),
@@ -1888,11 +2005,19 @@ export class TailAgentNode {
     this.rooms.publishLocalAgentStatus(input);
   }
 
-  stopAgentTurn(input: {
+  async stopAgentTurn(input: {
     readonly roomId: RoomId;
     readonly agentMemberId?: MemberId;
   }): Promise<{ readonly stopped: boolean }> {
-    return this.rooms.stopAgentTurn(input);
+    const roomRes = await this.rooms.stopAgentTurn(input);
+    const room = this.storage.getRoom(input.roomId);
+    const localAgent = room?.members.find((m) => m.kind === 'agent' && m.peerId === this.identity.peerId);
+    const targetsLocal = input.agentMemberId === undefined || localAgent?.memberId === input.agentMemberId;
+    if (!targetsLocal) {
+      return roomRes;
+    }
+    const brainRes = await this.brainScheduler.stopRoomTasks(input.roomId);
+    return { stopped: roomRes.stopped || brainRes.stopped };
   }
 
   decideAgentToolApproval(input: {

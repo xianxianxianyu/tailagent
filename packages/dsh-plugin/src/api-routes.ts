@@ -513,6 +513,13 @@ async function dispatchRpc(node: TailAgentNode, action: TailAgentRpcAction, payl
       return node.cancelTask({ taskId: input.taskId });
     }
 
+    case 'taskStop': {
+      if (!isTaskId(input.taskId)) {
+        throw new TailAgentError('INVALID_TASK_ID', `Invalid taskId: ${String(input.taskId)}`, 400);
+      }
+      return node.stopTask(input.taskId);
+    }
+
     case 'nodeSettingsGet':
       return node.getNodeSettings();
 
@@ -585,6 +592,7 @@ const VALID_ACTIONS = new Set<string>([
   'taskRequestMouthIterate',
   'taskConfirm',
   'taskCancel',
+  'taskStop',
   'nodeSettingsGet',
   'nodeSettingsUpdate',
   'fleetSnapshot',

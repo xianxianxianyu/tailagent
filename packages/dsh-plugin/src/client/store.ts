@@ -706,6 +706,9 @@ export class TailAgentClientStore {
               workspaces: event.workspaces,
             },
           });
+          if (prev.activeView === 'fleet') {
+            void this.loadFleet().catch(() => {});
+          }
         }
         return;
 
@@ -763,6 +766,31 @@ export class TailAgentClientStore {
           selectedTaskIdByRoom: nextSelectedByRoom,
           taskDetailById: nextDetailById,
         });
+        if (prev.activeView === 'fleet') {
+          void this.loadFleet().catch(() => {});
+        }
+        return;
+      }
+
+      case 'hand_session.updated': {
+        if (!snap) {
+          void this.refresh();
+          return;
+        }
+        const existing = snap.handSessions ?? [];
+        const nextSessions = [
+          event.session,
+          ...existing.filter((s) => s.handSessionId !== event.session.handSessionId),
+        ].sort((a, b) => b.lastHeartbeatAt - a.lastHeartbeatAt);
+        this.patch({
+          snapshot: {
+            ...snap,
+            handSessions: nextSessions,
+          },
+        });
+        if (prev.activeView === 'fleet') {
+          void this.loadFleet().catch(() => {});
+        }
         return;
       }
 
@@ -1170,6 +1198,19 @@ export class TailAgentClientStore {
 
   cancelTask = async (taskId: string): Promise<TaskRecord> => {
     const task = await rpcCall('taskCancel', { taskId }, this.abort.signal);
+    const prev = this.state.getSnapshot();
+    const existing = prev.taskDetailById[taskId];
+    if (existing) {
+      this.patch({
+        taskDetailById: { ...prev.taskDetailById, [taskId]: { ...existing, task } },
+      });
+    }
+    await this.refresh();
+    return task;
+  };
+
+  stopTask = async (taskId: string): Promise<TaskRecord> => {
+    const task = await rpcCall('taskStop', { taskId }, this.abort.signal);
     const prev = this.state.getSnapshot();
     const existing = prev.taskDetailById[taskId];
     if (existing) {

@@ -368,6 +368,8 @@ export interface TaskRecord {
   readonly patchId: string | null;
   readonly verdict: TaskVerdict | null;
   readonly verifierPeerId: PeerId | null;
+  readonly summary: string | null;
+  readonly errorMessage: string | null;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -403,6 +405,7 @@ export interface HandSessionRecord {
   readonly status: HandSessionStatus;
   readonly turnCount: number;
   readonly lastSummary: string | null;
+  readonly pid: number | null;
   readonly lastHeartbeatAt: number;
   readonly createdAt: number;
 }
@@ -449,6 +452,7 @@ export interface FleetNodeSummary {
   };
   readonly projects: readonly ProjectRecord[];
   readonly workspaces: readonly WorkspaceRecord[];
+  readonly handSessions?: readonly HandSessionRecord[];
   readonly roomCount: number;
   readonly taskCounts: FleetTaskCounts;
   readonly settings?: NodeAgentSettings;
@@ -1002,6 +1006,7 @@ export type TailAgentEvent =
   | { readonly type: 'workspace.updated'; readonly projects: readonly ProjectRecord[]; readonly workspaces: readonly WorkspaceRecord[] }
   | { readonly type: 'room.workspaces_updated'; readonly roomId: RoomId; readonly workspaces: readonly RoomWorkspaceBindingView[] }
   | { readonly type: 'task.updated'; readonly roomId: RoomId; readonly task: TaskRecord; readonly latestRevision?: TaskRevisionRecord }
+  | { readonly type: 'hand_session.updated'; readonly session: HandSessionRecord }
   | { readonly type: 'settings.updated'; readonly settings: NodeAgentSettings };
 
 export interface TailAgentStateSnapshot {
@@ -1030,6 +1035,7 @@ export interface TailAgentStateSnapshot {
   readonly workspaces: readonly WorkspaceRecord[];
   readonly roomWorkspaces: Readonly<Record<string, readonly RoomWorkspaceBindingView[]>>;
   readonly tasksByRoom: Readonly<Record<string, readonly TaskRecord[]>>;
+  readonly handSessions: readonly HandSessionRecord[];
   readonly playbooksSummary: PlaybookCatalogSummary;
 }
 
@@ -1052,6 +1058,8 @@ export interface TailAgentNodeConfig {
   readonly logger?: Logger;
   readonly tailscaleBin?: string;
   readonly moyuBin?: string;
+  readonly agyBin?: string;
+  readonly brainAutoDispatch?: boolean;
   readonly defaultNodeSettings?: Partial<NodeAgentSettings>;
   readonly now?: () => number;
 }

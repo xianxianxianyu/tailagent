@@ -324,6 +324,17 @@ export function TailAgentApp({
     }
   }, [store, t]);
 
+  const handleStopTask = useCallback(async (taskId: string) => {
+    try {
+      const task = await store.stopTask(taskId);
+      store.showToast(formatTemplate(t('toast.agentStopped'), { handle: task.title }), 'info');
+      return task;
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+      throw err;
+    }
+  }, [store, t]);
+
   const handleCreateLanInvite = useCallback(async (input: {
     readonly roomId: string;
     readonly ttlSeconds: number;
@@ -526,6 +537,7 @@ export function TailAgentApp({
               snapshot={state.snapshot}
               roomWorkspaces={roomWorkspaces}
               localWorkspaces={state.snapshot?.workspaces ?? []}
+              handSessions={state.snapshot?.handSessions ?? []}
               tasks={roomTasks}
               selectedTaskId={selectedTaskId}
               taskDetailById={state.taskDetailById}
@@ -547,6 +559,7 @@ export function TailAgentApp({
               onRequestMouthIterate={handleRequestMouthIterate}
               onConfirmTask={handleConfirmTask}
               onCancelTask={handleCancelTask}
+              onStopTask={handleStopTask}
             />
           )}
         </div>

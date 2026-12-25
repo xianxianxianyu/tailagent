@@ -9,6 +9,7 @@ import {
   Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives/client';
 import type {
+  HandSessionRecord,
   PlaybookListResult,
   Room,
   RoomWorkspaceBindingView,
@@ -32,6 +33,7 @@ interface RightDrawerProps {
   readonly snapshot: TailAgentStateSnapshot | null;
   readonly roomWorkspaces: readonly RoomWorkspaceBindingView[];
   readonly localWorkspaces: readonly WorkspaceRecord[];
+  readonly handSessions: readonly HandSessionRecord[];
   readonly tasks: readonly TaskRecord[];
   readonly selectedTaskId: string | null;
   readonly taskDetailById: Readonly<Record<string, TaskDetail>>;
@@ -67,6 +69,7 @@ interface RightDrawerProps {
   readonly onRequestMouthIterate: (taskId: string, instruction: string) => Promise<void>;
   readonly onConfirmTask: (taskId: string, expectedRev: number) => Promise<TaskRecord>;
   readonly onCancelTask: (taskId: string) => Promise<TaskRecord>;
+  readonly onStopTask: (taskId: string) => Promise<TaskRecord>;
 }
 
 export function RightDrawer({
@@ -77,6 +80,7 @@ export function RightDrawer({
   snapshot,
   roomWorkspaces,
   localWorkspaces,
+  handSessions,
   tasks,
   selectedTaskId,
   taskDetailById,
@@ -98,6 +102,7 @@ export function RightDrawer({
   onRequestMouthIterate,
   onConfirmTask,
   onCancelTask,
+  onStopTask,
 }: RightDrawerProps) {
   const [wsPathInput, setWsPathInput] = useState('');
   const [wsSubmitting, setWsSubmitting] = useState(false);
@@ -179,6 +184,7 @@ export function RightDrawer({
             selectedTaskId={selectedTaskId}
             taskDetailById={taskDetailById}
             roomWorkspaces={roomWorkspaces}
+            handSessions={handSessions}
             playbooks={playbooks}
             isGuest={isGuest}
             t={t}
@@ -189,6 +195,7 @@ export function RightDrawer({
             onRequestMouthIterate={onRequestMouthIterate}
             onConfirmTask={onConfirmTask}
             onCancelTask={onCancelTask}
+            onStopTask={onStopTask}
           />
         )}
 

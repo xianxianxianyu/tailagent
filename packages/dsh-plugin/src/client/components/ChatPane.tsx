@@ -798,6 +798,7 @@ export function ChatPane({
                       <ChainOfThoughtCard
                         mode="live"
                         trace={liveTrace}
+                        phase={status.phase}
                         canStop={canStop}
                         canApprove={canApprove}
                         testIdPrefix="ta-cot-live-card"

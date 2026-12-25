@@ -16,6 +16,7 @@ const rootDir = resolve(testDir, '../..');
 const pluginPkg = JSON.parse(readFileSync(resolve(rootDir, 'packages/dsh-plugin/package.json'), 'utf8'));
 const tgzPath = resolve(rootDir, `dist/dsh-tailagent-${pluginPkg.version}.tgz`);
 const mockPluginPath = resolve(testDir, 'mock-llm-plugin.mjs');
+const mockAgyPath = resolve(testDir, 'mock-agy-cli.mjs');
 
 async function getFreePort() {
   return new Promise((resolvePort, reject) => {
@@ -122,6 +123,8 @@ async function startDshNode(opts) {
         TAILAGENT_PORT: String(opts.peerPort),
         TAILAGENT_MDNS: '0',
         TAILAGENT_TAILNET: '0',
+        TAILAGENT_AGY_BIN: mockAgyPath,
+        TAILAGENT_MOCK_AGY_LOG: opts.mockAgyLogPath ?? '',
         TAILAGENT_MOCK_LLM_LOG: opts.mockLogPath,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -245,6 +248,8 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
   const patchB = join(sandbox, 'patch-b.yml');
   const mockLogA = join(sandbox, 'mock-a.jsonl');
   const mockLogB = join(sandbox, 'mock-b.jsonl');
+  const mockAgyLogA = join(sandbox, 'mock-agy-a.jsonl');
+  const mockAgyLogB = join(sandbox, 'mock-agy-b.jsonl');
   const peerPortA = await getFreePort();
   const peerPortB = await getFreePort();
 
@@ -277,6 +282,7 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
       peerPort: peerPortA,
       patchPath: patchA,
       mockLogPath: mockLogA,
+      mockAgyLogPath: mockAgyLogA,
     });
     nodeB = await startDshNode({
       profileName: 'tailagent-e2e-b',
@@ -287,6 +293,7 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
       peerPort: peerPortB,
       patchPath: patchB,
       mockLogPath: mockLogB,
+      mockAgyLogPath: mockAgyLogB,
     });
 
     // 1. Zero extra daemon child processes spawned by TailAgent plugin.
@@ -678,6 +685,7 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
     assert.equal(wsListRes.status, 200);
     assert.equal(wsListRes.json.data.roomWorkspaces.length, 1);
     assert.equal(wsListRes.json.data.roomWorkspaces[0].workspace.kind, 'main');
+    const e2eMainWsId = wsListRes.json.data.roomWorkspaces[0].workspaceId;
 
     await nodeA.rpc('sendMessage', { roomId: m1RoomId, content: '@node-a draft-task-test' });
     await waitFor(async () => {
@@ -720,6 +728,42 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
     assert.equal(confirmRes.json.data.status, 'queued');
     assert.equal(confirmRes.json.data.confirmedRev, 2);
 
+    // M2 E2E: wait for Brain preflight -> Hand execution -> completed + Agent summary with trace + handSessions in fleet.
+    await waitFor(async () => {
+      const detail = await nodeA.rpc('taskDetail', { taskId: draftedTask.taskId });
+      return detail.json?.data?.task?.status === 'completed';
+    }, 'M2 Brain->Hand task completion', 12_000);
+
+    const completedDetail = (await nodeA.rpc('taskDetail', { taskId: draftedTask.taskId })).json.data;
+    assert.ok(completedDetail.task.activeHandSessionId, 'Expected activeHandSessionId after execution');
+    assert.ok(completedDetail.task.summary, 'Expected persisted task summary');
+    assert.ok(completedDetail.revisions.at(-1).briefMarkdown, 'Expected Brain Execution Brief saved on rev 2');
+
+    const m1MsgsAfter = (await nodeA.rpc('roomMessages', { roomId: m1RoomId })).json.data;
+    const summaryMsg = m1MsgsAfter.find((m) => m.senderKind === 'agent' && m.content.includes('Task Completed'));
+    assert.ok(summaryMsg, 'Expected Agent identity summary message in room');
+    assert.ok(summaryMsg.trace && summaryMsg.trace.steps.length > 0, 'Expected persisted CoT trace on summary message');
+
+    // M2 E2E: follow-up rev 3 reuses warm reader hand_session (--resume <convId>).
+    const rev3Res = await nodeA.rpc('taskRevise', {
+      taskId: draftedTask.taskId,
+      expectedRev: 2,
+      specMarkdown: '## Goal\nFollow-up rev 3 investigation',
+      changeNote: 'Follow-up check',
+    });
+    assert.equal(rev3Res.status, 200);
+    const confirm3Res = await nodeA.rpc('taskConfirm', { taskId: draftedTask.taskId, expectedRev: 3 });
+    assert.equal(confirm3Res.status, 200);
+    await waitFor(async () => {
+      const detail = await nodeA.rpc('taskDetail', { taskId: draftedTask.taskId });
+      return detail.json?.data?.task?.status === 'completed' && detail.json?.data?.task?.confirmedRev === 3;
+    }, 'M2 rev 3 follow-up resume completion', 12_000);
+    const agyLogEntries = readJsonLines(mockAgyLogA);
+    assert.ok(
+      agyLogEntries.some((entry) => Boolean(entry.resumedConvId)),
+      'Expected rev 3 follow-up to invoke mock agy with --resume',
+    );
+
     const settingsRes = await nodeA.rpc('nodeSettingsUpdate', {
       defaultWorkspaceRoot: e2eRepo,
       permissionPreset: 'workspace-write',
@@ -730,8 +774,33 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
 
     const fleetRes = await nodeA.rpc('fleetSnapshot');
     assert.equal(fleetRes.status, 200);
-    assert.equal(fleetRes.json.data.nodes[0].taskCounts.queued, 1);
+    assert.ok(fleetRes.json.data.nodes[0].taskCounts.done >= 1);
+    assert.ok((fleetRes.json.data.nodes[0].handSessions?.length ?? 0) >= 1, 'Expected handSessions in fleetSnapshot');
     assert.equal(fleetRes.json.data.nodes[0].projects.length, 1);
+
+    // M2 E2E: slow task -> live CoT status -> manual Stop -> clean stopped + lock release.
+    const slowCreate = await nodeA.rpc('taskCreate', {
+      roomId: m1RoomId,
+      title: 'Slow Stop Verification',
+      playbookName: 'investigation',
+      specMarkdown: '## Goal\nSLEEP_FOR_STOP until user stops',
+      workspaceId: e2eMainWsId,
+    });
+    assert.equal(slowCreate.status, 200);
+    const slowTaskId = slowCreate.json.data.task.taskId;
+    await nodeA.rpc('taskConfirm', { taskId: slowTaskId, expectedRev: 1 });
+    await waitFor(async () => {
+      const s = await nodeA.rpc('state');
+      return s.json?.data?.agentStatuses?.some((st) => st.roomId === m1RoomId && st.status === 'working');
+    }, 'live CoT working status during slow Hand task', 10_000);
+    const stopTurnRes = await nodeA.rpc('stopAgentTurn', { roomId: m1RoomId });
+    assert.equal(stopTurnRes.status, 200);
+    await waitFor(async () => {
+      const detail = await nodeA.rpc('taskDetail', { taskId: slowTaskId });
+      return detail.json?.data?.task?.status === 'stopped';
+    }, 'slow task converged to stopped after stopAgentTurn', 10_000);
+    const slowAfter = (await nodeA.rpc('taskDetail', { taskId: slowTaskId })).json.data.task;
+    assert.equal(slowAfter.writeLockHeld, false);
 
     // 9c. v0.3.0 E2E: LAN room invite (ta:// link) + knock-to-join + zero pre-join history + approve_on_mention + kick/revoke.
     const guestRoomRes = await nodeA.rpc('createRoom', { name: 'LAN Guest Room', peerIds: [] });

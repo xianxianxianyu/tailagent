@@ -244,17 +244,24 @@ export function registerMouthTools(ctx: Context, node: TailAgentNode): () => voi
             }
             const detail = node.getTaskDetail(args.taskId);
             const task = detail.task;
-            if (task.confirmedRev === null || task.confirmedRev !== task.currentRev || task.status !== 'queued') {
+            if (
+              task.confirmedRev === null ||
+              task.confirmedRev !== task.currentRev ||
+              (task.status !== 'queued' && task.status !== 'dispatching' && task.status !== 'running')
+            ) {
               throw new TailAgentError(
                 'TASK_NOT_CONFIRMED',
                 `Task ${task.taskId} rev ${task.currentRev} has not been explicitly confirmed by the human in the Task Panel yet.`,
                 409,
               );
             }
+            if (task.status === 'queued' && node.isBrainAutoDispatchEnabled()) {
+              void node.runTask(task.taskId).catch(() => {});
+            }
             return toJsonValue({
-              status: 'queued',
+              status: task.status,
               task,
-              note: 'Queued for Brain execution (M2)',
+              note: 'Dispatched to Brain scheduler',
             });
           } catch (err) {
             rethrowMouthToolError(err);

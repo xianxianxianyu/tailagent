@@ -60,6 +60,7 @@ function buildFallbackFleet(snapshot: TailAgentStateSnapshot | null): FleetSnaps
     ...(snapshot.self.tailscale ? { tailscale: snapshot.self.tailscale } : {}),
     projects: snapshot.projects ?? [],
     workspaces: snapshot.workspaces ?? [],
+    handSessions: snapshot.handSessions ?? [],
     roomCount: snapshot.rooms.length,
     taskCounts: countFor(snapshot.self.peerId),
     settings: snapshot.nodeSettings,
@@ -260,6 +261,31 @@ export function FleetView({
                           );
                         })}
                       </div>
+                    )}
+
+                    {(node.handSessions ?? []).length > 0 && (
+                      <>
+                        <div className="ta-subhead-inline">{t('fleet.handSessions')}</div>
+                        <div className="ta-fleet-task-list" data-testid="ta-fleet-hand-sessions">
+                          {(node.handSessions ?? []).slice(0, 8).map((hs) => (
+                            <div key={hs.handSessionId} className="ta-fleet-task-row">
+                              <div className="ta-fleet-task-info">
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                                  <StateDot state={hs.status === 'running' ? 'ongoing' : 'done'} size={6} />
+                                  <strong>{hs.runnerKind} · {hs.role}</strong>
+                                  <span className="ta-mono-muted">{hs.model}</span>
+                                </span>
+                                <span className="ta-mono-muted">
+                                  {hs.handSessionId.slice(0, 10)}
+                                  {hs.externalConvId ? ` · conv:${hs.externalConvId.slice(0, 8)}` : ''}
+                                  {` · ${hs.turnCount} turns`}
+                                </span>
+                              </div>
+                              <Tag tone={hs.status === 'running' ? 'warning' : 'neutral'}>{hs.status}</Tag>
+                            </div>
+                          ))}
+                        </div>
+                      </>
                     )}
 
                     {nodeTasks.length > 0 && (

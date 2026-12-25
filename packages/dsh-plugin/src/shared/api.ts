@@ -16,6 +16,9 @@ import type {
   FleetSnapshot,
   FleetTaskCounts,
   GuestAgentPolicy,
+  HandSessionRecord,
+  HandSessionRole,
+  HandSessionStatus,
   MatchedPeer,
   NodeAgentSettings,
   NodePermissionPreset,
@@ -70,6 +73,9 @@ export type {
   FleetSnapshot,
   FleetTaskCounts,
   GuestAgentPolicy,
+  HandSessionRecord,
+  HandSessionRole,
+  HandSessionStatus,
   MatchedPeer,
   NodeAgentSettings,
   NodePermissionPreset,
@@ -333,6 +339,10 @@ export interface TailAgentRpcMap {
     output: TaskRecord;
   };
   taskCancel: {
+    input: { readonly taskId: string };
+    output: TaskRecord;
+  };
+  taskStop: {
     input: { readonly taskId: string };
     output: TaskRecord;
   };
