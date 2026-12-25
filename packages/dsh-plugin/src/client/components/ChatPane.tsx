@@ -33,6 +33,8 @@ import {
   formatTemplate,
   memberDisplayName,
   peerBadgeInfo,
+  resolveHumanDevicesInfo,
+  resolveMessageMember,
   shouldGroupMessage,
 } from '../utils.ts';
 import { MessageBody } from './MessageBody.tsx';
@@ -217,10 +219,9 @@ export function ChatPane({
     if (!room) return [];
     const handles = extractMentionHandles(draft);
     if (handles.length === 0) return [];
-    const localHumanId = snapshot ? `mb_${snapshot.self.peerId}:human` : null;
     const agents = new Map(
       room.members
-        .filter((m) => m.kind === 'agent' && m.memberId !== localHumanId)
+        .filter((m) => m.kind === 'agent')
         .map((m) => [m.handle.toLowerCase(), m.handle]),
     );
     const woken: string[] = [];
@@ -229,16 +230,12 @@ export function ChatPane({
       if (actual) woken.push(`@${actual}`);
     }
     return woken;
-  }, [room, draft, snapshot]);
+  }, [room, draft]);
 
   const latestMessage = messages.at(-1);
   const currentHop = latestMessage?.senderKind === 'agent' ? latestMessage.hop : 0;
   const maxHops = room?.maxHops ?? 6;
   const isOwner = Boolean(room && snapshot && room.ownerPeerId === snapshot.self.peerId);
-  const memberById = useMemo(
-    () => new Map((room?.members ?? []).map((m) => [m.memberId, m])),
-    [room?.members],
-  );
 
   const handleSubmit = useCallback(async () => {
     if (!room || sending) return;
@@ -417,11 +414,16 @@ export function ChatPane({
               }
 
               const prev = messages[idx - 1];
-              const grouped = shouldGroupMessage(prev, msg);
-              const member = memberById.get(msg.senderMemberId);
+              const grouped = shouldGroupMessage(prev, msg, room);
+              const member = resolveMessageMember(msg, room);
+              const effectiveMemberId = member?.memberId ?? msg.senderMemberId;
+              const effectiveHandle = member?.handle ?? msg.senderHandle;
               const displayName = memberDisplayName(member, msg.senderHandle);
-              const peerInfo = peerBadgeInfo(msg.senderPeerId, snapshot);
+              const devicePeerId = msg.senderDevicePeerId ?? msg.senderPeerId;
+              const peerInfo = peerBadgeInfo(devicePeerId, snapshot);
+              const deviceName = msg.senderDeviceName || peerInfo.machine;
               const isAgent = msg.senderKind === 'agent';
+              const isMultiDeviceHuman = !isAgent && Boolean(member && (member.devicePeerIds?.length ?? 0) > 1);
               const isH2hZeroToken = msg.senderKind === 'human' && msg.mentions.length === 0;
 
               return (
@@ -436,7 +438,7 @@ export function ChatPane({
                     ) : (
                       <div
                         className={`ta-avatar${isAgent ? ' ta-agent' : ''}`}
-                        style={{ background: avatarBackground(msg.senderMemberId) }}
+                        style={{ background: avatarBackground(effectiveMemberId) }}
                         aria-hidden="true"
                       >
                         {avatarInitials(displayName)}
@@ -450,8 +452,12 @@ export function ChatPane({
                         <Tag tone={isAgent ? 'info' : 'neutral'}>
                           {isAgent ? t('msg.agent') : t('msg.human')}
                         </Tag>
-                        <span className="ta-msg-handle">@{msg.senderHandle}</span>
-                        <span className="ta-msg-machine">{peerInfo.machine}</span>
+                        <span className="ta-msg-handle">@{effectiveHandle}</span>
+                        <span className={isMultiDeviceHuman ? 'ta-msg-via' : 'ta-msg-machine'}>
+                          {isMultiDeviceHuman
+                            ? formatTemplate(t('msg.viaDevice'), { device: deviceName })
+                            : deviceName}
+                        </span>
                         <span className="ta-msg-time">{formatShortTime(msg.createdAt)}</span>
                         {isH2hZeroToken && (
                           <span className="ta-msg-token-chip">{t('msg.zeroTokens')}</span>
@@ -522,7 +528,10 @@ export function ChatPane({
                 <div className="ta-mention-group">{t('composer.mentionHumans')}</div>
                 {mentionOptions.humans.map((m) => {
                   const flatIdx = mentionOptions.flat.indexOf(m);
-                  const peerInfo = peerBadgeInfo(m.peerId, snapshot);
+                  const humanInfo = resolveHumanDevicesInfo(m, snapshot);
+                  const badgeText = humanInfo.deviceIds.length > 1
+                    ? formatTemplate(t('drawer.devicesCount'), { count: humanInfo.deviceIds.length })
+                    : humanInfo.primaryLabel;
                   return (
                     <button
                       key={m.memberId}
@@ -538,9 +547,9 @@ export function ChatPane({
                       <span className="ta-mention-option-main">
                         <Tag tone="neutral">{t('msg.human')}</Tag>
                         <span className="ta-mention-option-handle">@{m.handle}</span>
-                        <span className="ta-mention-option-name">{peerInfo.machine}</span>
+                        <span className="ta-mention-option-name">{memberDisplayName(m, m.handle)}</span>
                       </span>
-                      <Tag tone="neutral">{peerInfo.label}</Tag>
+                      <Tag tone={humanInfo.deviceIds.length > 1 ? 'info' : 'neutral'}>{badgeText}</Tag>
                     </button>
                   );
                 })}

@@ -7,6 +7,8 @@ import { registerTailAgentTools } from './tools.ts';
 import { DshAgentWakeBridge } from './wake.ts';
 import { mountTailAgentWebUi } from './web-ui.ts';
 
+declare const __TAILAGENT_PLUGIN_VERSION__: string | undefined;
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
     tailagent: TailAgentService;
@@ -70,6 +72,7 @@ export class TailAgentService extends Service {
 
     this.node = new TailAgentNode({
       dataDir,
+      pluginVersion: typeof __TAILAGENT_PLUGIN_VERSION__ === 'string' ? __TAILAGENT_PLUGIN_VERSION__ : '0.2.2',
       ...(config.displayName?.trim() ? { displayName: config.displayName.trim() } : {}),
       ...(config.agentHandle?.trim() ? { agentHandle: config.agentHandle.trim() } : {}),
       peerHost: config.peerHost,

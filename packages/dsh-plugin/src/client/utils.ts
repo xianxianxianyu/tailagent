@@ -60,12 +60,75 @@ export function hasRichMarkdown(content: string): boolean {
   return false;
 }
 
-export function shouldGroupMessage(prev: RoomMessage | undefined, curr: RoomMessage): boolean {
+export function getMemberDevicePeerIds(member: RoomMember): readonly string[] {
+  if (member.devicePeerIds && member.devicePeerIds.length > 0) {
+    return member.devicePeerIds;
+  }
+  return [member.peerId];
+}
+
+export function resolveMessageMember(msg: RoomMessage, room: Room | null): RoomMember | undefined {
+  if (!room) return undefined;
+  const direct = room.members.find((m) => m.memberId === msg.senderMemberId);
+  if (direct) return direct;
+  if (msg.senderKind === 'human') {
+    const devicePeerId = msg.senderDevicePeerId ?? msg.senderPeerId;
+    return room.members.find(
+      (m) => m.kind === 'human' && getMemberDevicePeerIds(m).includes(devicePeerId),
+    );
+  }
+  if (msg.senderKind === 'agent') {
+    return room.members.find((m) => m.kind === 'agent' && m.peerId === msg.senderPeerId);
+  }
+  return undefined;
+}
+
+export function resolveHumanDevicesInfo(
+  member: RoomMember,
+  snapshot: TailAgentStateSnapshot | null,
+): {
+  readonly deviceIds: readonly string[];
+  readonly deviceNames: readonly string[];
+  readonly anyOnline: boolean;
+  readonly hasLocal: boolean;
+  readonly allLocal: boolean;
+  readonly primaryLabel: string;
+  readonly primaryTrust: 'local' | 'tailnet' | 'shared' | 'lan';
+} {
+  const deviceIds = getMemberDevicePeerIds(member);
+  const infos = deviceIds.map((id) => peerBadgeInfo(id, snapshot));
+  const localPeerId = snapshot?.self.peerId ?? null;
+  const hasLocal = localPeerId !== null && deviceIds.includes(localPeerId);
+  const allLocal = localPeerId !== null && deviceIds.every((id) => id === localPeerId);
+  const anyOnline = infos.some((info) => info.online);
+  const deviceNames = infos.map((info) => info.machine);
+  const primary = infos[0] ?? { label: 'LAN', trust: 'lan' as const };
+  const primaryTrust = hasLocal ? 'local' : primary.trust;
+  const primaryLabel = hasLocal ? 'Local' : primary.label;
+  return {
+    deviceIds,
+    deviceNames,
+    anyOnline,
+    hasLocal,
+    allLocal,
+    primaryLabel,
+    primaryTrust,
+  };
+}
+
+export function shouldGroupMessage(prev: RoomMessage | undefined, curr: RoomMessage, room: Room | null = null): boolean {
   if (!prev) return false;
   if (curr.senderKind === 'system' || prev.senderKind === 'system') return false;
-  if (prev.senderMemberId !== curr.senderMemberId) return false;
+  const prevMemberId = resolveMessageMember(prev, room)?.memberId ?? prev.senderMemberId;
+  const currMemberId = resolveMessageMember(curr, room)?.memberId ?? curr.senderMemberId;
+  if (prevMemberId !== currMemberId) return false;
   if (prev.senderKind !== curr.senderKind) return false;
   if (prev.hop !== curr.hop) return false;
+  if (curr.senderKind === 'human') {
+    const prevDevice = prev.senderDevicePeerId ?? prev.senderPeerId;
+    const currDevice = curr.senderDevicePeerId ?? curr.senderPeerId;
+    if (prevDevice !== currDevice) return false;
+  }
   return curr.createdAt - prev.createdAt < 5 * 60 * 1000;
 }
 

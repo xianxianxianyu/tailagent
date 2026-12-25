@@ -2,6 +2,8 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  getMemberDevicePeerIds,
+  isPeerId,
   isRecord,
   parseChainId,
   parseMemberId,
@@ -109,13 +111,28 @@ function rowToTombstone(row: unknown): DismatchTombstone {
 
 function rowToMember(row: unknown): RoomMember {
   if (!isRecord(row)) throw new Error('Invalid room_member row');
+  const peerId = parsePeerId(row.peer_id);
+  const kind = parseMemberKind(row.kind);
+  const accountKey = asNullableString(row.account_key);
+  const rawDeviceJson = asNullableString(row.device_peer_ids_json);
+  let devicePeerIds: PeerId[] | undefined;
+  if (rawDeviceJson) {
+    const parsed = parseStringArray(rawDeviceJson).filter((id): id is PeerId => isPeerId(id));
+    if (kind === 'human') {
+      devicePeerIds = [...new Set([peerId, ...parsed])];
+    } else if (parsed.length > 0) {
+      devicePeerIds = [...new Set(parsed)];
+    }
+  }
   return {
     memberId: parseMemberId(row.member_id),
-    peerId: parsePeerId(row.peer_id),
-    kind: parseMemberKind(row.kind),
+    peerId,
+    kind,
     handle: asString(row.handle),
     displayName: asString(row.display_name),
     joinedAt: asNumber(row.joined_at),
+    ...(accountKey ? { accountKey } : {}),
+    ...(devicePeerIds ? { devicePeerIds } : {}),
   };
 }
 
@@ -126,6 +143,9 @@ function rowToMessage(row: unknown): RoomMessage {
   for (const item of rawMentions) {
     mentions.push(parseMemberId(item));
   }
+  const rawDevicePeerId = asNullableString(row.sender_device_peer_id);
+  const senderDevicePeerId = rawDevicePeerId && isPeerId(rawDevicePeerId) ? rawDevicePeerId : undefined;
+  const senderDeviceName = asNullableString(row.sender_device_name);
   return {
     roomId: parseRoomId(row.room_id),
     seq: asNumber(row.seq),
@@ -140,6 +160,8 @@ function rowToMessage(row: unknown): RoomMessage {
     maxHops: asNumber(row.max_hops),
     chainId: parseChainId(row.chain_id),
     createdAt: asNumber(row.created_at),
+    ...(senderDevicePeerId ? { senderDevicePeerId } : {}),
+    ...(senderDeviceName ? { senderDeviceName } : {}),
   };
 }
 
@@ -170,8 +192,16 @@ export interface AppendRoomMessageInput {
   readonly maxHops: number;
   readonly chainId: ChainId;
   readonly createdAt: number;
+  readonly senderDevicePeerId?: PeerId;
+  readonly senderDeviceName?: string;
   readonly resetCircuitBreaker?: boolean;
   readonly setCircuitBrokenChainId?: ChainId | null;
+}
+
+export interface LocalProfileRecord {
+  readonly displayName: string;
+  readonly agentHandle: string;
+  readonly updatedAt: number;
 }
 
 export class TailAgentStorage {
@@ -249,6 +279,8 @@ export class TailAgentStorage {
         handle TEXT NOT NULL,
         display_name TEXT NOT NULL,
         joined_at INTEGER NOT NULL,
+        account_key TEXT,
+        device_peer_ids_json TEXT,
         PRIMARY KEY (room_id, member_id),
         FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
       );
@@ -269,6 +301,8 @@ export class TailAgentStorage {
         max_hops INTEGER NOT NULL,
         chain_id TEXT NOT NULL,
         created_at INTEGER NOT NULL,
+        sender_device_peer_id TEXT,
+        sender_device_name TEXT,
         PRIMARY KEY (room_id, seq),
         FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
       );
@@ -289,7 +323,53 @@ export class TailAgentStorage {
       );
 
       CREATE INDEX IF NOT EXISTS idx_tailnet_intents_expires_at ON tailnet_intents(expires_at);
+
+      CREATE TABLE IF NOT EXISTS local_profile (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        display_name TEXT NOT NULL,
+        agent_handle TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
+
+    this.ensureColumn('room_members', 'account_key', 'TEXT');
+    this.ensureColumn('room_members', 'device_peer_ids_json', 'TEXT');
+    this.ensureColumn('messages', 'sender_device_peer_id', 'TEXT');
+    this.ensureColumn('messages', 'sender_device_name', 'TEXT');
+  }
+
+  private ensureColumn(table: 'room_members' | 'messages', column: string, definition: string): void {
+    const columns = this.db.prepare(`PRAGMA table_info(${table})`).all();
+    const exists = columns.some((row) => isRecord(row) && row.name === column);
+    if (!exists) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  }
+
+  getLocalProfile(): LocalProfileRecord | undefined {
+    const row = this.db
+      .prepare('SELECT display_name, agent_handle, updated_at FROM local_profile WHERE id = 1')
+      .get();
+    if (!isRecord(row)) return undefined;
+    const displayName = asString(row.display_name).trim();
+    const agentHandle = asString(row.agent_handle).trim();
+    if (!displayName || !agentHandle) return undefined;
+    return {
+      displayName,
+      agentHandle,
+      updatedAt: asNumber(row.updated_at),
+    };
+  }
+
+  setLocalProfile(input: LocalProfileRecord): void {
+    this.db.prepare(`
+      INSERT INTO local_profile (id, display_name, agent_handle, updated_at)
+      VALUES (1, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        display_name = excluded.display_name,
+        agent_handle = excluded.agent_handle,
+        updated_at = excluded.updated_at
+    `).run(input.displayName, input.agentHandle, input.updatedAt);
   }
 
   private withTransaction<T>(fn: () => T): T {
@@ -499,10 +579,15 @@ export class TailAgentStorage {
 
       this.db.prepare('DELETE FROM room_members WHERE room_id = ?').run(room.roomId);
       const insertMember = this.db.prepare(`
-        INSERT INTO room_members (room_id, member_id, peer_id, kind, handle, display_name, joined_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO room_members (
+          room_id, member_id, peer_id, kind, handle, display_name, joined_at,
+          account_key, device_peer_ids_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const member of room.members) {
+        const deviceJson = member.devicePeerIds && member.devicePeerIds.length > 0
+          ? JSON.stringify([...new Set(member.devicePeerIds)])
+          : null;
         insertMember.run(
           room.roomId,
           member.memberId,
@@ -511,6 +596,8 @@ export class TailAgentStorage {
           member.handle,
           member.displayName,
           member.joinedAt,
+          member.accountKey ?? null,
+          deviceJson,
         );
       }
       return this.getRoom(room.roomId)!;
@@ -563,17 +650,80 @@ export class TailAgentStorage {
     return rooms;
   }
 
-  removePeerFromRoom(roomId: RoomId, peerId: PeerId, updatedAt: number): { removedMembers: RoomMember[]; room: Room | undefined } {
+  removePeerFromRoom(
+    roomId: RoomId,
+    peerId: PeerId,
+    updatedAt: number,
+  ): { removedMembers: RoomMember[]; changed: boolean; room: Room | undefined } {
     return this.withTransaction(() => {
-      const existingRows = this.db
-        .prepare('SELECT * FROM room_members WHERE room_id = ? AND peer_id = ?')
-        .all(roomId, peerId);
-      const removedMembers = existingRows.map((r) => rowToMember(r));
-      if (removedMembers.length > 0) {
-        this.db.prepare('DELETE FROM room_members WHERE room_id = ? AND peer_id = ?').run(roomId, peerId);
+      const room = this.getRoom(roomId);
+      if (!room) {
+        return { removedMembers: [], changed: false, room: undefined };
+      }
+
+      const removedMembers: RoomMember[] = [];
+      const nextMembers: RoomMember[] = [];
+      let changed = false;
+
+      for (const member of room.members) {
+        if (member.kind === 'agent') {
+          if (member.peerId === peerId) {
+            removedMembers.push(member);
+            changed = true;
+          } else {
+            nextMembers.push(member);
+          }
+          continue;
+        }
+
+        const devices = getMemberDevicePeerIds(member);
+        if (!devices.includes(peerId)) {
+          nextMembers.push(member);
+          continue;
+        }
+
+        const remaining = devices.filter((id) => id !== peerId);
+        changed = true;
+        if (remaining.length === 0) {
+          removedMembers.push(member);
+          continue;
+        }
+        const nextPrimaryPeerId = remaining[0]!;
+        nextMembers.push({
+          ...member,
+          peerId: nextPrimaryPeerId,
+          devicePeerIds: remaining,
+        });
+      }
+
+      if (changed) {
+        this.db.prepare('DELETE FROM room_members WHERE room_id = ?').run(roomId);
+        const insertMember = this.db.prepare(`
+          INSERT INTO room_members (
+            room_id, member_id, peer_id, kind, handle, display_name, joined_at,
+            account_key, device_peer_ids_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const member of nextMembers) {
+          const deviceJson = member.devicePeerIds && member.devicePeerIds.length > 0
+            ? JSON.stringify([...new Set(member.devicePeerIds)])
+            : null;
+          insertMember.run(
+            roomId,
+            member.memberId,
+            member.peerId,
+            member.kind,
+            member.handle,
+            member.displayName,
+            member.joinedAt,
+            member.accountKey ?? null,
+            deviceJson,
+          );
+        }
         this.db.prepare('UPDATE rooms SET updated_at = ? WHERE room_id = ?').run(updatedAt, roomId);
       }
-      return { removedMembers, room: this.getRoom(roomId) };
+
+      return { removedMembers, changed, room: this.getRoom(roomId) };
     });
   }
 
@@ -607,8 +757,8 @@ export class TailAgentStorage {
         INSERT INTO messages (
           room_id, seq, message_id, sender_member_id, sender_peer_id,
           sender_kind, sender_handle, content, mentions_json, hop,
-          max_hops, chain_id, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          max_hops, chain_id, created_at, sender_device_peer_id, sender_device_name
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         input.roomId,
         seq,
@@ -623,6 +773,8 @@ export class TailAgentStorage {
         input.maxHops,
         input.chainId,
         input.createdAt,
+        input.senderDevicePeerId ?? null,
+        input.senderDeviceName ?? null,
       );
 
       this.db.prepare(`
@@ -657,8 +809,8 @@ export class TailAgentStorage {
         INSERT INTO messages (
           room_id, seq, message_id, sender_member_id, sender_peer_id,
           sender_kind, sender_handle, content, mentions_json, hop,
-          max_hops, chain_id, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          max_hops, chain_id, created_at, sender_device_peer_id, sender_device_name
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         message.roomId,
         message.seq,
@@ -673,6 +825,8 @@ export class TailAgentStorage {
         message.maxHops,
         message.chainId,
         message.createdAt,
+        message.senderDevicePeerId ?? null,
+        message.senderDeviceName ?? null,
       );
 
       const nextSeq = Math.max(room.nextSeq, message.seq + 1);

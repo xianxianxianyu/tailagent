@@ -66,12 +66,35 @@ export function verifyEd25519Signature(
   }
 }
 
+export function deriveHumanDisplayNameFromLogin(login: string): string {
+  const trimmed = login.trim();
+  const atIdx = trimmed.indexOf('@');
+  if (atIdx > 0) {
+    const localPart = trimmed.slice(0, atIdx).trim();
+    if (localPart) return localPart;
+  }
+  return trimmed || 'human';
+}
+
+export function deriveHumanHandleFromLogin(login: string): string {
+  return sanitizeAgentHandle(deriveHumanDisplayNameFromLogin(login));
+}
+
+export function saveIdentityFile(dataDir: string, identityData: NodeIdentityData): void {
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const filePath = join(dataDir, 'identity.json');
+  const tmpPath = `${filePath}.${randomBytes(6).toString('hex')}.tmp`;
+  writeFileSync(tmpPath, `${JSON.stringify(identityData, null, 2)}\n`, { mode: 0o600 });
+  chmodSync(tmpPath, 0o600);
+  renameSync(tmpPath, filePath);
+}
+
 export class LocalIdentity {
-  readonly data: NodeIdentityData;
+  private _data: NodeIdentityData;
   private readonly privateKeyObj: ReturnType<typeof createPrivateKey>;
 
   constructor(data: NodeIdentityData) {
-    this.data = data;
+    this._data = data;
     this.privateKeyObj = createPrivateKey({
       key: Buffer.from(data.privateKey, 'base64'),
       format: 'der',
@@ -79,20 +102,33 @@ export class LocalIdentity {
     });
   }
 
+  get data(): NodeIdentityData {
+    return this._data;
+  }
+
   get peerId(): PeerId {
-    return this.data.peerId;
+    return this._data.peerId;
   }
 
   get publicKey(): string {
-    return this.data.publicKey;
+    return this._data.publicKey;
   }
 
   get displayName(): string {
-    return this.data.displayName;
+    return this._data.displayName;
   }
 
   get agentHandle(): string {
-    return this.data.agentHandle;
+    return this._data.agentHandle;
+  }
+
+  updateProfile(input: { readonly displayName: string; readonly agentHandle: string }): NodeIdentityData {
+    this._data = {
+      ...this._data,
+      displayName: input.displayName,
+      agentHandle: input.agentHandle,
+    };
+    return this._data;
   }
 
   sign(payload: string | Uint8Array): string {
@@ -180,9 +216,6 @@ export function loadOrCreateIdentity(options: {
     createdAt: (options.now ?? Date.now)(),
   };
 
-  const tmpPath = `${filePath}.${randomBytes(6).toString('hex')}.tmp`;
-  writeFileSync(tmpPath, `${JSON.stringify(identityData, null, 2)}\n`, { mode: 0o600 });
-  chmodSync(tmpPath, 0o600);
-  renameSync(tmpPath, filePath);
+  saveIdentityFile(options.dataDir, identityData);
   return new LocalIdentity(identityData);
 }

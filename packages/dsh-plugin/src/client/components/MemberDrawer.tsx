@@ -9,8 +9,10 @@ import type { TailAgentLocaleKey } from '../locales.ts';
 import {
   avatarBackground,
   avatarInitials,
+  formatTemplate,
   memberDisplayName,
   peerBadgeInfo,
+  resolveHumanDevicesInfo,
 } from '../utils.ts';
 
 interface MemberDrawerProps {
@@ -36,13 +38,21 @@ function MemberRow({
   readonly onMention: (handle: string) => void;
   readonly onRequestDismatch: (peerId: string, name: string) => void;
 }) {
-  const peerInfo = peerBadgeInfo(member.peerId, snapshot);
-  const displayName = memberDisplayName(member, member.handle);
-  const isLocal = Boolean(snapshot && member.peerId === snapshot.self.peerId);
   const isAgent = member.kind === 'agent';
+  const peerInfo = peerBadgeInfo(member.peerId, snapshot);
+  const humanInfo = isAgent ? null : resolveHumanDevicesInfo(member, snapshot);
+  const displayName = memberDisplayName(member, member.handle);
+  const isMultiDeviceHuman = Boolean(humanInfo && humanInfo.deviceIds.length > 1);
+  const primaryTitle = isAgent ? peerInfo.machine : displayName;
+  const isOnline = humanInfo ? humanInfo.anyOnline : peerInfo.online;
+  const canDismatch = isAgent
+    ? Boolean(!snapshot || member.peerId !== snapshot.self.peerId)
+    : Boolean(humanInfo && !humanInfo.hasLocal && humanInfo.deviceIds.length === 1);
+  const trustTone = (humanInfo ? humanInfo.primaryTrust : peerInfo.trust);
+  const trustLabel = humanInfo ? humanInfo.primaryLabel : peerInfo.label;
 
   return (
-    <div className="ta-member-row">
+    <div className="ta-member-row" data-testid={`ta-member-${member.kind}-${member.handle}`}>
       <div className="ta-member-avatar-wrap">
         <div
           className={`ta-avatar ta-sm${isAgent ? ' ta-agent' : ''}`}
@@ -52,18 +62,31 @@ function MemberRow({
           {avatarInitials(displayName)}
         </div>
         <span
-          className={`ta-presence-dot${peerInfo.online ? ' ta-online' : ''}`}
-          title={peerInfo.online ? t('common.online') : t('common.offline')}
+          className={`ta-presence-dot${isOnline ? ' ta-online' : ''}`}
+          title={isOnline ? t('common.online') : t('common.offline')}
         />
       </div>
       <div className="ta-member-info">
-        <div className="ta-member-name">{peerInfo.machine}</div>
+        <div className="ta-member-name">{primaryTitle}</div>
         <div className="ta-member-sub">
           <span className="ta-member-handle">@{member.handle}</span>
-          <Tag tone={peerInfo.trust === 'tailnet' ? 'info' : peerInfo.trust === 'shared' ? 'warning' : 'neutral'}>
-            {peerInfo.label}
-          </Tag>
+          {isMultiDeviceHuman && humanInfo ? (
+            <Tooltip label={humanInfo.deviceNames.join(' · ')} side="left">
+              <Tag tone="info">
+                {formatTemplate(t('drawer.devicesCount'), { count: humanInfo.deviceIds.length })}
+              </Tag>
+            </Tooltip>
+          ) : (
+            <Tag tone={trustTone === 'tailnet' ? 'info' : trustTone === 'shared' ? 'warning' : 'neutral'}>
+              {trustLabel}
+            </Tag>
+          )}
         </div>
+        {isMultiDeviceHuman && humanInfo && (
+          <div className="ta-member-devices" title={humanInfo.deviceNames.join(' · ')}>
+            {humanInfo.deviceNames.join(' · ')}
+          </div>
+        )}
       </div>
       <div className="ta-member-actions">
         <Tooltip label={`@${member.handle}`} side="left">
@@ -76,7 +99,7 @@ function MemberRow({
             @
           </button>
         </Tooltip>
-        {!isLocal && (
+        {canDismatch && (
           <Tooltip label={t('drawer.dismatch')} side="left">
             <button
               type="button"

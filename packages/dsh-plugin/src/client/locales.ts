@@ -51,6 +51,7 @@ export const en = {
   'sidebar.pendingBadge': 'Pending',
   'sidebar.codeCountdown': '{secs}s left',
   'sidebar.tailagentNotRunning': 'TailAgent not running on :{port}',
+  'sidebar.editProfile': 'Edit identity',
 
   'room.selectTitle': 'Select or create a room',
   'room.selectDesc': 'H2H messages stay 0 tokens. Only explicit @agent mentions wake an agent with incremental delta messages.',
@@ -71,6 +72,7 @@ export const en = {
   'msg.codeWrap': 'Wrap',
   'msg.codeUnwrap': 'Unwrap',
   'msg.footnotes': 'Footnotes',
+  'msg.viaDevice': 'via {device}',
 
   'composer.placeholder': 'Message #{room} (plain text = 0 tokens; @agent wakes agent)',
   'composer.send': 'Send',
@@ -86,6 +88,7 @@ export const en = {
   'drawer.agents': 'Agents',
   'drawer.mention': 'Mention',
   'drawer.dismatch': 'Dismatch',
+  'drawer.devicesCount': '{count} devices',
 
   'modal.createRoom.title': 'Create Room',
   'modal.createRoom.desc': 'Create a unified human + agent room hosted on this node.',
@@ -102,8 +105,19 @@ export const en = {
   'modal.invite.submit': 'Invite',
   'modal.sameAccountAutoMatch': 'Same-account · Auto-match',
   'modal.matchingAndSubmitting': 'Matching peers…',
+  'modal.refreshingPeers': 'Refreshing Tailnet peers…',
   'modal.autoMatchPendingError': '{name} requires approval on the remote machine before joining the room.',
   'modal.autoMatchTombstonedError': '{name} was previously dismatched and requires explicit approval before joining.',
+
+  'modal.profile.title': 'Edit Node Identity',
+  'modal.profile.desc': 'Update how this machine and its @agent appear to peers. Saved locally and applied immediately.',
+  'modal.profile.displayNameLabel': 'Display name',
+  'modal.profile.displayNamePlaceholder': 'mac-mini',
+  'modal.profile.agentHandleLabel': 'Agent handle (@mention)',
+  'modal.profile.agentHandlePlaceholder': 'mac-mini',
+  'modal.profile.agentHandleHint': 'Lowercase letters, numbers, hyphens, or underscores (1-32 chars).',
+  'modal.profile.invalidHandle': 'Handle must start with a letter/number and contain only a-z, 0-9, -, _ (max 32).',
+  'modal.profile.save': 'Save',
 
   'modal.pairing.title': 'Pair a Peer',
   'modal.pairing.desc': 'Match over LAN using a single-use 6-digit code, or directly over Tailnet.',
@@ -140,6 +154,7 @@ export const en = {
   'toast.circuitBreaker': 'Circuit breaker tripped at hop {hop}/{max}',
   'toast.peerJoined': '{name} matched',
   'toast.peerRemoved': 'Peer dismatched ({scope})',
+  'toast.profileUpdated': 'Node identity updated',
 } as const;
 
 export type TailAgentLocaleKey = keyof typeof en;
@@ -195,6 +210,7 @@ export const zh: Record<TailAgentLocaleKey, string> = {
   'sidebar.pendingBadge': '待审批',
   'sidebar.codeCountdown': '剩余 {secs}s',
   'sidebar.tailagentNotRunning': ':{port} 未运行 TailAgent',
+  'sidebar.editProfile': '编辑身份',
 
   'room.selectTitle': '选择或创建一个房间',
   'room.selectDesc': '人类直聊 0 Token。只有显式 @agent 才会唤醒对应 Agent 并仅投递增量消息。',
@@ -215,6 +231,7 @@ export const zh: Record<TailAgentLocaleKey, string> = {
   'msg.codeWrap': '换行',
   'msg.codeUnwrap': '不换行',
   'msg.footnotes': '脚注',
+  'msg.viaDevice': '来自 {device}',
 
   'composer.placeholder': '发送到 #{room}（纯文本 = 0 Token；@agent 唤醒对应 Agent）',
   'composer.send': '发送',
@@ -230,6 +247,7 @@ export const zh: Record<TailAgentLocaleKey, string> = {
   'drawer.agents': 'Agents',
   'drawer.mention': '提及',
   'drawer.dismatch': '解绑',
+  'drawer.devicesCount': '{count} 台设备',
 
   'modal.createRoom.title': '创建房间',
   'modal.createRoom.desc': '在本机创建一个人机统一协作房间。',
@@ -246,8 +264,19 @@ export const zh: Record<TailAgentLocaleKey, string> = {
   'modal.invite.submit': '邀请',
   'modal.sameAccountAutoMatch': '同账号 · 自动配对',
   'modal.matchingAndSubmitting': '正在自动配对…',
+  'modal.refreshingPeers': '正在刷新 Tailnet 节点…',
   'modal.autoMatchPendingError': '{name} 需要对方确认同意后才能加入房间。',
   'modal.autoMatchTombstonedError': '{name} 此前已解绑，需重新确认配对后才能加入房间。',
+
+  'modal.profile.title': '编辑本机身份',
+  'modal.profile.desc': '修改本机名称与 @agent 代号，立即生效并本地持久化。',
+  'modal.profile.displayNameLabel': '显示名称',
+  'modal.profile.displayNamePlaceholder': 'mac-mini',
+  'modal.profile.agentHandleLabel': 'Agent 代号 (@mention)',
+  'modal.profile.agentHandlePlaceholder': 'mac-mini',
+  'modal.profile.agentHandleHint': '仅限小写字母、数字、连字符和下划线（1-32 位）。',
+  'modal.profile.invalidHandle': '代号须以字母或数字开头，仅含 a-z、0-9、-、_（最多 32 位）。',
+  'modal.profile.save': '保存',
 
   'modal.pairing.title': '配对节点',
   'modal.pairing.desc': '使用一次性 6 位配对码通过局域网配对，或通过 Tailnet 直接匹配。',
@@ -284,4 +313,5 @@ export const zh: Record<TailAgentLocaleKey, string> = {
   'toast.circuitBreaker': '已于 hop {hop}/{max} 触发熔断',
   'toast.peerJoined': '{name} 已完成配对',
   'toast.peerRemoved': '节点已解绑（{scope}）',
+  'toast.profileUpdated': '本机身份已更新',
 };

@@ -2,6 +2,7 @@ import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-c
 import type {
   MatchedPeer,
   PairingCodeRecord,
+  PublicNodeInfo,
   Room,
   RoomMessage,
   TailAgentEvent,
@@ -332,6 +333,12 @@ export class TailAgentClientStore {
     const snap = prev.snapshot;
 
     switch (event.type) {
+      case 'self.updated':
+        if (snap) {
+          this.patch({ snapshot: { ...snap, self: event.self } });
+        }
+        return;
+
       case 'discovery.updated':
         if (snap) {
           this.patch({ snapshot: { ...snap, discovered: event.discovered } });
@@ -519,5 +526,11 @@ export class TailAgentClientStore {
     }
     this.markRoomRead(roomId, message.seq);
     return message;
+  };
+
+  updateProfile = async (displayName: string, agentHandle: string): Promise<PublicNodeInfo> => {
+    const self = await rpcCall('updateProfile', { displayName, agentHandle }, this.abort.signal);
+    await this.refresh();
+    return self;
   };
 }

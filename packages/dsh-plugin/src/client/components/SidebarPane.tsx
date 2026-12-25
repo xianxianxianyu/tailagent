@@ -4,6 +4,7 @@ import {
   IconChevronRightOutlineRegular,
   IconCloseOutlineRegular,
   IconCopyOutlineRegular,
+  IconEditOutlineRegular,
   IconGlobeOutlineRegular,
   IconLinkOutlineRegular,
   IconPlusOutlineRegular,
@@ -28,6 +29,7 @@ interface SidebarPaneProps {
   readonly onCloseMobile: () => void;
   readonly onSelectRoom: (roomId: string) => void;
   readonly onRefresh: () => void;
+  readonly onOpenEditProfile: () => void;
   readonly onOpenCreateRoom: () => void;
   readonly onOpenPairing: (tab: 'lan' | 'tailnet', prefillEndpoint?: string) => void;
   readonly onQuickGenerateCode: () => void;
@@ -47,6 +49,7 @@ export function SidebarPane({
   onCloseMobile,
   onSelectRoom,
   onRefresh,
+  onOpenEditProfile,
   onOpenCreateRoom,
   onOpenPairing,
   onQuickGenerateCode,
@@ -94,14 +97,21 @@ export function SidebarPane({
     <aside className={`ta-left${open ? ' ta-open' : ''}`} aria-label={t('nav.title')}>
       <div className="ta-self-header">
         <div className="ta-self-identity">
-          <div className="ta-self-title-row">
-            <span className="ta-self-title">{snapshot?.self.displayName ?? 'TailAgent'}</span>
-          </div>
-          <div className="ta-self-meta">
-            {snapshot
-              ? `@${snapshot.self.agentHandle} · :${snapshot.self.peerPort}`
-              : t('common.loading')}
-          </div>
+          <button
+            type="button"
+            className="ta-self-identity-trigger"
+            title={t('sidebar.editProfile')}
+            onClick={onOpenEditProfile}
+          >
+            <div className="ta-self-title-row">
+              <span className="ta-self-title">{snapshot?.self.displayName ?? 'TailAgent'}</span>
+            </div>
+            <div className="ta-self-meta">
+              {snapshot
+                ? `@${snapshot.self.agentHandle} · :${snapshot.self.peerPort}`
+                : t('common.loading')}
+            </div>
+          </button>
           <div className="ta-self-badges">
             <Tag tone={connectionStatus === 'live' ? 'success' : 'warning'}>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -119,6 +129,17 @@ export function SidebarPane({
           </div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+          <Tooltip label={t('sidebar.editProfile')} side="bottom">
+            <button
+              type="button"
+              className="ta-icon-btn"
+              data-testid="ta-edit-profile-btn"
+              aria-label={t('sidebar.editProfile')}
+              onClick={onOpenEditProfile}
+            >
+              <IconEditOutlineRegular size={14} />
+            </button>
+          </Tooltip>
           <Tooltip label={t('common.refresh')} side="bottom">
             <button type="button" className="ta-icon-btn" aria-label={t('common.refresh')} onClick={onRefresh}>
               <IconRefreshOutlineRegular size={14} />

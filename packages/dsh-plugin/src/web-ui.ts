@@ -146,6 +146,18 @@ export function mountTailAgentWebUi(ctx: Context, node: TailAgentNode, rawUiPath
           return;
         }
 
+        if (req.method === 'POST' && rel === '/api/profile') {
+          const body = await readJson(req);
+          if (!isRecord(body) || typeof body.displayName !== 'string' || typeof body.agentHandle !== 'string') {
+            throw new TailAgentError('INVALID_REQUEST', 'displayName and agentHandle are required', 400);
+          }
+          sendJson(res, 200, node.updateSelfProfile({
+            displayName: body.displayName,
+            agentHandle: body.agentHandle,
+          }));
+          return;
+        }
+
         if (req.method === 'GET' && rel === '/api/events') {
           res.writeHead(200, {
             'content-type': 'text/event-stream; charset=utf-8',

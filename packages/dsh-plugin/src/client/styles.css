@@ -1,4 +1,4 @@
-/* TailAgent v0.2.1 — Discord-style 3-column chatroom built natively on dsh --dsw-* tokens. */
+/* TailAgent v0.2.2 — Discord-style 3-column chatroom built natively on dsh --dsw-* tokens. */
 
 .ta-shell {
   container-type: inline-size;
@@ -70,6 +70,30 @@
 .ta-self-identity {
   min-width: 0;
   flex: 1 1 auto;
+}
+
+.ta-self-identity-trigger {
+  display: block;
+  width: 100%;
+  padding: 2px 4px;
+  margin: -2px -4px 0;
+  border: 0;
+  border-radius: var(--dsw-radius-xs);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 100ms ease;
+}
+
+.ta-self-identity-trigger:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.ta-self-identity-trigger:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 1px;
 }
 
 .ta-self-title-row {
@@ -703,6 +727,15 @@
   color: var(--dsw-alias-label-tertiary);
 }
 
+.ta-msg-via {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--dsw-alias-label-caption);
+  padding: 0 2px;
+}
+
 .ta-msg-time {
   font-size: 11px;
   color: var(--dsw-alias-label-caption);
@@ -1099,6 +1132,15 @@
 
 .ta-member-sub > [data-tone] {
   flex: none;
+}
+
+.ta-member-devices {
+  margin-top: 2px;
+  font-size: 10.5px;
+  color: var(--dsw-alias-label-caption);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ta-member-actions {

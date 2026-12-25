@@ -2,7 +2,12 @@ import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { listLocalLanIpv4s, MdnsDiscovery } from './discovery/mdns.ts';
 import { SystemTailscaleClient, TailnetDiscovery, type TailscaleClient } from './discovery/tailscale.ts';
-import { loadOrCreateIdentity, verifyEd25519Signature, type LocalIdentity } from './identity.ts';
+import {
+  loadOrCreateIdentity,
+  saveIdentityFile,
+  verifyEd25519Signature,
+  type LocalIdentity,
+} from './identity.ts';
 import {
   buildLanBindingMaterial,
   buildTailnetMatchPayload,
@@ -20,8 +25,10 @@ import {
   isPeerId,
   isChallengeId,
   isRecord,
+  isTaggedTailscaleLogin,
   isValidAgentHandle,
   noopLogger,
+  normalizeTailscaleLogin,
   parseEndpoint,
   TailAgentError,
   type AgentWakeHandler,
@@ -61,6 +68,7 @@ export class TailAgentNode {
   private readonly mdnsDiscovery: MdnsDiscovery | null;
   private readonly subscribers = new Set<(event: TailAgentEvent) => void>();
   private readonly tailnetAutoMatchSameAccount: boolean;
+  private readonly pluginVersion?: string;
   private started = false;
   private stopped = false;
 
@@ -69,6 +77,9 @@ export class TailAgentNode {
     this.logger = config.logger ?? noopLogger;
     this.now = config.now ?? Date.now;
     this.tailnetAutoMatchSameAccount = config.tailnetAutoMatchSameAccount ?? true;
+    if (config.pluginVersion) {
+      this.pluginVersion = config.pluginVersion;
+    }
 
     this.identity = loadOrCreateIdentity({
       dataDir: config.dataDir,
@@ -79,6 +90,13 @@ export class TailAgentNode {
 
     const dbPath = config.dbPath ?? join(config.dataDir, 'tailagent.sqlite');
     this.storage = new TailAgentStorage(dbPath);
+    const savedProfile = this.storage.getLocalProfile();
+    if (savedProfile) {
+      this.identity.updateProfile({
+        displayName: savedProfile.displayName,
+        agentHandle: savedProfile.agentHandle,
+      });
+    }
 
     this.pairing = new PairingManager({
       identity: this.identity,
@@ -177,6 +195,8 @@ export class TailAgentNode {
       defaultMaxHops: config.defaultMaxHops ?? 6,
       logger: this.logger,
       now: this.now,
+      resolvePeerTailscaleLogin: (peerId) => this.resolvePeerTailscaleLogin(peerId),
+      resolvePeerDisplayName: (peerId) => this.resolvePeerDisplayName(peerId),
       callbacks: {
         onRoomUpdated: (room) => this.emit({ type: 'room.updated', room }),
         onRoomMessage: (message) => this.emit({ type: 'room.message', message }),
@@ -194,6 +214,9 @@ export class TailAgentNode {
           logger: this.logger,
           now: this.now,
           onUpdate: () => {
+            for (const room of this.rooms.normalizeAllRooms()) {
+              this.emit({ type: 'room.updated', room });
+            }
             this.emit({ type: 'discovery.updated', discovered: this.listDiscoveredPeers() });
           },
         });
@@ -253,6 +276,8 @@ export class TailAgentNode {
       peerPort: this.transport.port || this.config.peerPort || 7420,
       endpoints: this.getLocalEndpoints(),
       protocolVersion: 1,
+      ...(this.pluginVersion ? { pluginVersion: this.pluginVersion } : {}),
+      autoMatchSameAccount: this.tailnetAutoMatchSameAccount,
       ...(tsSelf
         ? {
             tailscale: {
@@ -265,6 +290,70 @@ export class TailAgentNode {
           }
         : {}),
     };
+  }
+
+  updateSelfProfile(input: { readonly displayName: string; readonly agentHandle: string }): PublicNodeInfo {
+    const displayName = input.displayName.trim();
+    if (!displayName || displayName.length > 64) {
+      throw new TailAgentError('INVALID_DISPLAY_NAME', 'Display name must be between 1 and 64 characters', 400);
+    }
+    const agentHandle = input.agentHandle.trim().toLowerCase();
+    if (!isValidAgentHandle(agentHandle)) {
+      throw new TailAgentError(
+        'INVALID_AGENT_HANDLE',
+        'Agent handle must match /^[a-z0-9][a-z0-9_-]{0,31}$/',
+        400,
+      );
+    }
+    const updatedData = this.identity.updateProfile({ displayName, agentHandle });
+    this.storage.setLocalProfile({ displayName, agentHandle, updatedAt: this.now() });
+    saveIdentityFile(this.config.dataDir, updatedData);
+    this.mdnsDiscovery?.updateProfile({ displayName, agentHandle });
+    this.rooms.updateLocalMemberProfile({ displayName, agentHandle });
+    const self = this.getSelfInfo();
+    this.emit({ type: 'self.updated', self });
+    return self;
+  }
+
+  private resolvePeerTailscaleLogin(peerId: PeerId): string | null {
+    const selfLogin = normalizeTailscaleLogin(this.tailnetDiscovery?.getStatus().self?.userLogin);
+    if (peerId === this.identity.peerId) {
+      if (selfLogin) return selfLogin;
+      const sameAccountPeer = this.storage
+        .listPeers()
+        .find((p) => p.sameAccount && p.tailscaleLogin && !isTaggedTailscaleLogin(p.tailscaleLogin));
+      return normalizeTailscaleLogin(sameAccountPeer?.tailscaleLogin);
+    }
+
+    const peer = this.storage.getPeer(peerId);
+    const storedLogin = normalizeTailscaleLogin(peer?.tailscaleLogin);
+    if (storedLogin) return storedLogin;
+
+    const discovered = this.tailnetDiscovery?.getPeers().find(
+      (d) =>
+        d.source === 'tailnet' &&
+        (d.peerId === peerId || (peer?.tailscaleNodeId && d.tailscaleNodeId === peer.tailscaleNodeId)),
+    );
+    if (discovered && discovered.source === 'tailnet') {
+      const discoveredLogin = normalizeTailscaleLogin(discovered.userLogin);
+      if (discoveredLogin) return discoveredLogin;
+    }
+
+    if (peer?.sameAccount && selfLogin && !isTaggedTailscaleLogin(selfLogin)) {
+      return selfLogin;
+    }
+    return null;
+  }
+
+  private resolvePeerDisplayName(peerId: PeerId): string {
+    if (peerId === this.identity.peerId) {
+      return this.identity.displayName;
+    }
+    const peer = this.storage.getPeer(peerId);
+    if (peer?.displayName) return peer.displayName;
+    const discovered = this.listDiscoveredPeers().find((d) => d.peerId === peerId);
+    if (discovered?.displayName) return discovered.displayName;
+    return peerId;
   }
 
   subscribe(listener: (event: TailAgentEvent) => void): () => void {
@@ -286,6 +375,9 @@ export class TailAgentNode {
       this.tailnetDiscovery?.start(),
       this.mdnsDiscovery?.start(),
     ]);
+    for (const room of this.rooms.normalizeAllRooms()) {
+      this.emit({ type: 'room.updated', room });
+    }
     this.transport.connectAllMatchedPeers();
     this.started = true;
     this.logger.info('TailAgent node started', {

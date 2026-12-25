@@ -63,6 +63,14 @@ export function parsePublicNodeInfo(raw: unknown): PublicNodeInfo | undefined {
   ) {
     return undefined;
   }
+  const pluginVersion = raw.pluginVersion;
+  if (pluginVersion !== undefined && typeof pluginVersion !== 'string') {
+    return undefined;
+  }
+  const autoMatchSameAccount = raw.autoMatchSameAccount;
+  if (autoMatchSameAccount !== undefined && typeof autoMatchSameAccount !== 'boolean') {
+    return undefined;
+  }
   let tailscale: PublicNodeInfo['tailscale'];
   if (raw.tailscale !== undefined) {
     if (!isRecord(raw.tailscale)) return undefined;
@@ -83,6 +91,8 @@ export function parsePublicNodeInfo(raw: unknown): PublicNodeInfo | undefined {
     peerPort,
     endpoints,
     protocolVersion: 1,
+    ...(pluginVersion !== undefined ? { pluginVersion } : {}),
+    ...(autoMatchSameAccount !== undefined ? { autoMatchSameAccount } : {}),
     ...(tailscale ? { tailscale } : {}),
   };
 }
@@ -105,7 +115,29 @@ export function parseRoomMember(raw: unknown): RoomMember | undefined {
   ) {
     return undefined;
   }
-  return { memberId, peerId, kind, handle, displayName, joinedAt };
+  const rawAccountKey = raw.accountKey;
+  if (rawAccountKey !== undefined && (typeof rawAccountKey !== 'string' || !rawAccountKey.trim())) {
+    return undefined;
+  }
+  let devicePeerIds: PeerId[] | undefined;
+  if (raw.devicePeerIds !== undefined) {
+    if (!Array.isArray(raw.devicePeerIds)) return undefined;
+    devicePeerIds = [];
+    for (const item of raw.devicePeerIds) {
+      if (!isPeerId(item)) return undefined;
+      devicePeerIds.push(item);
+    }
+  }
+  return {
+    memberId,
+    peerId,
+    kind,
+    handle,
+    displayName,
+    joinedAt,
+    ...(rawAccountKey !== undefined ? { accountKey: rawAccountKey } : {}),
+    ...(devicePeerIds !== undefined ? { devicePeerIds } : {}),
+  };
 }
 
 export function parseRoom(raw: unknown): Room | undefined {
@@ -198,6 +230,10 @@ export function parseRoomMessage(raw: unknown): RoomMessage | undefined {
   ) {
     return undefined;
   }
+  const rawDevicePeerId = raw.senderDevicePeerId;
+  if (rawDevicePeerId !== undefined && !isPeerId(rawDevicePeerId)) return undefined;
+  const rawDeviceName = raw.senderDeviceName;
+  if (rawDeviceName !== undefined && typeof rawDeviceName !== 'string') return undefined;
   const mentions: MemberId[] = [];
   for (const m of raw.mentions) {
     if (!isMemberId(m)) return undefined;
@@ -217,6 +253,8 @@ export function parseRoomMessage(raw: unknown): RoomMessage | undefined {
     maxHops,
     chainId,
     createdAt,
+    ...(rawDevicePeerId !== undefined ? { senderDevicePeerId: rawDevicePeerId } : {}),
+    ...(rawDeviceName !== undefined ? { senderDeviceName: rawDeviceName } : {}),
   };
 }
 

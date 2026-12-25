@@ -115,6 +115,8 @@ export interface PublicNodeInfo {
   readonly peerPort: number;
   readonly endpoints: readonly string[];
   readonly protocolVersion: 1;
+  readonly pluginVersion?: string;
+  readonly autoMatchSameAccount?: boolean;
   readonly tailscale?: {
     readonly nodeId: string;
     readonly dnsName: string;
@@ -269,6 +271,8 @@ export interface RoomMember {
   readonly handle: string;
   readonly displayName: string;
   readonly joinedAt: number;
+  readonly accountKey?: string;
+  readonly devicePeerIds?: readonly PeerId[];
 }
 
 export type SenderKind = 'human' | 'agent' | 'system';
@@ -287,6 +291,8 @@ export interface RoomMessage {
   readonly maxHops: number;
   readonly chainId: ChainId;
   readonly createdAt: number;
+  readonly senderDevicePeerId?: PeerId;
+  readonly senderDeviceName?: string;
 }
 
 export interface Room {
@@ -315,6 +321,7 @@ export interface AgentWakeRequest {
 export type AgentWakeHandler = (request: AgentWakeRequest) => Promise<void> | void;
 
 export type TailAgentEvent =
+  | { readonly type: 'self.updated'; readonly self: PublicNodeInfo }
   | { readonly type: 'discovery.updated'; readonly discovered: readonly DiscoveredPeer[] }
   | { readonly type: 'peer.matched'; readonly peer: MatchedPeer }
   | { readonly type: 'peer.pending'; readonly request: PendingMatchRequest }
@@ -346,6 +353,7 @@ export interface TailAgentNodeConfig {
   readonly dbPath?: string;
   readonly displayName?: string;
   readonly agentHandle?: string;
+  readonly pluginVersion?: string;
   readonly peerHost?: string;
   readonly peerPort?: number;
   readonly advertisedHosts?: readonly string[];
@@ -454,4 +462,66 @@ export function isTailscaleIp(rawIp: string): boolean {
   }
   const lower = ip.toLowerCase();
   return lower.startsWith('fd7a:115c:a1e0:');
+}
+
+export function isBenchmarkOrFakeProxyIp(rawIp: string): boolean {
+  const ip = normalizeRemoteIp(rawIp);
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(ip)) return false;
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) {
+    return false;
+  }
+  const [a, b] = parts;
+  return a === 198 && (b === 18 || b === 19);
+}
+
+export function normalizeTailscaleLogin(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function isTaggedTailscaleLogin(raw: string | null | undefined): boolean {
+  const login = normalizeTailscaleLogin(raw);
+  if (!login) return false;
+  return login === 'tagged-devices' || login.startsWith('tag:') || login.startsWith('tagged-devices@');
+}
+
+export function deriveHumanAccountKey(input: {
+  readonly peerId: PeerId;
+  readonly tailscaleLogin?: string | null;
+}): string | null {
+  const login = normalizeTailscaleLogin(input.tailscaleLogin);
+  if (login) {
+    if (isTaggedTailscaleLogin(login)) {
+      return null;
+    }
+    return `ts:${login}`;
+  }
+  return `peer:${input.peerId}`;
+}
+
+export function getMemberDevicePeerIds(member: RoomMember): readonly PeerId[] {
+  if (member.devicePeerIds && member.devicePeerIds.length > 0) {
+    return member.devicePeerIds;
+  }
+  return [member.peerId];
+}
+
+export function memberHasDevice(member: RoomMember, peerId: PeerId): boolean {
+  if (member.peerId === peerId) return true;
+  return Boolean(member.devicePeerIds?.includes(peerId));
+}
+
+export function getRoomPeerIds(room: Room): Set<PeerId> {
+  const ids = new Set<PeerId>();
+  for (const member of room.members) {
+    ids.add(member.peerId);
+    if (member.devicePeerIds) {
+      for (const devId of member.devicePeerIds) {
+        ids.add(devId);
+      }
+    }
+  }
+  return ids;
 }

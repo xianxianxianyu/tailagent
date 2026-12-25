@@ -2,7 +2,9 @@ import dgram from 'node:dgram';
 import { networkInterfaces } from 'node:os';
 import {
   formatEndpoint,
+  isBenchmarkOrFakeProxyIp,
   isPeerId,
+  isTailscaleIp,
   isValidAgentHandle,
   noopLogger,
   type DiscoveredPeer,
@@ -271,17 +273,15 @@ export function decodeDnsPacket(buf: Buffer): DnsPacket {
   return { id, flags, questions, answers, additionals };
 }
 
-export function listLocalLanIpv4s(): string[] {
-  const ifaces = networkInterfaces();
+export function listLocalLanIpv4s(ifaces: ReturnType<typeof networkInterfaces> = networkInterfaces()): string[] {
   const out: string[] = [];
   for (const entries of Object.values(ifaces)) {
     if (!entries) continue;
     for (const entry of entries) {
       if (entry.family !== 'IPv4' || entry.internal) continue;
       if (entry.address.startsWith('169.254.')) continue;
-      // Exclude Tailscale CGNAT addresses from LAN mDNS advertising.
-      const parts = entry.address.split('.').map(Number);
-      if (parts[0] === 100 && parts[1] !== undefined && parts[1] >= 64 && parts[1] <= 127) continue;
+      if (isTailscaleIp(entry.address)) continue;
+      if (isBenchmarkOrFakeProxyIp(entry.address)) continue;
       out.push(entry.address);
     }
   }
@@ -337,6 +337,17 @@ export class MdnsDiscovery {
 
   updatePort(peerPort: number): void {
     this.info = { ...this.info, peerPort };
+  }
+
+  updateProfile(input: { readonly displayName: string; readonly agentHandle: string }): void {
+    this.info = {
+      ...this.info,
+      displayName: input.displayName,
+      agentHandle: input.agentHandle,
+    };
+    if (this.socket && !this.stopped) {
+      this.sendAnnouncement(120);
+    }
   }
 
   async start(): Promise<void> {

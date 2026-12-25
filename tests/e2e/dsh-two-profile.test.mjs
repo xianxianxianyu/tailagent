@@ -326,7 +326,13 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
     assert.equal(legacyRes.status, 200);
     assert.match(await legacyRes.text(), /dsh App/);
 
-    // 4. Real carrier-agnostic /api/tailagent.rpc state check.
+    // 4. Real /tailagent-peer/hello diagnostics and carrier-agnostic /api/tailagent.rpc state check.
+    const helloResA = await fetch(`http://127.0.0.1:${peerPortA}/tailagent-peer/hello`);
+    assert.equal(helloResA.status, 200);
+    const helloA = await helloResA.json();
+    assert.equal(helloA.pluginVersion, pluginPkg.version);
+    assert.equal(helloA.autoMatchSameAccount, true);
+
     const stateA = await nodeA.rpc('state');
     const stateB = await nodeB.rpc('state');
     assert.equal(stateA.status, 200);
@@ -338,6 +344,16 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
     const peerIdA = stateA.json.data.self.peerId;
     const peerIdB = stateB.json.data.self.peerId;
     assert.notEqual(peerIdA, peerIdB);
+
+    // 4b. Test updateProfile RPC round-trip & restore original profile.
+    const renameRes = await nodeA.rpc('updateProfile', { displayName: 'Node A Renamed', agentHandle: 'node-a-renamed' });
+    assert.equal(renameRes.status, 200);
+    assert.equal(renameRes.json.ok, true);
+    assert.equal(renameRes.json.data.displayName, 'Node A Renamed');
+    assert.equal(renameRes.json.data.agentHandle, 'node-a-renamed');
+    const restoreRes = await nodeA.rpc('updateProfile', { displayName: 'Node A', agentHandle: 'node-a' });
+    assert.equal(restoreRes.status, 200);
+    assert.equal(restoreRes.json.data.agentHandle, 'node-a');
 
     // 5. Real /api/tailagent.events SSE stream connects & delivers live frames unbuffered.
     sseAbort = new AbortController();

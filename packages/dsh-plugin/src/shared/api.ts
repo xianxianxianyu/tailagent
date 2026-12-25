@@ -83,6 +83,10 @@ export interface TailAgentRpcMap {
     input: { readonly roomId: string; readonly content: string };
     output: RoomMessage;
   };
+  updateProfile: {
+    input: { readonly displayName: string; readonly agentHandle: string };
+    output: PublicNodeInfo;
+  };
 }
 
 export type TailAgentRpcAction = keyof TailAgentRpcMap;

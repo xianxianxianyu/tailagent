@@ -11,6 +11,7 @@ import { MemberDrawer } from './MemberDrawer.tsx';
 import {
   CreateRoomModal,
   DismatchModal,
+  EditProfileModal,
   InvitePeersModal,
   PairingModal,
   type RoomPeerSelection,
@@ -59,6 +60,7 @@ export function TailAgentApp({
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [createRoomOpen, setCreateRoomOpen] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
+  const [editProfileOpen, setEditProfileOpen] = useState(false);
   const [pairingModal, setPairingModal] = useState<{ open: boolean; tab: 'lan' | 'tailnet'; endpoint: string }>({
     open: false,
     tab: 'lan',
@@ -174,6 +176,15 @@ export function TailAgentApp({
     ]);
   }, [store]);
 
+  const handleRefreshDiscovery = useCallback(async () => {
+    await store.refreshDiscovery();
+  }, [store]);
+
+  const handleUpdateProfile = useCallback(async (displayName: string, agentHandle: string) => {
+    await store.updateProfile(displayName, agentHandle);
+    store.showToast(t('toast.profileUpdated'), 'success');
+  }, [store, t]);
+
   const showDrawer = Boolean(activeRoom && state.memberDrawerOpen);
 
   return (
@@ -200,6 +211,7 @@ export function TailAgentApp({
         onCloseMobile={() => setMobileSidebarOpen(false)}
         onSelectRoom={store.selectRoom}
         onRefresh={handleRefresh}
+        onOpenEditProfile={() => setEditProfileOpen(true)}
         onOpenCreateRoom={() => setCreateRoomOpen(true)}
         onOpenPairing={(tab, prefillEndpoint = '') =>
           setPairingModal({ open: true, tab, endpoint: prefillEndpoint })
@@ -243,6 +255,7 @@ export function TailAgentApp({
         snapshot={state.snapshot}
         t={t}
         onClose={() => setCreateRoomOpen(false)}
+        onRefreshDiscovery={handleRefreshDiscovery}
         onCreate={handleCreateRoom}
       />
 
@@ -252,7 +265,16 @@ export function TailAgentApp({
         snapshot={state.snapshot}
         t={t}
         onClose={() => setInviteOpen(false)}
+        onRefreshDiscovery={handleRefreshDiscovery}
         onInvite={handleInvitePeers}
+      />
+
+      <EditProfileModal
+        open={editProfileOpen}
+        snapshot={state.snapshot}
+        t={t}
+        onClose={() => setEditProfileOpen(false)}
+        onSave={handleUpdateProfile}
       />
 
       <PairingModal

@@ -7,6 +7,7 @@ import { parsePublicNodeInfo } from '../protocol.ts';
 import {
   formatEndpoint,
   isRecord,
+  isTaggedTailscaleLogin,
   isTailscaleIp,
   noopLogger,
   normalizeRemoteIp,
@@ -19,6 +20,14 @@ import {
 } from '../types.ts';
 
 const execFileAsync = promisify(execFile);
+
+export function buildTailscaleExecEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const term = baseEnv.TERM?.trim();
+  return {
+    ...baseEnv,
+    TERM: term && term.length > 0 ? term : 'xterm-256color',
+  };
+}
 
 const MACOS_TAILSCALE_BINS: readonly string[] = [
   posix.join('/', 'opt', 'homebrew', 'bin', 'tailscale'),
@@ -112,9 +121,12 @@ export function parseTailscaleStatusJson(raw: unknown): TailscaleStatus {
     for (const entry of Object.values(raw.Peer)) {
       if (!isRecord(entry)) continue;
       const userId = readNumberField(entry, 'UserID');
-      const userLogin = users.get(userId) ?? '';
+      const hasTags = Array.isArray(entry.Tags) && entry.Tags.length > 0;
+      const rawUserLogin = users.get(userId) ?? '';
+      const userLogin = hasTags && !rawUserLogin ? 'tagged-devices' : rawUserLogin;
+      const isTagged = hasTags || isTaggedTailscaleLogin(userLogin);
       const shareeNode = entry.ShareeNode === true || (self !== undefined && self.userId !== 0 && userId !== self.userId);
-      const sameAccount = self !== undefined && self.userId !== 0 && userId === self.userId && entry.ShareeNode !== true;
+      const sameAccount = !isTagged && self !== undefined && self.userId !== 0 && userId === self.userId && entry.ShareeNode !== true;
       peers.push({
         nodeId: readStringField(entry, 'ID'),
         hostName: readStringField(entry, 'HostName'),
@@ -125,7 +137,7 @@ export function parseTailscaleStatusJson(raw: unknown): TailscaleStatus {
         tailscaleIps: readIpArray(entry.TailscaleIPs),
         online: entry.Online === true,
         sameAccount,
-        sharedPeer: shareeNode && !sameAccount,
+        sharedPeer: isTagged || (shareeNode && !sameAccount),
       });
     }
   }
@@ -145,12 +157,15 @@ export function parseTailscaleWhoIsJson(raw: unknown, selfUserId: number): Tails
   const nodeId = readStringField(node, 'StableID') || String(readNumberField(node, 'ID') || '');
   if (!nodeId) return null;
   const userId = readNumberField(node, 'User') || (userProfile ? readNumberField(userProfile, 'ID') : 0);
-  const userLogin = userProfile ? readStringField(userProfile, 'LoginName') : '';
+  const hasTags = Array.isArray(node.Tags) && node.Tags.length > 0;
+  const rawUserLogin = userProfile ? readStringField(userProfile, 'LoginName') : '';
+  const userLogin = hasTags && !rawUserLogin ? 'tagged-devices' : rawUserLogin;
+  const isTagged = hasTags || isTaggedTailscaleLogin(userLogin);
   const hostInfo = isRecord(node.Hostinfo) ? node.Hostinfo : null;
   const hostName = hostInfo ? readStringField(hostInfo, 'Hostname') : '';
   const dnsName = stripTrailingDot(readStringField(node, 'Name'));
   const addresses = readIpArray(node.Addresses).map(extractIpFromCidr);
-  const sameAccount = selfUserId !== 0 && userId === selfUserId;
+  const sameAccount = !isTagged && selfUserId !== 0 && userId === selfUserId;
   return {
     nodeId,
     dnsName,
@@ -159,7 +174,7 @@ export function parseTailscaleWhoIsJson(raw: unknown, selfUserId: number): Tails
     userLogin,
     addresses,
     sameAccount,
-    sharedPeer: !sameAccount,
+    sharedPeer: isTagged || !sameAccount,
   };
 }
 
@@ -218,6 +233,7 @@ export class SystemTailscaleClient implements TailscaleClient {
         const { stdout } = await execFileAsync(bin, [...args], {
           timeout: 5000,
           maxBuffer: 4 * 1024 * 1024,
+          env: buildTailscaleExecEnv(),
         });
         return JSON.parse(stdout);
       } catch (err) {

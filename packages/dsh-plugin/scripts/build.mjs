@@ -50,6 +50,9 @@ await esbuild.build({
   format: 'esm',
   target: 'node24',
   sourcemap: true,
+  define: {
+    __TAILAGENT_PLUGIN_VERSION__: JSON.stringify(pkg.version),
+  },
   outfile: join(libDir, 'index.js'),
   external: [
     '@deepseek-ai/*',

@@ -10,7 +10,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives/client';
 import type { Room, TailAgentStateSnapshot } from '../../shared/api.ts';
 import type { TailAgentLocaleKey } from '../locales.ts';
-import { formatTemplate, listAutoMatchRoomCandidates } from '../utils.ts';
+import { formatTemplate, getMemberDevicePeerIds, listAutoMatchRoomCandidates } from '../utils.ts';
 
 type TFn = (key: TailAgentLocaleKey, vars?: Readonly<Record<string, string | number>>) => string;
 
@@ -67,20 +67,24 @@ export function CreateRoomModal({
   snapshot,
   t,
   onClose,
+  onRefreshDiscovery,
   onCreate,
 }: {
   readonly open: boolean;
   readonly snapshot: TailAgentStateSnapshot | null;
   readonly t: TFn;
   readonly onClose: () => void;
+  readonly onRefreshDiscovery: () => Promise<void>;
   readonly onCreate: (name: string, selections: readonly RoomPeerSelection[], maxHops: number) => Promise<void>;
 }) {
   const [name, setName] = useState('');
   const [maxHops, setMaxHops] = useState('6');
   const [selectedPeers, setSelectedPeers] = useState<string[]>([]);
+  const [refreshing, setRefreshing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const wasOpenRef = useRef(false);
+  const seenCandidateIdsRef = useRef<Set<string>>(new Set());
 
   const candidates = buildRoomPeerCandidates(snapshot);
 
@@ -88,11 +92,31 @@ export function CreateRoomModal({
     if (open && !wasOpenRef.current) {
       setName('');
       setMaxHops('6');
-      setSelectedPeers(candidates.map((c) => c.selection.id));
+      const initialIds = candidates.map((c) => c.selection.id);
+      seenCandidateIdsRef.current = new Set(initialIds);
+      setSelectedPeers(initialIds);
       setError(null);
+      setRefreshing(true);
+      void onRefreshDiscovery()
+        .catch(() => {})
+        .finally(() => setRefreshing(false));
     }
     wasOpenRef.current = open;
-  }, [open]);
+  }, [open, onRefreshDiscovery]);
+
+  useEffect(() => {
+    if (!open) return;
+    const newlyArrived: string[] = [];
+    for (const c of candidates) {
+      if (!seenCandidateIdsRef.current.has(c.selection.id)) {
+        seenCandidateIdsRef.current.add(c.selection.id);
+        newlyArrived.push(c.selection.id);
+      }
+    }
+    if (newlyArrived.length > 0) {
+      setSelectedPeers((prev) => [...new Set([...prev, ...newlyArrived])]);
+    }
+  }, [open, candidates.map((c) => c.selection.id).join('|')]);
 
   const togglePeer = (id: string, checked: boolean) => {
     setSelectedPeers((prev) => (checked ? [...new Set([...prev, id])] : prev.filter((item) => item !== id)));
@@ -172,6 +196,7 @@ export function CreateRoomModal({
         </div>
         <div className="ta-field">
           <span className="ta-field-label">{t('modal.createRoom.peersLabel')}</span>
+          {refreshing && <div className="ta-empty-hint">{t('modal.refreshingPeers')}</div>}
           {candidates.length === 0 ? (
             <div className="ta-empty-hint">{t('modal.createRoom.noPeers')}</div>
           ) : (
@@ -207,6 +232,7 @@ export function InvitePeersModal({
   snapshot,
   t,
   onClose,
+  onRefreshDiscovery,
   onInvite,
 }: {
   readonly open: boolean;
@@ -214,25 +240,53 @@ export function InvitePeersModal({
   readonly snapshot: TailAgentStateSnapshot | null;
   readonly t: TFn;
   readonly onClose: () => void;
+  readonly onRefreshDiscovery: () => Promise<void>;
   readonly onInvite: (roomId: string, selections: readonly RoomPeerSelection[]) => Promise<void>;
 }) {
-  const existingPeerIds = new Set((room?.members ?? []).map((m) => m.peerId));
+  const existingPeerIds = new Set<string>();
+  for (const m of room?.members ?? []) {
+    for (const devId of getMemberDevicePeerIds(m)) {
+      existingPeerIds.add(devId);
+    }
+  }
   const candidates = buildRoomPeerCandidates(snapshot, existingPeerIds);
   const [selected, setSelected] = useState<string[]>([]);
+  const [refreshing, setRefreshing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const wasOpenRef = useRef(false);
   const lastRoomIdRef = useRef<string | null>(null);
+  const seenCandidateIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     const roomId = room?.roomId ?? null;
     if (open && (!wasOpenRef.current || lastRoomIdRef.current !== roomId)) {
-      setSelected(candidates.map((c) => c.selection.id));
+      const initialIds = candidates.map((c) => c.selection.id);
+      seenCandidateIdsRef.current = new Set(initialIds);
+      setSelected(initialIds);
       setError(null);
+      setRefreshing(true);
+      void onRefreshDiscovery()
+        .catch(() => {})
+        .finally(() => setRefreshing(false));
     }
     wasOpenRef.current = open;
     lastRoomIdRef.current = roomId;
-  }, [open, room?.roomId]);
+  }, [open, room?.roomId, onRefreshDiscovery]);
+
+  useEffect(() => {
+    if (!open) return;
+    const newlyArrived: string[] = [];
+    for (const c of candidates) {
+      if (!seenCandidateIdsRef.current.has(c.selection.id)) {
+        seenCandidateIdsRef.current.add(c.selection.id);
+        newlyArrived.push(c.selection.id);
+      }
+    }
+    if (newlyArrived.length > 0) {
+      setSelected((prev) => [...new Set([...prev, ...newlyArrived])]);
+    }
+  }, [open, candidates.map((c) => c.selection.id).join('|')]);
 
   const selectedItems = candidates
     .filter((c) => selected.includes(c.selection.id))
@@ -275,6 +329,7 @@ export function InvitePeersModal({
       )}
     >
       <div className="ta-modal-body">
+        {refreshing && <div className="ta-empty-hint">{t('modal.refreshingPeers')}</div>}
         {candidates.length === 0 ? (
           <div className="ta-empty-hint">{t('modal.invite.none')}</div>
         ) : (
@@ -566,5 +621,127 @@ export function DismatchModal({
         </>
       )}
     />
+  );
+}
+
+const AGENT_HANDLE_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+export function EditProfileModal({
+  open,
+  snapshot,
+  t,
+  onClose,
+  onSave,
+}: {
+  readonly open: boolean;
+  readonly snapshot: TailAgentStateSnapshot | null;
+  readonly t: TFn;
+  readonly onClose: () => void;
+  readonly onSave: (displayName: string, agentHandle: string) => Promise<void>;
+}) {
+  const [displayName, setDisplayName] = useState('');
+  const [agentHandle, setAgentHandle] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
+
+  useEffect(() => {
+    if (open && !wasOpenRef.current && snapshot) {
+      setDisplayName(snapshot.self.displayName);
+      setAgentHandle(snapshot.self.agentHandle);
+      setError(null);
+    }
+    wasOpenRef.current = open;
+  }, [open, snapshot]);
+
+  const normalizedHandle = agentHandle.trim().toLowerCase();
+  const handleValid = AGENT_HANDLE_PATTERN.test(normalizedHandle);
+  const trimmedName = displayName.trim();
+  const nameValid = trimmedName.length >= 1 && trimmedName.length <= 64;
+
+  const handleSubmit = async () => {
+    if (!nameValid) {
+      setError('Display name must be between 1 and 64 characters.');
+      return;
+    }
+    if (!handleValid) {
+      setError(t('modal.profile.invalidHandle'));
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      await onSave(trimmedName, normalizedHandle);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={t('modal.profile.title')}
+      description={t('modal.profile.desc')}
+      closeLabel={t('common.close')}
+      footer={(
+        <>
+          <Button variant="ghost" size="sm" onClick={onClose}>{t('common.cancel')}</Button>
+          <Button
+            variant="primary"
+            size="sm"
+            data-testid="ta-profile-save-btn"
+            disabled={submitting || !nameValid || !handleValid}
+            onClick={() => void handleSubmit()}
+          >
+            {t('modal.profile.save')}
+          </Button>
+        </>
+      )}
+    >
+      <div className="ta-modal-body">
+        <div className="ta-field">
+          <label className="ta-field-label" htmlFor="ta-profile-display-name">
+            {t('modal.profile.displayNameLabel')}
+          </label>
+          <Input
+            id="ta-profile-display-name"
+            data-modal-autofocus
+            data-testid="ta-profile-display-name-input"
+            maxLength={64}
+            value={displayName}
+            placeholder={t('modal.profile.displayNamePlaceholder')}
+            onChange={(e) => setDisplayName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && nameValid && handleValid) void handleSubmit();
+            }}
+          />
+        </div>
+        <div className="ta-field">
+          <label className="ta-field-label" htmlFor="ta-profile-agent-handle">
+            {t('modal.profile.agentHandleLabel')}
+          </label>
+          <Input
+            id="ta-profile-agent-handle"
+            data-testid="ta-profile-agent-handle-input"
+            maxLength={32}
+            value={agentHandle}
+            placeholder={t('modal.profile.agentHandlePlaceholder')}
+            onChange={(e) => setAgentHandle(e.target.value.toLowerCase())}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && nameValid && handleValid) void handleSubmit();
+            }}
+          />
+          <span className="ta-empty-hint" style={{ padding: 0 }}>{t('modal.profile.agentHandleHint')}</span>
+          {agentHandle.length > 0 && !handleValid && (
+            <div className="ta-form-error">{t('modal.profile.invalidHandle')}</div>
+          )}
+        </div>
+        {error && <div className="ta-form-error">{error}</div>}
+      </div>
+    </Modal>
   );
 }

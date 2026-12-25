@@ -129,6 +129,16 @@ async function dispatchRpc(node: TailAgentNode, action: TailAgentRpcAction, payl
       return node.sendHumanMessage(input.roomId, input.content);
     }
 
+    case 'updateProfile': {
+      if (typeof input.displayName !== 'string' || typeof input.agentHandle !== 'string') {
+        throw new TailAgentError('INVALID_REQUEST', 'displayName and agentHandle are required', 400);
+      }
+      return node.updateSelfProfile({
+        displayName: input.displayName,
+        agentHandle: input.agentHandle,
+      });
+    }
+
     default:
       throw new TailAgentError('UNKNOWN_ACTION', `Unknown TailAgent RPC action: ${String(action)}`, 404);
   }
@@ -146,6 +156,7 @@ const VALID_ACTIONS = new Set<string>([
   'inviteRoomPeers',
   'roomMessages',
   'sendMessage',
+  'updateProfile',
 ]);
 
 /**
