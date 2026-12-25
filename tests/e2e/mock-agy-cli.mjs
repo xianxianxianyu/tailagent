@@ -123,7 +123,10 @@ if (prompt.includes('SLEEP_FOR_STOP')) {
         },
       }) + '\n',
     );
-    const reply = `Mock Hand OK (conv=${convId}, resumed=${Boolean(resumedConvId)}, mode=${mode})`;
+    const isBlindReview = prompt.includes('Blind Review') || prompt.includes('verdict: approved');
+    const reply = isBlindReview
+      ? `Independent blind review OK (conv=${convId}, fresh=${!resumedConvId}).\nverdict: approved`
+      : `Mock Hand OK (conv=${convId}, resumed=${Boolean(resumedConvId)}, mode=${mode})`;
     process.stdout.write(
       JSON.stringify({
         event: 'step_update',

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -895,6 +896,146 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
       const s = await nodeB.rpc('state');
       return s.json.data.rooms.find((r) => r.roomId === guestRoomId)?.closedAt !== null;
     }, 'guest received kick revocation', 5000);
+
+    // 9d. v0.6.0 M3 E2E: re-pair A <-> B, verify lan-code 403 on dispatch & zero telemetry,
+    // promote to same-account, verify live fleet.telemetry, cross-node blind review, stacked merge, and GC audit/cleanup!
+    const m3PairCode = (await nodeA.rpc('createPairCode')).json.data.code;
+    const m3Match = await nodeB.rpc('matchLan', { endpoint: `127.0.0.1:${peerPortA}`, code: m3PairCode });
+    assert.equal(m3Match.status, 200);
+    await waitFor(async () => {
+      const sA = await nodeA.rpc('state');
+      return sA.json.data.peers.some((p) => p.peerId === peerIdB && p.connected);
+    }, 'M3 A <-> B reconnected over WS', 8000);
+
+    // While lan-code (not same-account), remote dispatch MUST fail with 403!
+    const lanDispatchRes = await nodeA.rpc('taskDispatchRemote', {
+      taskId: draftedTask.taskId,
+      targetPeerId: peerIdB,
+    });
+    assert.equal(lanDispatchRes.status, 403);
+    assert.equal(lanDispatchRes.json.error.code, 'FORBIDDEN');
+
+    // Verify LAN peer received zero host telemetry from A.
+    const lanFleetB = (await nodeB.rpc('fleetSnapshot')).json.data;
+    assert.equal(
+      lanFleetB.nodes.find((n) => n.peerId === peerIdA)?.remoteProjects,
+      undefined,
+      'lan-code peer must not receive host fleet.telemetry',
+    );
+
+    // Promote A <-> B to same-account Tailnet peers in SQLite.
+    for (const [dbFile, targetPeer, nodeId] of [
+      [join(dataA, 'tailagent.sqlite'), peerIdB, 'n_e2e_b'],
+      [join(dataB, 'tailagent.sqlite'), peerIdA, 'n_e2e_a'],
+    ]) {
+      const db = new DatabaseSync(dbFile);
+      db.prepare(`
+        UPDATE peers
+        SET trust_source = 'tailnet-same-account',
+            same_account = 1,
+            tailscale_login = 'owner@example.com',
+            tailscale_node_id = ?
+        WHERE peer_id = ?
+      `).run(nodeId, targetPeer);
+      db.close();
+    }
+
+    // Register a separate local repo on B with the same logical project slug (`e2e-repo`).
+    const e2eRepoBInner = join(sandbox, 'e2e-repo-b-wrap', 'e2e-repo');
+    mkdirSync(e2eRepoBInner, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main', e2eRepoBInner], { stdio: 'pipe' });
+    execFileSync('git', ['-C', e2eRepoBInner, 'config', 'user.email', 'e2e@example.com'], { stdio: 'pipe' });
+    execFileSync('git', ['-C', e2eRepoBInner, 'config', 'user.name', 'E2E User'], { stdio: 'pipe' });
+    writeFileSync(join(e2eRepoBInner, 'README.md'), '# E2E Repo B\n');
+    execFileSync('git', ['-C', e2eRepoBInner, 'add', 'README.md'], { stdio: 'pipe' });
+    execFileSync('git', ['-C', e2eRepoBInner, 'commit', '-m', 'init B'], { stdio: 'pipe' });
+    const regBRes = await nodeB.rpc('workspaceDiscover', { path: e2eRepoBInner, name: 'e2e-repo' });
+    assert.equal(regBRes.status, 200);
+
+    // Wait for live fleet.telemetry from B to appear in A's Fleet snapshot.
+    await waitFor(async () => {
+      const f = (await nodeA.rpc('fleetSnapshot')).json.data;
+      const remoteB = f.nodes.find((n) => n.peerId === peerIdB);
+      return Boolean(remoteB?.remoteProjects?.some((p) => p.slug === 'e2e-repo'));
+    }, 'M3 live fleet.telemetry hydrated on nodeA from nodeB', 8000);
+
+    // Create a shared room + feature worktree on nodeA, execute remote fresh-blind review on nodeB, then stacked merge + GC!
+    const m3RoomRes = await nodeA.rpc('createRoom', {
+      name: 'M3 Collaboration Room',
+      peerIds: [peerIdB],
+      workspacePaths: [e2eRepo],
+    });
+    assert.equal(m3RoomRes.status, 200);
+    const m3RoomId = m3RoomRes.json.data.roomId;
+    await waitFor(async () => {
+      const sB = await nodeB.rpc('state');
+      return sB.json.data.rooms.some((r) => r.roomId === m3RoomId);
+    }, 'M3 room synced to nodeB', 6000);
+
+    const wtCleanPath = realpathSync(sandbox) + '/e2e-wt-merge';
+    const wtDirtyPath = realpathSync(sandbox) + '/e2e-wt-dirty';
+    execFileSync('git', ['-C', e2eRepo, 'worktree', 'add', '-b', 'feat/e2e-merge', wtCleanPath, 'main'], { stdio: 'pipe' });
+    writeFileSync(join(wtCleanPath, 'm3-feature.txt'), 'shipped in m3\n');
+    execFileSync('git', ['-C', wtCleanPath, 'add', 'm3-feature.txt'], { stdio: 'pipe' });
+    execFileSync('git', ['-C', wtCleanPath, 'commit', '-m', 'feat: m3 feature'], { stdio: 'pipe' });
+
+    execFileSync('git', ['-C', e2eRepo, 'worktree', 'add', '-b', 'feat/e2e-dirty', wtDirtyPath, 'main'], { stdio: 'pipe' });
+    writeFileSync(join(wtDirtyPath, 'wip.txt'), 'dirty wip\n');
+
+    const regCleanWt = await nodeA.rpc('workspaceDiscover', { path: wtCleanPath, name: 'e2e-repo' });
+    assert.equal(regCleanWt.status, 200);
+    const cleanWtId = regCleanWt.json.data.matchedWorkspace.workspaceId;
+    const projectIdA = regCleanWt.json.data.project.projectId;
+
+    const m3WriteTask = (await nodeA.rpc('taskCreate', {
+      roomId: m3RoomId,
+      title: 'M3 Stacked Feature',
+      playbookName: 'feature',
+      specMarkdown: '## Goal\nVerify cross-node blind review and stacked merge',
+      workspaceId: cleanWtId,
+    })).json.data.task;
+
+    // Trigger remote blind review on nodeB -> fresh-blind session -> approved -> ready_to_merge!
+    const brRes = await nodeA.rpc('taskBlindReview', {
+      parentTaskId: m3WriteTask.taskId,
+      targetPeerId: peerIdB,
+    });
+    assert.equal(brRes.status, 200);
+    assert.equal(brRes.json.data.remote, true);
+
+    await waitFor(async () => {
+      const detail = (await nodeA.rpc('taskDetail', { taskId: m3WriteTask.taskId })).json.data.task;
+      return detail.reviewVerdict === 'approved' && detail.blindReviewVerified === true && detail.status === 'ready_to_merge';
+    }, 'M3 remote blind review verdict arrived on nodeA', 12_000);
+
+    // Execute stacked merge -> transitions task to merged and puts wtCleanPath into safe_to_remove GC bucket!
+    const mergeStackRes = await nodeA.rpc('mergeStackExecute', {
+      projectId: projectIdA,
+      taskIds: [m3WriteTask.taskId],
+    });
+    assert.equal(mergeStackRes.status, 200);
+    assert.equal(mergeStackRes.json.data.merged.length, 1);
+    assert.equal(mergeStackRes.json.data.merged[0].task.status, 'merged');
+
+    // Run GC safety audit: feat/e2e-merge MUST be safe_to_remove, feat/e2e-dirty MUST be needs_review!
+    const gcRunRes = await nodeA.rpc('gcAuditRun', { projectId: projectIdA });
+    assert.equal(gcRunRes.status, 200);
+    const gcAudit = gcRunRes.json.data[0];
+    const gcItems = JSON.parse(gcAudit.itemsJson);
+    assert.equal(gcItems.find((i) => i.branch === 'feat/e2e-merge')?.bucket, 'safe_to_remove');
+    assert.equal(gcItems.find((i) => i.branch === 'feat/e2e-dirty')?.bucket, 'needs_review');
+
+    // Confirmed cleanup removes clean merged worktree ONLY, leaving dirty worktree and branch ref intact!
+    const gcConfirmRes = await nodeA.rpc('gcAuditConfirm', {
+      auditId: gcAudit.auditId,
+      workspacePaths: [wtCleanPath],
+    });
+    assert.equal(gcConfirmRes.status, 200);
+    assert.equal(gcConfirmRes.json.data.removedPaths.length, 1);
+    assert.equal(existsSync(wtCleanPath), false);
+    assert.equal(existsSync(wtDirtyPath), true);
+    const preservedRef = execFileSync('git', ['-C', e2eRepo, 'rev-parse', 'refs/heads/feat/e2e-merge'], { encoding: 'utf8' }).trim();
+    assert.ok(preservedRef.length >= 7);
 
     sseAbort.abort();
     await sseLoop;

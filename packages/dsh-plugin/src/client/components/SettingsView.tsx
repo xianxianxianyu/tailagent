@@ -244,7 +244,7 @@ export function SettingsView({
           </div>
           <div className="ta-card-footer-row">
             <span className="ta-mono-muted">
-              {snapshot ? `${snapshot.self.peerId} · :${snapshot.self.peerPort} · v${snapshot.self.pluginVersion ?? '0.4.0'}` : ''}
+              {snapshot ? `${snapshot.self.peerId} · :${snapshot.self.peerPort} · v${snapshot.self.pluginVersion ?? '0.6.0'}` : ''}
             </span>
             <Button
               variant="primary"
@@ -330,7 +330,11 @@ export function SettingsView({
           </div>
 
           <div className="ta-card-footer-row">
-            <span />
+            <span className="ta-mono-muted">
+              {snapshot?.handRunners?.length
+                ? formatTemplate(t('fleet.settingsRunners'), { runners: snapshot.handRunners.join(', ') })
+                : ''}
+            </span>
             <Button
               variant="primary"
               size="sm"

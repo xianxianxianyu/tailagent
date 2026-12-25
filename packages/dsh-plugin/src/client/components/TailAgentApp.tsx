@@ -335,6 +335,83 @@ export function TailAgentApp({
     }
   }, [store, t]);
 
+  const handleTriggerBlindReview = useCallback(async (parentTaskId: string, targetPeerId?: string) => {
+    try {
+      await store.triggerBlindReview({
+        parentTaskId,
+        ...(targetPeerId ? { targetPeerId } : {}),
+      });
+      store.showToast(t('toast.blindReviewStarted'), 'info');
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+      throw err;
+    }
+  }, [store, t]);
+
+  const handleRunGcAudit = useCallback(async (projectId?: string) => {
+    try {
+      const audits = await store.runGcAudit(projectId);
+      store.showToast(formatTemplate(t('toast.gcAudited'), { count: audits.length }), 'success');
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+      throw err;
+    }
+  }, [store, t]);
+
+  const handleConfirmGcCleanup = useCallback(async (auditId: string, workspacePaths: readonly string[]) => {
+    try {
+      const res = await store.confirmGcCleanup({ auditId, workspacePaths });
+      store.showToast(formatTemplate(t('toast.gcCleaned'), { count: res.removedPaths.length }), 'success');
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+      throw err;
+    }
+  }, [store, t]);
+
+  const handleDismissGcAudit = useCallback(async (auditId: string) => {
+    try {
+      await store.dismissGcAudit(auditId);
+      store.showToast(t('toast.gcDismissed'), 'info');
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }, [store, t]);
+
+  const handleInspectMergeStack = useCallback(async () => {
+    try {
+      await store.inspectMergeStack();
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }, [store]);
+
+  const handleExecuteTaskMerge = useCallback(async (taskId: string) => {
+    try {
+      const res = await store.executeTaskMerge({ taskId });
+      store.showToast(
+        formatTemplate(t('toast.taskMerged'), { branch: res.targetBranch, sha: res.mergeCommitSha.slice(0, 7) }),
+        'success',
+      );
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+      throw err;
+    }
+  }, [store, t]);
+
+  const handleExecuteMergeStack = useCallback(async () => {
+    try {
+      const res = await store.executeMergeStack();
+      if (res.stoppedAt) {
+        store.showToast(res.stoppedAt.message, 'warning');
+      } else {
+        store.showToast(formatTemplate(t('toast.stackMerged'), { count: res.merged.length }), 'success');
+      }
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+      throw err;
+    }
+  }, [store, t]);
+
   const handleCreateLanInvite = useCallback(async (input: {
     readonly roomId: string;
     readonly ttlSeconds: number;
@@ -461,6 +538,7 @@ export function TailAgentApp({
       <TopNavBar
         activeView={state.activeView}
         snapshot={state.snapshot}
+        fleet={state.fleet}
         connectionStatus={state.connectionStatus}
         t={t}
         onSelectView={store.setActiveView}
@@ -560,6 +638,7 @@ export function TailAgentApp({
               onConfirmTask={handleConfirmTask}
               onCancelTask={handleCancelTask}
               onStopTask={handleStopTask}
+              onTriggerBlindReview={handleTriggerBlindReview}
             />
           )}
         </div>
@@ -581,6 +660,14 @@ export function TailAgentApp({
             store.setRightDrawerTab('tasks');
             store.setActiveView('rooms');
           }}
+          onStopTask={handleStopTask}
+          onTriggerBlindReview={handleTriggerBlindReview}
+          onRunGcAudit={handleRunGcAudit}
+          onConfirmGcCleanup={handleConfirmGcCleanup}
+          onDismissGcAudit={handleDismissGcAudit}
+          onInspectMergeStack={handleInspectMergeStack}
+          onExecuteTaskMerge={handleExecuteTaskMerge}
+          onExecuteMergeStack={handleExecuteMergeStack}
         />
       )}
 

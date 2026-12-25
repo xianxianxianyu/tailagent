@@ -1,4 +1,5 @@
 import {
+  containsAbsoluteFsPath,
   isAgentToolApprovalDecision,
   isAgentTraceStatus,
   isAgentTraceStepKind,
@@ -7,13 +8,19 @@ import {
   isChainId,
   isChallengeId,
   isGuestAgentPolicy,
+  isHandSessionId,
   isInviteId,
   isKnockId,
   isMemberId,
   isMessageId,
+  isNodePermissionPreset,
   isPeerId,
   isRecord,
   isRoomId,
+  isTaskId,
+  isTaskMode,
+  isTaskReviewVerdict,
+  isTaskStatus,
   isValidAgentHandle,
   sanitizeAgentExecutionTrace,
   type AgentExecutionTrace,
@@ -23,7 +30,15 @@ import {
   type ApprovalId,
   type ChainId,
   type ChallengeId,
+  type FleetTelemetryHandSessionSummary,
+  type FleetTelemetryProjectSummary,
+  type FleetTelemetrySnapshot,
+  type FleetTelemetryTaskSummary,
+  type FleetTelemetryWorkspaceSummary,
   type GuestAgentPolicy,
+  type HandSessionId,
+  type HandSessionRole,
+  type HandSessionStatus,
   type InviteId,
   type KnockId,
   type MemberId,
@@ -36,6 +51,12 @@ import {
   type RoomMessage,
   type StealthHelloInfo,
   type StealthHelloInvitePreview,
+  type TaskId,
+  type TaskMode,
+  type TaskReviewVerdict,
+  type TaskStatus,
+  type WorkspaceKind,
+  type WorkspaceStatus,
 } from './types.ts';
 
 function readString(obj: Record<string, unknown>, key: string): string | undefined {
@@ -657,7 +678,15 @@ export type WsPromotedHostPeer = {
   readonly endpoints: readonly string[];
 };
 
-export const LOCAL_WS_FEATURES = ['agent-status', 'room-notice', 'agent-trace', 'agent-control', 'task-panel'] as const;
+export const LOCAL_WS_FEATURES = [
+  'agent-status',
+  'room-notice',
+  'agent-trace',
+  'agent-control',
+  'task-panel',
+  'task-dispatch',
+  'fleet-telemetry',
+] as const;
 
 export const KNOWN_WS_FRAME_TYPES = new Set<string>([
   'auth.challenge',
@@ -677,6 +706,12 @@ export const KNOWN_WS_FRAME_TYPES = new Set<string>([
   'room.agent_stop',
   'room.agent_approval_decide',
   'room.control_ack',
+  'task.dispatch',
+  'task.dispatch_ack',
+  'task.event',
+  'task.cancel',
+  'fleet.telemetry',
+  'fleet.telemetry_req',
 ]);
 
 export type WsFrame =
@@ -762,7 +797,347 @@ export type WsFrame =
       readonly code: string;
       readonly statusCode: number;
       readonly error: string;
+    }
+  | {
+      readonly type: 'task.dispatch';
+      readonly requestId: string;
+      readonly dispatchId: string;
+      readonly originTaskId: TaskId;
+      readonly roomId: RoomId;
+      readonly projectSlug: string;
+      readonly remoteUrl?: string;
+      readonly branch?: string;
+      readonly baseRef?: string;
+      readonly headSha?: string;
+      readonly title: string;
+      readonly playbookName: string;
+      readonly mode: TaskMode;
+      readonly sessionPolicy: 'reuse-preferred' | 'fresh-blind';
+      readonly revisionNum: number;
+      readonly revisionMarkdown: string;
+      readonly parentTaskId?: TaskId;
+      readonly reviewOfTaskId?: TaskId;
+      readonly authorHandSessionId?: HandSessionId;
+      readonly authorExternalConvId?: string;
+    }
+  | {
+      readonly type: 'task.dispatch_ack';
+      readonly requestId: string;
+      readonly dispatchId: string;
+      readonly ok: true;
+      readonly remoteTaskId?: TaskId;
+      readonly status?: TaskStatus;
+    }
+  | {
+      readonly type: 'task.dispatch_ack';
+      readonly requestId: string;
+      readonly dispatchId: string;
+      readonly ok: false;
+      readonly code: string;
+      readonly statusCode: number;
+      readonly error: string;
+    }
+  | {
+      readonly type: 'task.event';
+      readonly dispatchId: string;
+      readonly originTaskId: TaskId;
+      readonly remoteTaskId: TaskId;
+      readonly roomId: RoomId;
+      readonly status: TaskStatus;
+      readonly phase?: string;
+      readonly trace?: AgentExecutionTrace;
+      readonly summary?: string;
+      readonly error?: string;
+      readonly headSha?: string;
+      readonly patchId?: string;
+      readonly verifierHandSessionId?: HandSessionId;
+      readonly verifierExternalConvId?: string;
+      readonly reviewVerdict?: TaskReviewVerdict;
+      readonly blindReviewVerified?: boolean;
+      readonly terminal?: boolean;
+    }
+  | {
+      readonly type: 'task.cancel';
+      readonly requestId: string;
+      readonly dispatchId: string;
+      readonly originTaskId: TaskId;
+      readonly remoteTaskId?: TaskId;
+      readonly roomId: RoomId;
+    }
+  | {
+      readonly type: 'fleet.telemetry';
+      readonly telemetry: FleetTelemetrySnapshot;
+    }
+  | {
+      readonly type: 'fleet.telemetry_req';
+      readonly ts: number;
     };
+
+function isSafeLogicalProjectSlug(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 128) return false;
+  if (containsAbsoluteFsPath(trimmed)) return false;
+  if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..')) return false;
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(trimmed);
+}
+
+function isSafeRemoteUrl(value: string): boolean {
+  if (containsAbsoluteFsPath(value)) return false;
+  return value.length <= 512;
+}
+
+function parseWorkspaceKindValue(value: unknown): WorkspaceKind | undefined {
+  return value === 'main' || value === 'worktree' ? value : undefined;
+}
+
+function parseWorkspaceStatusValue(value: unknown): WorkspaceStatus | undefined {
+  return value === 'active' || value === 'idle' || value === 'stale' || value === 'pending_gc' || value === 'removed'
+    ? value
+    : undefined;
+}
+
+function parseHandRoleValue(value: unknown): HandSessionRole | undefined {
+  return value === 'reader' || value === 'writer' || value === 'verifier' || value === 'maintenance'
+    ? value
+    : undefined;
+}
+
+function parseHandStatusValue(value: unknown): HandSessionStatus | undefined {
+  return (
+    value === 'idle' ||
+    value === 'running' ||
+    value === 'awaiting_approval' ||
+    value === 'draining' ||
+    value === 'superseded' ||
+    value === 'closed'
+  )
+    ? value
+    : undefined;
+}
+
+export function parseFleetTelemetrySnapshot(raw: unknown): FleetTelemetrySnapshot | undefined {
+  if (!isRecord(raw)) return undefined;
+  const peerId = raw.peerId;
+  const displayName = readString(raw, 'displayName');
+  const agentHandle = readString(raw, 'agentHandle');
+  const os = readString(raw, 'os');
+  const generatedAt = readNumber(raw, 'generatedAt');
+  const roomCount = readNumber(raw, 'roomCount');
+  const brainQueueDepth = readNumber(raw, 'brainQueueDepth');
+  const pendingGcCount = readNumber(raw, 'pendingGcCount');
+  const pendingMergeCount = readNumber(raw, 'pendingMergeCount');
+  const playbooksCount = readNumber(raw, 'playbooksCount');
+  if (
+    !isPeerId(peerId) ||
+    !displayName ||
+    !agentHandle ||
+    !os ||
+    typeof raw.online !== 'boolean' ||
+    generatedAt === undefined ||
+    roomCount === undefined ||
+    brainQueueDepth === undefined ||
+    pendingGcCount === undefined ||
+    pendingMergeCount === undefined ||
+    typeof raw.playbooksAvailable !== 'boolean' ||
+    playbooksCount === undefined ||
+    !Array.isArray(raw.projects) ||
+    !Array.isArray(raw.workspaces) ||
+    !Array.isArray(raw.runningTasks) ||
+    !Array.isArray(raw.handSessions) ||
+    !isRecord(raw.taskCounts) ||
+    !isRecord(raw.modelSummary)
+  ) {
+    return undefined;
+  }
+
+  const projects: FleetTelemetryProjectSummary[] = [];
+  for (const item of raw.projects.slice(0, 64)) {
+    if (!isRecord(item)) return undefined;
+    const slug = readString(item, 'slug');
+    const name = readString(item, 'name');
+    const defaultBranch = readString(item, 'defaultBranch');
+    const workspaceCount = readNumber(item, 'workspaceCount');
+    const worktreeCount = readNumber(item, 'worktreeCount');
+    const dirtyCount = readNumber(item, 'dirtyCount');
+    if (
+      !slug ||
+      !isSafeLogicalProjectSlug(slug) ||
+      !name ||
+      containsAbsoluteFsPath(name) ||
+      !defaultBranch ||
+      workspaceCount === undefined ||
+      worktreeCount === undefined ||
+      dirtyCount === undefined
+    ) {
+      return undefined;
+    }
+    projects.push({ slug, name, defaultBranch, workspaceCount, worktreeCount, dirtyCount });
+  }
+
+  const workspaces: FleetTelemetryWorkspaceSummary[] = [];
+  for (const item of raw.workspaces.slice(0, 128)) {
+    if (!isRecord(item)) return undefined;
+    const projectSlug = readString(item, 'projectSlug');
+    const kind = parseWorkspaceKindValue(item.kind);
+    const status = parseWorkspaceStatusValue(item.status);
+    const dirtyCount = readNumber(item, 'dirtyCount');
+    const activeHandSessions = readNumber(item, 'activeHandSessions');
+    const branchRaw = item.branch;
+    const branch = branchRaw === null ? null : typeof branchRaw === 'string' ? branchRaw : undefined;
+    if (
+      !projectSlug ||
+      !isSafeLogicalProjectSlug(projectSlug) ||
+      !kind ||
+      !status ||
+      typeof item.isDirty !== 'boolean' ||
+      dirtyCount === undefined ||
+      typeof item.writeLocked !== 'boolean' ||
+      activeHandSessions === undefined ||
+      branch === undefined ||
+      (branch !== null && containsAbsoluteFsPath(branch))
+    ) {
+      return undefined;
+    }
+    workspaces.push({
+      projectSlug,
+      branch,
+      kind,
+      isDirty: item.isDirty,
+      dirtyCount,
+      status,
+      writeLocked: item.writeLocked,
+      activeHandSessions,
+    });
+  }
+
+  const runningTasks: FleetTelemetryTaskSummary[] = [];
+  for (const item of raw.runningTasks.slice(0, 64)) {
+    if (!isRecord(item)) return undefined;
+    const taskId = item.taskId;
+    const roomId = item.roomId;
+    const title = readString(item, 'title');
+    const playbookName = readString(item, 'playbookName');
+    const currentRev = readNumber(item, 'currentRev');
+    const rv = item.reviewVerdict === null ? null : isTaskReviewVerdict(item.reviewVerdict) ? item.reviewVerdict : undefined;
+    if (
+      !isTaskId(taskId) ||
+      !isRoomId(roomId) ||
+      !title ||
+      !playbookName ||
+      !isTaskMode(item.mode) ||
+      !isTaskStatus(item.status) ||
+      currentRev === undefined ||
+      rv === undefined ||
+      typeof item.blindReviewVerified !== 'boolean'
+    ) {
+      return undefined;
+    }
+    runningTasks.push({
+      taskId,
+      roomId,
+      title,
+      playbookName,
+      mode: item.mode,
+      status: item.status,
+      currentRev,
+      reviewVerdict: rv,
+      blindReviewVerified: item.blindReviewVerified,
+    });
+  }
+
+  const handSessions: FleetTelemetryHandSessionSummary[] = [];
+  for (const item of raw.handSessions.slice(0, 64)) {
+    if (!isRecord(item)) return undefined;
+    const handSessionId = item.handSessionId;
+    const runnerKind = readString(item, 'runnerKind');
+    const role = parseHandRoleValue(item.role);
+    const model = readString(item, 'model');
+    const status = parseHandStatusValue(item.status);
+    const turnCount = readNumber(item, 'turnCount');
+    const projectSlug = item.projectSlug !== undefined ? readString(item, 'projectSlug') : undefined;
+    if (
+      !isHandSessionId(handSessionId) ||
+      !runnerKind ||
+      !role ||
+      !model ||
+      !status ||
+      turnCount === undefined ||
+      (projectSlug !== undefined && !isSafeLogicalProjectSlug(projectSlug))
+    ) {
+      return undefined;
+    }
+    const branch = item.branch === null ? null : (typeof item.branch === 'string' ? item.branch : undefined);
+    if (typeof branch === 'string' && containsAbsoluteFsPath(branch)) return undefined;
+    handSessions.push({
+      handSessionId,
+      runnerKind,
+      role,
+      model,
+      status,
+      turnCount,
+      ...(projectSlug !== undefined ? { projectSlug } : {}),
+      ...(branch !== undefined ? { branch } : {}),
+    });
+  }
+
+  const tc = raw.taskCounts;
+  const drafting = readNumber(tc, 'drafting');
+  const queued = readNumber(tc, 'queued');
+  const running = readNumber(tc, 'running');
+  const done = readNumber(tc, 'done');
+  const cancelled = readNumber(tc, 'cancelled');
+  const total = readNumber(tc, 'total');
+  if (
+    drafting === undefined ||
+    queued === undefined ||
+    running === undefined ||
+    done === undefined ||
+    cancelled === undefined ||
+    total === undefined
+  ) {
+    return undefined;
+  }
+
+  const ms = raw.modelSummary;
+  const mouthModel = typeof ms.mouthModel === 'string' ? ms.mouthModel : '';
+  const brainCli = readString(ms, 'brainCli') ?? 'agy';
+  const brainModel = readString(ms, 'brainModel') ?? '';
+  const handCli = readString(ms, 'handCli') ?? 'agy';
+  const handModel = readString(ms, 'handModel') ?? '';
+  const permissionPreset = isNodePermissionPreset(ms.permissionPreset) ? ms.permissionPreset : 'workspace-write';
+
+  const arch = raw.arch !== undefined ? readString(raw, 'arch') : undefined;
+  const pluginVersion = raw.pluginVersion !== undefined ? readString(raw, 'pluginVersion') : undefined;
+  return {
+    peerId,
+    displayName,
+    agentHandle,
+    os,
+    ...(arch !== undefined ? { arch } : {}),
+    ...(pluginVersion !== undefined ? { pluginVersion } : {}),
+    online: raw.online,
+    generatedAt,
+    roomCount,
+    projects,
+    workspaces,
+    runningTasks,
+    handSessions,
+    taskCounts: { drafting, queued, running, done, cancelled, total },
+    brainQueueDepth,
+    pendingGcCount,
+    pendingMergeCount,
+    playbooksAvailable: raw.playbooksAvailable,
+    playbooksCount,
+    modelSummary: {
+      mouthModel,
+      brainCli,
+      brainModel,
+      handCli,
+      handModel,
+      permissionPreset,
+    },
+  };
+}
 
 export function parseWsFrame(raw: unknown): WsFrame | undefined {
   if (!isRecord(raw) || typeof raw.type !== 'string') return undefined;
@@ -1036,6 +1411,178 @@ export function parseWsFrame(raw: unknown): WsFrame | undefined {
         statusCode: Math.floor(statusCode),
         error,
       };
+    }
+    case 'task.dispatch': {
+      const requestId = readString(raw, 'requestId');
+      const dispatchId = readString(raw, 'dispatchId');
+      const originTaskId = raw.originTaskId;
+      const roomId = raw.roomId;
+      const projectSlug = readString(raw, 'projectSlug');
+      const title = readString(raw, 'title');
+      const playbookName = readString(raw, 'playbookName');
+      const sessionPolicy = raw.sessionPolicy;
+      const revisionNum = readNumber(raw, 'revisionNum');
+      const revisionMarkdown = readString(raw, 'revisionMarkdown');
+      if (
+        !requestId ||
+        !dispatchId ||
+        !isTaskId(originTaskId) ||
+        !isRoomId(roomId) ||
+        !projectSlug ||
+        !isSafeLogicalProjectSlug(projectSlug) ||
+        !title ||
+        !playbookName ||
+        !isTaskMode(raw.mode) ||
+        (sessionPolicy !== 'reuse-preferred' && sessionPolicy !== 'fresh-blind') ||
+        revisionNum === undefined ||
+        !Number.isInteger(revisionNum) ||
+        revisionNum < 1 ||
+        revisionMarkdown === undefined
+      ) {
+        return undefined;
+      }
+      const remoteUrl = raw.remoteUrl !== undefined ? readString(raw, 'remoteUrl') : undefined;
+      if (remoteUrl !== undefined && !isSafeRemoteUrl(remoteUrl)) return undefined;
+      const branch = raw.branch !== undefined ? readString(raw, 'branch') : undefined;
+      if (branch !== undefined && containsAbsoluteFsPath(branch)) return undefined;
+      const baseRef = raw.baseRef !== undefined ? readString(raw, 'baseRef') : undefined;
+      if (baseRef !== undefined && containsAbsoluteFsPath(baseRef)) return undefined;
+      const headSha = raw.headSha !== undefined ? readString(raw, 'headSha') : undefined;
+      const parentTaskId = raw.parentTaskId;
+      if (parentTaskId !== undefined && !isTaskId(parentTaskId)) return undefined;
+      const reviewOfTaskId = raw.reviewOfTaskId;
+      if (reviewOfTaskId !== undefined && !isTaskId(reviewOfTaskId)) return undefined;
+      const authorHandSessionId = raw.authorHandSessionId;
+      if (authorHandSessionId !== undefined && !isHandSessionId(authorHandSessionId)) return undefined;
+      const authorExternalConvId = raw.authorExternalConvId !== undefined ? readString(raw, 'authorExternalConvId') : undefined;
+      if (raw.authorExternalConvId !== undefined && authorExternalConvId === undefined) return undefined;
+      return {
+        type: 'task.dispatch',
+        requestId,
+        dispatchId,
+        originTaskId,
+        roomId,
+        projectSlug,
+        ...(remoteUrl !== undefined ? { remoteUrl } : {}),
+        ...(branch !== undefined ? { branch } : {}),
+        ...(baseRef !== undefined ? { baseRef } : {}),
+        ...(headSha !== undefined ? { headSha } : {}),
+        title,
+        playbookName,
+        mode: raw.mode,
+        sessionPolicy,
+        revisionNum,
+        revisionMarkdown,
+        ...(parentTaskId !== undefined ? { parentTaskId } : {}),
+        ...(reviewOfTaskId !== undefined ? { reviewOfTaskId } : {}),
+        ...(authorHandSessionId !== undefined ? { authorHandSessionId } : {}),
+        ...(authorExternalConvId !== undefined ? { authorExternalConvId } : {}),
+      };
+    }
+    case 'task.dispatch_ack': {
+      const requestId = readString(raw, 'requestId');
+      const dispatchId = readString(raw, 'dispatchId');
+      if (!requestId || !dispatchId || typeof raw.ok !== 'boolean') return undefined;
+      if (raw.ok) {
+        const remoteTaskId = raw.remoteTaskId;
+        if (remoteTaskId !== undefined && !isTaskId(remoteTaskId)) return undefined;
+        const status = raw.status;
+        if (status !== undefined && !isTaskStatus(status)) return undefined;
+        return {
+          type: 'task.dispatch_ack',
+          requestId,
+          dispatchId,
+          ok: true,
+          ...(remoteTaskId !== undefined ? { remoteTaskId } : {}),
+          ...(status !== undefined ? { status } : {}),
+        };
+      }
+      const code = readString(raw, 'code') ?? 'DISPATCH_REJECTED';
+      const statusCode = readNumber(raw, 'statusCode') ?? 403;
+      const error = readString(raw, 'error') ?? 'task dispatch rejected';
+      return {
+        type: 'task.dispatch_ack',
+        requestId,
+        dispatchId,
+        ok: false,
+        code,
+        statusCode: Math.floor(statusCode),
+        error,
+      };
+    }
+    case 'task.event': {
+      const dispatchId = readString(raw, 'dispatchId');
+      const originTaskId = raw.originTaskId;
+      const remoteTaskId = raw.remoteTaskId;
+      const roomId = raw.roomId;
+      if (!dispatchId || !isTaskId(originTaskId) || !isTaskId(remoteTaskId) || !isRoomId(roomId) || !isTaskStatus(raw.status)) {
+        return undefined;
+      }
+      const phase = raw.phase !== undefined ? readString(raw, 'phase') : undefined;
+      let trace: AgentExecutionTrace | undefined;
+      if (raw.trace !== undefined) {
+        trace = parseAgentExecutionTrace(raw.trace);
+        if (!trace) return undefined;
+      }
+      const summary = raw.summary !== undefined ? readString(raw, 'summary') : undefined;
+      const error = raw.error !== undefined ? readString(raw, 'error') : undefined;
+      const headSha = raw.headSha !== undefined ? readString(raw, 'headSha') : undefined;
+      const patchId = raw.patchId !== undefined ? readString(raw, 'patchId') : undefined;
+      const verifierHandSessionId = raw.verifierHandSessionId;
+      if (verifierHandSessionId !== undefined && !isHandSessionId(verifierHandSessionId)) return undefined;
+      const verifierExternalConvId = raw.verifierExternalConvId !== undefined ? readString(raw, 'verifierExternalConvId') : undefined;
+      const reviewVerdict = raw.reviewVerdict;
+      if (reviewVerdict !== undefined && !isTaskReviewVerdict(reviewVerdict)) return undefined;
+      const blindReviewVerified = raw.blindReviewVerified;
+      if (blindReviewVerified !== undefined && typeof blindReviewVerified !== 'boolean') return undefined;
+      const terminal = raw.terminal;
+      if (terminal !== undefined && typeof terminal !== 'boolean') return undefined;
+      return {
+        type: 'task.event',
+        dispatchId,
+        originTaskId,
+        remoteTaskId,
+        roomId,
+        status: raw.status,
+        ...(phase !== undefined ? { phase } : {}),
+        ...(trace !== undefined ? { trace } : {}),
+        ...(summary !== undefined ? { summary } : {}),
+        ...(error !== undefined ? { error } : {}),
+        ...(headSha !== undefined ? { headSha } : {}),
+        ...(patchId !== undefined ? { patchId } : {}),
+        ...(verifierHandSessionId !== undefined ? { verifierHandSessionId } : {}),
+        ...(verifierExternalConvId !== undefined ? { verifierExternalConvId } : {}),
+        ...(reviewVerdict !== undefined ? { reviewVerdict } : {}),
+        ...(blindReviewVerified !== undefined ? { blindReviewVerified } : {}),
+        ...(terminal !== undefined ? { terminal } : {}),
+      };
+    }
+    case 'task.cancel': {
+      const requestId = readString(raw, 'requestId');
+      const dispatchId = readString(raw, 'dispatchId');
+      const originTaskId = raw.originTaskId;
+      const roomId = raw.roomId;
+      const remoteTaskId = raw.remoteTaskId;
+      if (!requestId || !dispatchId || !isTaskId(originTaskId) || !isRoomId(roomId)) return undefined;
+      if (remoteTaskId !== undefined && !isTaskId(remoteTaskId)) return undefined;
+      return {
+        type: 'task.cancel',
+        requestId,
+        dispatchId,
+        originTaskId,
+        roomId,
+        ...(remoteTaskId !== undefined ? { remoteTaskId } : {}),
+      };
+    }
+    case 'fleet.telemetry': {
+      const telemetry = parseFleetTelemetrySnapshot(raw.telemetry);
+      if (!telemetry) return undefined;
+      return { type: 'fleet.telemetry', telemetry };
+    }
+    case 'fleet.telemetry_req': {
+      const ts = readNumber(raw, 'ts');
+      if (ts === undefined) return undefined;
+      return { type: 'fleet.telemetry_req', ts };
     }
     default:
       return undefined;

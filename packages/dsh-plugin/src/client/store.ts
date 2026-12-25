@@ -7,7 +7,12 @@ import type {
   FleetSnapshot,
   GuestAgentPolicy,
   JoinLanRoomResponse,
+  MaintenanceAuditRecord,
   MatchedPeer,
+  MergeStackExecutionResult,
+  MergeStackInspection,
+  MergeStrategy,
+  MergeTaskResult,
   NodeAgentSettings,
   PairingCodeRecord,
   PlaybookListResult,
@@ -801,6 +806,23 @@ export class TailAgentClientStore {
           });
         }
         return;
+
+      case 'fleet.updated':
+        this.patch({ fleet: event.fleet });
+        return;
+
+      case 'maintenance.updated':
+        if (snap) {
+          this.patch({
+            snapshot: { ...snap, gcAudits: event.audits },
+          });
+        }
+        if (prev.fleet) {
+          this.patch({
+            fleet: { ...prev.fleet, gcAudits: event.audits },
+          });
+        }
+        return;
     }
   }
 
@@ -1232,5 +1254,95 @@ export class TailAgentClientStore {
       void this.loadFleet().catch(() => {});
     }
     return settings;
+  };
+
+  dispatchTaskRemote = async (input: {
+    readonly taskId: string;
+    readonly targetPeerId: string;
+    readonly sessionPolicy?: 'reuse-preferred' | 'fresh-blind';
+    readonly branch?: string;
+    readonly baseRef?: string;
+  }): Promise<{ readonly task: TaskRecord; readonly remoteTaskId: string | null; readonly dispatchId: string }> => {
+    const res = await rpcCall('taskDispatchRemote', input, this.abort.signal);
+    await this.refresh();
+    void this.loadFleet().catch(() => {});
+    return res;
+  };
+
+  triggerBlindReview = async (input: {
+    readonly parentTaskId: string;
+    readonly targetPeerId?: string;
+    readonly specMarkdown?: string;
+    readonly playbookName?: string;
+  }): Promise<{ readonly reviewTask: TaskRecord; readonly remote: boolean }> => {
+    const res = await rpcCall('taskBlindReview', input, this.abort.signal);
+    await this.refresh();
+    void this.loadFleet().catch(() => {});
+    return res;
+  };
+
+  linkTaskDependency = async (input: {
+    readonly taskId: string;
+    readonly dependsOnTaskId: string | null;
+    readonly baseBranch?: string | null;
+  }): Promise<TaskRecord> => {
+    const task = await rpcCall('taskLinkDependency', input, this.abort.signal);
+    await this.refresh();
+    void this.loadFleet().catch(() => {});
+    return task;
+  };
+
+  runGcAudit = async (projectId?: string): Promise<readonly MaintenanceAuditRecord[]> => {
+    const audits = await rpcCall('gcAuditRun', projectId ? { projectId } : {}, this.abort.signal);
+    await this.refresh();
+    await this.loadFleet().catch(() => {});
+    return audits;
+  };
+
+  confirmGcCleanup = async (input: {
+    readonly auditId: string;
+    readonly workspacePaths?: readonly string[];
+  }): Promise<{ readonly audit: MaintenanceAuditRecord; readonly removedPaths: readonly string[] }> => {
+    const res = await rpcCall('gcAuditConfirm', input, this.abort.signal);
+    await this.refresh();
+    await this.loadFleet().catch(() => {});
+    return res;
+  };
+
+  dismissGcAudit = async (auditId: string): Promise<MaintenanceAuditRecord> => {
+    const audit = await rpcCall('gcAuditDismiss', { auditId }, this.abort.signal);
+    await this.refresh();
+    await this.loadFleet().catch(() => {});
+    return audit;
+  };
+
+  inspectMergeStack = async (projectId?: string): Promise<MergeStackInspection> => {
+    const res = await rpcCall('mergeStackInspect', projectId ? { projectId } : {}, this.abort.signal);
+    const prevFleet = this.state.getSnapshot().fleet;
+    if (prevFleet && !projectId) {
+      this.patch({ fleet: { ...prevFleet, mergeQueue: res.entries } });
+    }
+    return res;
+  };
+
+  executeTaskMerge = async (input: {
+    readonly taskId: string;
+    readonly strategy?: MergeStrategy;
+  }): Promise<MergeTaskResult> => {
+    const res = await rpcCall('mergeTaskExecute', input, this.abort.signal);
+    await this.refresh();
+    await this.loadFleet().catch(() => {});
+    return res;
+  };
+
+  executeMergeStack = async (input?: {
+    readonly projectId?: string;
+    readonly taskIds?: readonly string[];
+    readonly strategy?: MergeStrategy;
+  }): Promise<MergeStackExecutionResult> => {
+    const res = await rpcCall('mergeStackExecute', input ?? {}, this.abort.signal);
+    await this.refresh();
+    await this.loadFleet().catch(() => {});
+    return res;
   };
 }

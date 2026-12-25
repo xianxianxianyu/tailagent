@@ -2334,6 +2334,7 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  flex: 1 1 auto;
   min-width: 0;
 }
 
@@ -2351,6 +2352,19 @@
   align-items: center;
   gap: 4px;
   min-width: 0;
+  flex-wrap: nowrap;
+}
+
+.ta-ws-sidebar-meta > * {
+  flex: none;
+}
+
+.ta-ws-sidebar-meta > .ta-mono-muted {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ta-ws-dirty-dot {
@@ -2877,6 +2891,19 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
+  flex-wrap: nowrap;
+}
+
+.ta-project-ws-row > * {
+  flex: none;
+}
+
+.ta-project-ws-row > .ta-mono-strong {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 185px;
+  flex: 0 1 auto;
 }
 
 .ta-ws-path-ellipsis {
@@ -2887,6 +2914,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+  flex: 1 1 0;
 }
 
 .ta-fleet-task-row {
@@ -2980,4 +3008,187 @@
   .ta-fleet-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* M3 (v0.6.0): Real-Time Fleet Dashboard, Project GC Cards, Merge Stack Queue & Mini Pulse */
+.ta-fleet-inner {
+  max-width: 1120px;
+}
+
+.ta-pulse-pill.ta-pulse-attention {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 55%, var(--dsw-alias-border-l2));
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-tertiary) 32%, var(--dsw-alias-bg-layer-1));
+}
+
+.ta-project-toggle {
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  padding: 0;
+  font: inherit;
+  cursor: pointer;
+}
+
+.ta-project-toggle:hover {
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.ta-project-ws-entry {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ta-ws-session-subrow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: 16px;
+  font-size: 11px;
+}
+
+.ta-mono-strong {
+  font-family: var(--ds-font-family-code);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary);
+  white-space: nowrap;
+}
+
+.ta-gc-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ta-gc-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+}
+
+.ta-gc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ta-gc-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+}
+
+.ta-gc-df {
+  font-family: var(--ds-font-family-code);
+  font-size: 10.5px;
+  color: var(--dsw-alias-label-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ta-gc-list,
+.ta-merge-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ta-gc-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-xs);
+  background: var(--dsw-alias-bg-layer-1);
+}
+
+.ta-gc-row.ta-gc-bucket-safe_to_remove {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 42%, var(--dsw-alias-border-l1));
+}
+
+.ta-gc-row.ta-gc-bucket-active_protected {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 42%, var(--dsw-alias-border-l1));
+}
+
+.ta-gc-row.ta-gc-bucket-needs_review {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 42%, var(--dsw-alias-border-l1));
+}
+
+.ta-gc-row.ta-gc-removed {
+  opacity: 0.55;
+}
+
+.ta-gc-row-check {
+  padding-top: 2px;
+  flex: none;
+}
+
+.ta-gc-row-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ta-gc-row-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ta-gc-reasons {
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.ta-gc-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 4px;
+}
+
+.ta-merge-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  flex-wrap: wrap;
+}
+
+.ta-merge-info {
+  flex: 1 1 260px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ta-merge-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.ta-select-compact {
+  height: 24px;
+  font-size: 11px;
+  padding: 0 6px;
 }

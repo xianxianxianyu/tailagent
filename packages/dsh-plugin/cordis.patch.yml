@@ -23,6 +23,7 @@
         handModel: !!js "process.env.TAILAGENT_HAND_MODEL || 'gemini-4-neon-high'"
         agyBin: !!js "process.env.TAILAGENT_AGY_BIN || undefined"
         brainAutoDispatch: !!js "process.env.TAILAGENT_BRAIN_AUTO_DISPATCH !== '0'"
+        gcIntervalMs: !!js "process.env.TAILAGENT_GC_INTERVAL_MS !== undefined ? Number(process.env.TAILAGENT_GC_INTERVAL_MS) : 21600000"
         wakeIdleTimeoutMs: !!js "process.env.TAILAGENT_WAKE_IDLE_TIMEOUT_MS ? Number(process.env.TAILAGENT_WAKE_IDLE_TIMEOUT_MS) : 0"
         wakeTimeoutMs: !!js "process.env.TAILAGENT_WAKE_TIMEOUT_MS ? Number(process.env.TAILAGENT_WAKE_TIMEOUT_MS) : 0"
         tailscaleBin: !!js "process.env.TAILAGENT_TAILSCALE_BIN || undefined"

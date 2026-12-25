@@ -90,3 +90,68 @@ export interface HandRunner {
   stop(handSessionId: HandSessionId): Promise<void>;
   dispose?(): Promise<void>;
 }
+
+/**
+ * Pluggable registry for Hand CLI / in-process adapters (`agy`, `dsh`, future `agy-acp`,
+ * `codex`, `claude`). BrainScheduler resolves the active runner by node setting `handCli`,
+ * falling back cleanly to the default runner when a preferred adapter is not registered.
+ */
+export class HandRunnerRegistry {
+  private readonly runners = new Map<string, HandRunner>();
+  private defaultKind: string | null = null;
+
+  register(runner: HandRunner, options?: { readonly isDefault?: boolean }): () => void {
+    const key = runner.kind.trim().toLowerCase();
+    this.runners.set(key, runner);
+    if (options?.isDefault === true || this.defaultKind === null) {
+      this.defaultKind = key;
+    }
+    return () => {
+      if (this.runners.get(key) === runner) {
+        this.runners.delete(key);
+        if (this.defaultKind === key) {
+          this.defaultKind = this.runners.keys().next().value ?? null;
+        }
+      }
+    };
+  }
+
+  unregister(kind: string): void {
+    const key = kind.trim().toLowerCase();
+    this.runners.delete(key);
+    if (this.defaultKind === key) {
+      this.defaultKind = this.runners.keys().next().value ?? null;
+    }
+  }
+
+  get(kind: string): HandRunner | undefined {
+    return this.runners.get(kind.trim().toLowerCase());
+  }
+
+  listKinds(): string[] {
+    return [...this.runners.keys()];
+  }
+
+  resolve(preferredKind?: string): HandRunner {
+    if (preferredKind?.trim()) {
+      const match = this.runners.get(preferredKind.trim().toLowerCase());
+      if (match) return match;
+    }
+    if (this.defaultKind) {
+      const fallback = this.runners.get(this.defaultKind);
+      if (fallback) return fallback;
+    }
+    const first = this.runners.values().next().value;
+    if (!first) {
+      throw new Error('No HandRunner registered in HandRunnerRegistry');
+    }
+    return first;
+  }
+
+  async disposeAll(): Promise<void> {
+    const list = [...this.runners.values()];
+    await Promise.allSettled(
+      list.map((runner) => (typeof runner.dispose === 'function' ? runner.dispose() : Promise.resolve())),
+    );
+  }
+}

@@ -278,6 +278,30 @@ export class RoomEngine {
     return out;
   }
 
+  publishRemoteAgentStatus(input: {
+    readonly roomId: RoomId;
+    readonly peerId: PeerId;
+    readonly status: AgentWorkingStatus;
+    readonly phase?: string;
+    readonly trace?: AgentExecutionTrace;
+  }): void {
+    const room = this.storage.getRoom(input.roomId);
+    if (!room) return;
+    const agentMember = room.members.find((m) => m.kind === 'agent' && m.peerId === input.peerId);
+    if (!agentMember) return;
+    const event: AgentStatusEvent = {
+      roomId: room.roomId,
+      peerId: input.peerId,
+      agentMemberId: agentMember.memberId,
+      agentHandle: agentMember.handle,
+      status: input.status,
+      startedAt: input.trace?.startedAt ?? this.now(),
+      ...(input.phase !== undefined ? { phase: input.phase } : {}),
+      ...(input.trace !== undefined ? { trace: sanitizeAgentExecutionTrace(input.trace) } : {}),
+    };
+    this.applyAgentStatus(event);
+  }
+
   publishLocalAgentStatus(input: {
     readonly roomId: RoomId;
     readonly status: AgentWorkingStatus;

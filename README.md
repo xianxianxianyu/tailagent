@@ -14,28 +14,41 @@
   - **Stealth by default on LAN**: No continuous `_tailagent._tcp.local` mDNS advertising on startup, and unauthenticated non-Tailnet `/tailagent-peer/hello` requests return minimal anonymous metadata (`protocolVersion`, `pluginVersion`, `lanInviteOpen`, optional sanitized alias hint) — never leaking email, Tailnet DNS, hostname, or interface IPs.
   - **1-step LAN room invite**: Host opens a time-limited invite inside any room (default 5m, 1–10 guests, optional `hostAlias`, history backfill default `0`, knock-to-join default `true`) producing both a **6-digit code** (ephemeral `v=2` mDNS invite record) and a **`ta://<ip>:<port>/<code>` short link** with a zero-dependency inline SVG QR code.
   - **Room-scoped guest sandbox & 3-tier `@agent` guardrails**: Guests never become global trusted peers, are strictly confined to a single `roomId` on WS and HTTP (`4403` on cross-room access, instant revoke on Kick / Close Room), respect `historyBackfill`, and honor per-room `guestAgentPolicy` (`h2h_only` / `approve_on_mention` default / `open_a2a`). Owners can explicitly promote a guest to a trusted peer at any time.
+- **Mouth-Brain-Hand Architecture (`v0.4.0`–`v0.6.0`)**:
+  - **Mouth (`dsh` fast model) & Task Markdown Panel**: Rooms bind local Git repositories (`main` + worktrees). Draft tasks in the right **Task Markdown Panel** (`rev N` immutable revisions, Preview / Edit / Diff, `expectedRev` CAS `409` conflict guard) and explicitly click **Confirm & Dispatch** before anything executes. Zero-copy `PlaybookRegistry` reads local `moyu playbook --json`.
+  - **Brain (Deterministic Control Shell + Preflight) & Pluggable Hands**: SQLite-backed single-writer worktree locks (`idx_workspaces_single_active_writer`), shared read-only occupancy on `main`, two-phase `bug-fix` promotion (`main` repro → isolated `fix/<slug>` worktree), crash recovery, and live 200ms-throttled CoT execution cards with Stop & approval controls. `HandRunnerRegistry` defaults to `AgyDirectoryRunner` (`agy --print --output-format stream-json`), ships an in-process `DshHandRunner` fallback (`handCli: "dsh"`), and exposes the `AgyAcpRunner` seam for future ACP/Codex/Claude runners.
+  - **Cross-Machine `task.dispatch` & Heterogeneous Blind Review (`shipping`)**: Verified same-account owner peers dispatch confirmed tasks or `fresh-blind` read-only reviews over Peer WS using logical targeting (`projectSlug`, `branch`, `baseRef` — never host absolute paths). Strictly rejects `room-guest` and non-same-account peers (`403`). Control Shell hard-enforces distinct `handSessionId` and `externalConvId` (`blindReviewVerified: true`) before recording verdicts (`approved | changes_requested | blocked`) on the parent task.
+  - **Live `Fleet` Dashboard & Room Topbar Mini Pulse**: Real-time `fleet.telemetry` gossip over authenticated same-account Peer WS (strictly hidden from `room-guest` and LAN peers) renders per-machine cards, expandable Project → Workspace → Hand Session trees, running task queues, and a clickable Topbar Mini Pulse pill (`2 running · 1 GC ready` / `Idle`).
+  - **Scheduled Project GC (`worktree-cleanup`) & Stacked Merge Coordinator (`git patch-id`)**: Periodic read-only GC scans (`TAILAGENT_GC_INTERVAL_MS`, default 6h, `0` disables) classify `git worktree list --porcelain` into `safe_to_remove` / `needs_review` / `active_protected`, never auto-delete, and re-verify `merged && clean && !activeSession && !activeWriteLease` right before owner-confirmed `git worktree remove` + `prune` (preserving branch refs). DAG-aware stacked merge validates bottom-up topological order, preserves blind-review verdicts across clean rebases when `git patch-id` matches (or marks `needs_reverify` on drift), and cleanly aborts conflicts leaving `main` spotless.
 
 ## Architecture
 
 ```text
 packages/core (@tailagent/core)       # Framework-agnostic pure TS core (bundled into dsh-tailagent)
   - identity.ts                       # Ed25519 keypair & PeerId derivation
-  - storage.ts                        # Built-in node:sqlite (WAL) persistence
+  - storage.ts / workspace-store.ts   # Built-in node:sqlite (WAL) persistence (20 tables + migrations)
   - discovery/tailscale.ts            # tailscale status/whois + Linux LocalAPI
   - discovery/mdns.ts                 # Pure-JS mDNS (_tailagent._tcp.local)
   - pairing.ts                        # 6-digit HMAC-bound LAN pairing, Tailnet match, tombstone dismatch
-  - transport.ts                      # Dedicated peer HTTP/WS port (default 7420), mutual Ed25519 auth
-  - rooms.ts                          # Single-primary room engine (create, invite, owner seq, WS replication)
-  - router.ts                         # @mention router, incremental delta cursors, hop circuit breaker
+  - transport.ts / protocol.ts        # Dedicated peer HTTP/WS port (7420), capability negotiation
+  - rooms.ts / router.ts              # Single-primary room engine, @mention router, hop circuit breaker
+  - playbooks.ts / workspaces.ts      # Zero-copy moyu CLI bridge & git worktree binding manager
+  - brain/*                           # DeterministicControlShell, preflight planner, BrainScheduler
+  - hand/*                            # HandRunnerRegistry, AgyDirectoryRunner, DshHandRunner, AgyAcpRunner
+  - cross-node-dispatch.ts            # Logical-slug task.dispatch & blind-review isolation
+  - fleet-telemetry.ts                # Same-account zero-path fleet.telemetry gossip
+  - maintenance/gc.ts                 # Read-only Project GC auditor & confirmed cleanup
+  - maintenance/merge-stack.ts        # DAG-aware stacked merge & git patch-id verifier
 
 packages/dsh-plugin (dsh-tailagent)   # Dual-face dsh Cordis bundle wrapper (published .tgz)
-  - src/index.ts                      # Service lifecycle + optional injects (tools, connection, webServer, agents)
-  - src/tools.ts                      # 10 compact Agent tools (tailagent_*, incl. LAN invite create/revoke)
-  - src/api-routes.ts                 # Owner-authenticated /api/tailagent.{rpc,events} (Web + Desktop dsh-app://)
-  - src/web-ui.ts                     # Legacy /tailagent redirect + /tailagent/api/* compatibility endpoints
+  - src/index.ts                      # Service lifecycle + DshHandRunner & wake bridge wiring
+  - src/dsh-hand-adapter.ts           # In-process Cordis DshHandExecutor adapter
+  - src/tools.ts / mouth-tools.ts     # TailAgent room, invite, playbook, workspace & task draft tools
+  - src/api-routes.ts                 # Owner-authenticated /api/tailagent.{rpc,events} (Web + Desktop)
+  - src/web-ui.ts                     # Legacy /tailagent redirect + /tailagent/api/* compatibility
   - src/wake.ts                       # In-process ctx.agents wakeup bridge (MessageSource kind: 'tailagent')
   - src/shared/api.ts                 # Shared RPC contract & @mention parser (browser-safe)
-  - src/client/*                      # Native React Discord-style 3-column chatroom (lib/client.js)
+  - src/client/*                      # Native React UI: Rooms + Task Panel, Fleet + GC/Merge, Settings
 ```
 
 `dsh`'s own admin/web API stays strictly on `127.0.0.1` (or `dsh-app://` in Desktop). TailAgent opens only its dedicated authenticated peer port (default `7420`) for pairing and WebSocket room replication.
@@ -49,12 +62,12 @@ packages/dsh-plugin (dsh-tailagent)   # Dual-face dsh Cordis bundle wrapper (pub
 
 ## Install
 
-No compiler, `node-gyp`, or macOS binaries are required. `dsh-tailagent-0.3.0.tgz` contains both the Node Host bundle (`lib/index.js`) and the browser Client bundle (`lib/client.js`) with zero native dependencies.
+No compiler, `node-gyp`, or macOS binaries are required. `dsh-tailagent-0.6.0.tgz` contains both the Node Host bundle (`lib/index.js`) and the browser Client bundle (`lib/client.js`) with zero native dependencies.
 
 ### `dsh web` profile (Ubuntu Linux & macOS)
 
 ```sh
-dsh plugin --profile web add https://github.com/xianxianxianyu/tailagent/releases/download/v0.3.0/dsh-tailagent-0.3.0.tgz
+dsh plugin --profile web add https://github.com/xianxianxianyu/tailagent/releases/download/v0.6.0/dsh-tailagent-0.6.0.tgz
 ```
 
 Or using the helper script:
@@ -77,7 +90,7 @@ The `dsh` CLI intentionally reserves the `desktop` profile for the Electron app 
 2. Go to **Plugins** in the left sidebar → **Add plugin**.
 3. Paste the release tarball URL (or a local `.tgz` path):
    ```text
-   https://github.com/xianxianxianyu/tailagent/releases/download/v0.3.0/dsh-tailagent-0.3.0.tgz
+   https://github.com/xianxianxianyu/tailagent/releases/download/v0.6.0/dsh-tailagent-0.6.0.tgz
    ```
 4. Enable **TailAgent** — it appears immediately in the left sidebar next to Plugins and Tasks.
 
@@ -88,7 +101,7 @@ git clone https://github.com/xianxianxianyu/tailagent.git
 cd tailagent
 pnpm install
 pnpm run pack:plugin
-dsh plugin --profile web add ./dist/dsh-tailagent-0.3.0.tgz
+dsh plugin --profile web add ./dist/dsh-tailagent-0.6.0.tgz
 ```
 
 ## Open the In-App Chatroom
@@ -122,6 +135,14 @@ Override defaults via environment variables or your profile's `cordis.patch.yml`
 | `TAILAGENT_AUTO_MATCH_SAME_ACCOUNT` | `tailnetAutoMatchSameAccount` | `true` (`!= '0'`) | Auto-match non-tombstoned same-account Tailnet peers |
 | `TAILAGENT_MAX_HOPS` | `defaultMaxHops` | `6` | Default A2A hop circuit-breaker limit |
 | `TAILAGENT_UI_PATH` | `uiPath` | `/tailagent` | Legacy redirect & HTTP API compatibility prefix |
+| `TAILAGENT_MOUTH_PROVIDER` | `mouthProvider` | *(dsh default)* | Optional fast LLM provider override for Mouth sessions |
+| `TAILAGENT_MOUTH_MODEL` | `mouthModel` | *(dsh default)* | Optional fast LLM model ID override (e.g. `deepseek-chat`) |
+| `TAILAGENT_PERMISSION_PRESET` | `permissionPreset` | `workspace-write` | `read-only` / `workspace-write` / `danger-full-access` |
+| `TAILAGENT_BRAIN_MODEL` | `brainModel` | `gemini-4-neon-high` | Default Brain preflight model |
+| `TAILAGENT_HAND_MODEL` | `handModel` | `gemini-4-neon-high` | Default Hand execution model |
+| `TAILAGENT_AGY_BIN` | `agyBin` | auto-detected | Optional explicit path to `agy` CLI (`handCli: "dsh"` uses in-process `dsh`) |
+| `TAILAGENT_BRAIN_AUTO_DISPATCH` | `brainAutoDispatch` | `true` (`!= '0'`) | Auto-dispatch confirmed tasks through BrainScheduler |
+| `TAILAGENT_GC_INTERVAL_MS` | `gcIntervalMs` | `21600000` (6h) | Read-only Project GC audit interval in ms (`0` disables timer) |
 | `TAILAGENT_TAILSCALE_BIN` | `tailscaleBin` | auto-detected | Checks `tailscale` on `PATH`, then macOS Homebrew/usr-local/app paths |
 
 ## Pairing, Rooms & Single-Sided Dismatch
@@ -162,7 +183,7 @@ When `ctx.tools` is available, TailAgent registers 8 tools:
 
 ## Two-Node Verification (`mac-mini` ↔ `moyu`)
 
-1. Install `dsh-tailagent-0.3.0.tgz` on both `mac-mini` (macOS Desktop or Web) and `moyu` (Ubuntu Linux `dsh web` / Desktop).
+1. Install `dsh-tailagent-0.6.0.tgz` on both `mac-mini` (macOS Desktop or Web) and `moyu` (Ubuntu Linux `dsh web` / Desktop).
 2. Ensure TCP port `7420` (or your configured `TAILAGENT_PORT`) is reachable over Tailnet or LAN (`sudo ufw allow in on tailscale0 to any port 7420 proto tcp` if `ufw` is active on Ubuntu).
 3. Start `dsh` on both machines with distinct handles, e.g.:
    - Mac mini: `TAILAGENT_AGENT_HANDLE=mac-mini dsh web` (or launch Desktop)

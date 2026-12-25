@@ -6,7 +6,7 @@ import {
   Tag,
   Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives/client';
-import type { TailAgentStateSnapshot } from '../../shared/api.ts';
+import type { FleetSnapshot, GcAuditItem, TailAgentStateSnapshot } from '../../shared/api.ts';
 import type { TailAgentLocaleKey } from '../locales.ts';
 import type { TailAgentMainView } from '../store.ts';
 import type { ConnectionStatus } from '../transport.ts';
@@ -15,47 +15,91 @@ import { formatTemplate } from '../utils.ts';
 interface TopNavBarProps {
   readonly activeView: TailAgentMainView;
   readonly snapshot: TailAgentStateSnapshot | null;
+  readonly fleet: FleetSnapshot | null;
   readonly connectionStatus: ConnectionStatus;
   readonly t: (key: TailAgentLocaleKey, vars?: Readonly<Record<string, string | number>>) => string;
   readonly onSelectView: (view: TailAgentMainView) => void;
   readonly onRefresh: () => void;
 }
 
+function countPendingSafeGc(snapshot: TailAgentStateSnapshot | null, fleet: FleetSnapshot | null): number {
+  const audits = fleet?.gcAudits ?? snapshot?.gcAudits ?? [];
+  let total = 0;
+  for (const audit of audits) {
+    if (audit.kind !== 'worktree_gc' || audit.status !== 'pending_confirm') continue;
+    try {
+      const items = JSON.parse(audit.itemsJson) as GcAuditItem[];
+      if (Array.isArray(items)) {
+        total += items.filter((item) => item.bucket === 'safe_to_remove' && !item.removed).length;
+      }
+    } catch {
+      // ignore malformed json
+    }
+  }
+  return total;
+}
+
 export function TopNavBar({
   activeView,
   snapshot,
+  fleet,
   connectionStatus,
   t,
   onSelectView,
   onRefresh,
 }: TopNavBarProps) {
-  const onlinePeers = (snapshot?.peers ?? []).filter((p) => p.connected).length;
-  const onlineNodes = (snapshot ? 1 : 0) + onlinePeers;
+  let runningCount = 0;
+  let pendingMergeCount = 0;
 
-  let activeTaskCount = 0;
-  if (snapshot?.tasksByRoom) {
+  if (fleet?.nodes && fleet.nodes.length > 0) {
+    for (const node of fleet.nodes) {
+      runningCount += node.taskCounts.running;
+      pendingMergeCount += node.pendingMergeCount ?? 0;
+    }
+  } else if (snapshot?.tasksByRoom) {
     for (const tasks of Object.values(snapshot.tasksByRoom)) {
       for (const task of tasks) {
         if (
-          task.status === 'queued' ||
           task.status === 'dispatching' ||
           task.status === 'running' ||
           task.status === 'awaiting_approval' ||
           task.status === 'verifying'
         ) {
-          activeTaskCount += 1;
+          runningCount += 1;
+        } else if (task.status === 'ready_to_merge') {
+          pendingMergeCount += 1;
         }
       }
     }
   }
 
+  const pendingGcCount = countPendingSafeGc(snapshot, fleet);
   const alertCount =
     (snapshot?.pendingMatches.length ?? 0) +
     (snapshot?.pendingKnocks.length ?? 0) +
     (snapshot?.pendingAgentApprovals.length ?? 0);
 
+  const hasAttention = runningCount > 0 || pendingGcCount > 0 || pendingMergeCount > 0 || alertCount > 0;
   const dotState =
-    connectionStatus === 'live' ? 'done' : connectionStatus === 'connecting' ? 'ongoing' : 'warning';
+    connectionStatus !== 'live'
+      ? 'warning'
+      : runningCount > 0
+        ? 'ongoing'
+        : pendingGcCount > 0 || pendingMergeCount > 0 || alertCount > 0
+          ? 'warning'
+          : 'done';
+
+  const pulseSegments: string[] = [];
+  if (runningCount > 0) {
+    pulseSegments.push(formatTemplate(t('topnav.pulseRunning'), { count: runningCount }));
+  }
+  if (pendingGcCount > 0) {
+    pulseSegments.push(formatTemplate(t('topnav.pulseGcReady'), { count: pendingGcCount }));
+  }
+  if (pendingMergeCount > 0) {
+    pulseSegments.push(formatTemplate(t('topnav.pulseMergeReady'), { count: pendingMergeCount }));
+  }
+  const pulseText = pulseSegments.length > 0 ? pulseSegments.join(' · ') : t('topnav.pulseIdle');
 
   return (
     <header className="ta-topnav" data-testid="ta-topnav">
@@ -100,6 +144,9 @@ export function TopNavBar({
           >
             <IconWorkspaceTreeOutlineRegular size={13} />
             <span>{t('topnav.fleet')}</span>
+            {(pendingGcCount > 0 || pendingMergeCount > 0) && (
+              <span className="ta-topnav-alert-dot" />
+            )}
           </button>
           <button
             type="button"
@@ -120,14 +167,12 @@ export function TopNavBar({
       <div className="ta-topnav-right">
         <button
           type="button"
-          className="ta-pulse-pill"
+          className={`ta-pulse-pill${hasAttention ? ' ta-pulse-attention' : ''}`}
           data-testid="ta-pulse-pill"
           onClick={() => onSelectView('fleet')}
         >
           <StateDot state={dotState} size={6} />
-          <span>{formatTemplate(t('topnav.pulseNodes'), { count: onlineNodes })}</span>
-          <span className="ta-pulse-sep">·</span>
-          <span>{formatTemplate(t('topnav.pulseTasks'), { count: activeTaskCount })}</span>
+          <span>{pulseText}</span>
           {alertCount > 0 && (
             <Tag tone="warning">{formatTemplate(t('topnav.pulseAlerts'), { count: alertCount })}</Tag>
           )}

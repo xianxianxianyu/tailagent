@@ -3,10 +3,12 @@ import '@deepseek-ai/dsh-client-connection';
 import {
   isAgentToolApprovalDecision,
   isApprovalId,
+  isAuditId,
   isGuestAgentPolicy,
   isInviteId,
   isKnockId,
   isMemberId,
+  isMergeStrategy,
   isNodePermissionPreset,
   isPeerId,
   isProjectId,
@@ -19,6 +21,7 @@ import {
   type NodeAgentSettings,
   type PeerId,
   type TailAgentNode,
+  type TaskId,
 } from '@tailagent/core';
 import {
   TAILAGENT_EVENTS_PATH,
@@ -432,12 +435,21 @@ async function dispatchRpc(node: TailAgentNode, action: TailAgentRpcAction, payl
       if (input.mode !== undefined && !isTaskMode(input.mode)) {
         throw new TailAgentError('INVALID_TASK_MODE', `Invalid task mode: ${String(input.mode)}`, 400);
       }
+      if (input.parentTaskId !== undefined && input.parentTaskId !== null && !isTaskId(input.parentTaskId)) {
+        throw new TailAgentError('INVALID_TASK_ID', `Invalid parentTaskId: ${String(input.parentTaskId)}`, 400);
+      }
+      if (input.dependsOnTaskId !== undefined && input.dependsOnTaskId !== null && !isTaskId(input.dependsOnTaskId)) {
+        throw new TailAgentError('INVALID_TASK_ID', `Invalid dependsOnTaskId: ${String(input.dependsOnTaskId)}`, 400);
+      }
       return node.createTaskDraft({
         roomId: input.roomId,
         title: input.title,
         playbookName: input.playbookName,
         specMarkdown: input.specMarkdown,
         ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
+        ...(input.parentTaskId !== undefined ? { parentTaskId: input.parentTaskId } : {}),
+        ...(input.dependsOnTaskId !== undefined ? { dependsOnTaskId: input.dependsOnTaskId } : {}),
+        ...(typeof input.baseBranch === 'string' || input.baseBranch === null ? { baseBranch: input.baseBranch } : {}),
         ...(input.mode !== undefined ? { mode: input.mode } : {}),
         ...(typeof input.changeNote === 'string' || input.changeNote === null ? { changeNote: input.changeNote } : {}),
         authorKind: 'human',
@@ -460,6 +472,9 @@ async function dispatchRpc(node: TailAgentNode, action: TailAgentRpcAction, payl
       if (input.mode !== undefined && !isTaskMode(input.mode)) {
         throw new TailAgentError('INVALID_TASK_MODE', `Invalid task mode: ${String(input.mode)}`, 400);
       }
+      if (input.dependsOnTaskId !== undefined && input.dependsOnTaskId !== null && !isTaskId(input.dependsOnTaskId)) {
+        throw new TailAgentError('INVALID_TASK_ID', `Invalid dependsOnTaskId: ${String(input.dependsOnTaskId)}`, 400);
+      }
       return node.reviseTask({
         taskId: input.taskId,
         expectedRev: input.expectedRev,
@@ -467,6 +482,8 @@ async function dispatchRpc(node: TailAgentNode, action: TailAgentRpcAction, payl
         ...(typeof input.title === 'string' ? { title: input.title } : {}),
         ...(typeof input.playbookName === 'string' ? { playbookName: input.playbookName } : {}),
         ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
+        ...(input.dependsOnTaskId !== undefined ? { dependsOnTaskId: input.dependsOnTaskId } : {}),
+        ...(typeof input.baseBranch === 'string' || input.baseBranch === null ? { baseBranch: input.baseBranch } : {}),
         ...(input.mode !== undefined ? { mode: input.mode } : {}),
         ...(typeof input.changeNote === 'string' || input.changeNote === null ? { changeNote: input.changeNote } : {}),
         authorKind: 'human',
@@ -544,7 +561,137 @@ async function dispatchRpc(node: TailAgentNode, action: TailAgentRpcAction, payl
     }
 
     case 'fleetSnapshot':
+      node.refreshRemoteFleetTelemetry();
       return node.getFleetSnapshot();
+
+    case 'taskDispatchRemote': {
+      if (!isTaskId(input.taskId)) {
+        throw new TailAgentError('INVALID_TASK_ID', `Invalid taskId: ${String(input.taskId)}`, 400);
+      }
+      if (!isPeerId(input.targetPeerId)) {
+        throw new TailAgentError('INVALID_PEER_ID', `Invalid targetPeerId: ${String(input.targetPeerId)}`, 400);
+      }
+      const sessionPolicy = input.sessionPolicy === 'fresh-blind' || input.sessionPolicy === 'reuse-preferred'
+        ? input.sessionPolicy
+        : undefined;
+      return node.dispatchTaskToPeer({
+        taskId: input.taskId,
+        targetPeerId: input.targetPeerId,
+        ...(sessionPolicy ? { sessionPolicy } : {}),
+        ...(typeof input.branch === 'string' && input.branch.trim() ? { branch: input.branch.trim() } : {}),
+        ...(typeof input.baseRef === 'string' && input.baseRef.trim() ? { baseRef: input.baseRef.trim() } : {}),
+      });
+    }
+
+    case 'taskBlindReview': {
+      if (!isTaskId(input.parentTaskId)) {
+        throw new TailAgentError('INVALID_TASK_ID', `Invalid parentTaskId: ${String(input.parentTaskId)}`, 400);
+      }
+      if (input.targetPeerId !== undefined && !isPeerId(input.targetPeerId)) {
+        throw new TailAgentError('INVALID_PEER_ID', `Invalid targetPeerId: ${String(input.targetPeerId)}`, 400);
+      }
+      return node.triggerBlindReview({
+        parentTaskId: input.parentTaskId,
+        ...(input.targetPeerId !== undefined ? { targetPeerId: input.targetPeerId } : {}),
+        ...(typeof input.specMarkdown === 'string' && input.specMarkdown.trim() ? { specMarkdown: input.specMarkdown } : {}),
+        ...(typeof input.playbookName === 'string' && input.playbookName.trim() ? { playbookName: input.playbookName } : {}),
+      });
+    }
+
+    case 'taskLinkDependency': {
+      if (!isTaskId(input.taskId)) {
+        throw new TailAgentError('INVALID_TASK_ID', `Invalid taskId: ${String(input.taskId)}`, 400);
+      }
+      if (input.dependsOnTaskId !== null && input.dependsOnTaskId !== undefined && !isTaskId(input.dependsOnTaskId)) {
+        throw new TailAgentError('INVALID_TASK_ID', `Invalid dependsOnTaskId: ${String(input.dependsOnTaskId)}`, 400);
+      }
+      return node.linkTaskDependency({
+        taskId: input.taskId,
+        dependsOnTaskId: input.dependsOnTaskId ?? null,
+        ...(typeof input.baseBranch === 'string' || input.baseBranch === null ? { baseBranch: input.baseBranch } : {}),
+      });
+    }
+
+    case 'gcAuditRun': {
+      if (input.projectId !== undefined && !isProjectId(input.projectId)) {
+        throw new TailAgentError('INVALID_PROJECT_ID', `Invalid projectId: ${String(input.projectId)}`, 400);
+      }
+      return node.runProjectGcAudit(input.projectId);
+    }
+
+    case 'gcAuditList': {
+      if (input.projectId !== undefined && !isProjectId(input.projectId)) {
+        throw new TailAgentError('INVALID_PROJECT_ID', `Invalid projectId: ${String(input.projectId)}`, 400);
+      }
+      return node.listMaintenanceAudits(input.projectId);
+    }
+
+    case 'gcAuditConfirm': {
+      if (!isAuditId(input.auditId)) {
+        throw new TailAgentError('INVALID_AUDIT_ID', `Invalid auditId: ${String(input.auditId)}`, 400);
+      }
+      const workspacePaths = Array.isArray(input.workspacePaths)
+        ? input.workspacePaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+        : undefined;
+      return node.confirmGcCleanup({
+        auditId: input.auditId,
+        ...(workspacePaths ? { workspacePaths } : {}),
+      });
+    }
+
+    case 'gcAuditDismiss': {
+      if (!isAuditId(input.auditId)) {
+        throw new TailAgentError('INVALID_AUDIT_ID', `Invalid auditId: ${String(input.auditId)}`, 400);
+      }
+      return node.dismissGcAudit(input.auditId);
+    }
+
+    case 'mergeStackInspect': {
+      if (input.projectId !== undefined && !isProjectId(input.projectId)) {
+        throw new TailAgentError('INVALID_PROJECT_ID', `Invalid projectId: ${String(input.projectId)}`, 400);
+      }
+      return node.inspectMergeStack(input.projectId);
+    }
+
+    case 'mergeTaskExecute': {
+      if (!isTaskId(input.taskId)) {
+        throw new TailAgentError('INVALID_TASK_ID', `Invalid taskId: ${String(input.taskId)}`, 400);
+      }
+      if (input.strategy !== undefined && !isMergeStrategy(input.strategy)) {
+        throw new TailAgentError('INVALID_STRATEGY', `Invalid merge strategy: ${String(input.strategy)}`, 400);
+      }
+      return node.executeTaskMerge({
+        taskId: input.taskId,
+        ...(input.strategy !== undefined ? { strategy: input.strategy } : {}),
+      });
+    }
+
+    case 'mergeStackExecute': {
+      if (input.projectId !== undefined && !isProjectId(input.projectId)) {
+        throw new TailAgentError('INVALID_PROJECT_ID', `Invalid projectId: ${String(input.projectId)}`, 400);
+      }
+      if (input.strategy !== undefined && !isMergeStrategy(input.strategy)) {
+        throw new TailAgentError('INVALID_STRATEGY', `Invalid merge strategy: ${String(input.strategy)}`, 400);
+      }
+      let taskIds: TaskId[] | undefined;
+      if (Array.isArray(input.taskIds)) {
+        taskIds = [];
+        for (const id of input.taskIds) {
+          if (!isTaskId(id)) {
+            throw new TailAgentError('INVALID_TASK_ID', `Invalid taskId: ${String(id)}`, 400);
+          }
+          taskIds.push(id);
+        }
+      }
+      return node.executeMergeStack({
+        ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+        ...(taskIds ? { taskIds } : {}),
+        ...(input.strategy !== undefined ? { strategy: input.strategy } : {}),
+      });
+    }
+
+    case 'handRunnersList':
+      return node.listHandRunners();
 
     default:
       throw new TailAgentError('UNKNOWN_ACTION', `Unknown TailAgent RPC action: ${String(action)}`, 404);
@@ -596,6 +743,17 @@ const VALID_ACTIONS = new Set<string>([
   'nodeSettingsGet',
   'nodeSettingsUpdate',
   'fleetSnapshot',
+  'taskDispatchRemote',
+  'taskBlindReview',
+  'taskLinkDependency',
+  'gcAuditRun',
+  'gcAuditList',
+  'gcAuditConfirm',
+  'gcAuditDismiss',
+  'mergeStackInspect',
+  'mergeTaskExecute',
+  'mergeStackExecute',
+  'handRunnersList',
 ]);
 
 const MAX_RPC_BODY_BYTES = 512 * 1024;

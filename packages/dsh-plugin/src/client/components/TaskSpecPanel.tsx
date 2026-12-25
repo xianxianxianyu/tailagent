@@ -59,6 +59,7 @@ interface TaskSpecPanelProps {
   readonly onConfirmTask: (taskId: string, expectedRev: number) => Promise<TaskRecord>;
   readonly onCancelTask: (taskId: string) => Promise<TaskRecord>;
   readonly onStopTask: (taskId: string) => Promise<TaskRecord>;
+  readonly onTriggerBlindReview?: (parentTaskId: string, targetPeerId?: string) => Promise<void>;
 }
 
 interface ConflictBannerState {
@@ -128,6 +129,7 @@ export function TaskSpecPanel({
   onConfirmTask,
   onCancelTask,
   onStopTask,
+  onTriggerBlindReview,
 }: TaskSpecPanelProps) {
   const effectiveSelectedId =
     selectedTaskId && tasks.some((item) => item.taskId === selectedTaskId)
@@ -498,7 +500,7 @@ export function TaskSpecPanel({
             </div>
           )}
 
-          {(activeHandSession || selectedTask.headSha || selectedTask.summary || selectedTask.errorMessage) && (
+          {(activeHandSession || selectedTask.headSha || selectedTask.reviewVerdict || selectedTask.needsReverify || selectedTask.mergeCommitSha || selectedTask.summary || selectedTask.errorMessage) && (
             <div className="ta-task-exec-meta" data-testid="ta-task-exec-meta">
               <div className="ta-chip-row">
                 {boundWorkspace && (
@@ -506,7 +508,20 @@ export function TaskSpecPanel({
                     {boundWorkspace.workspace.kind} · {boundWorkspace.workspace.branch ?? 'detached'}
                   </Tag>
                 )}
-                {selectedTask.headSha && <Tag tone="neutral">{selectedTask.headSha}</Tag>}
+                {selectedTask.headSha && <Tag tone="neutral">{selectedTask.headSha.slice(0, 7)}</Tag>}
+                {selectedTask.reviewVerdict && (
+                  <Tag tone={selectedTask.reviewVerdict === 'approved' ? 'success' : 'danger'}>
+                    {selectedTask.blindReviewVerified ? `${selectedTask.reviewVerdict} (blind)` : selectedTask.reviewVerdict}
+                  </Tag>
+                )}
+                {selectedTask.needsReverify && (
+                  <Tag tone="warning">{t('fleet.needsReverify')}</Tag>
+                )}
+                {selectedTask.mergeCommitSha && (
+                  <Tag tone="success">
+                    {formatTemplate(t('task.mergedBadge'), { sha: selectedTask.mergeCommitSha.slice(0, 7) })}
+                  </Tag>
+                )}
                 {activeHandSession && (
                   <Tag tone={activeHandSession.status === 'running' ? 'warning' : 'success'}>
                     {activeHandSession.handSessionId.slice(0, 10)}
@@ -728,6 +743,17 @@ export function TaskSpecPanel({
                 onClick={() => void handleConfirm().catch(() => {})}
               >
                 {t('task.confirmDispatch')}
+              </Button>
+            )}
+            {!isGuest && !isTerminal && !isRunning && selectedTask && (selectedTask.mode === 'write' || selectedTask.mode === 'maintenance') && onTriggerBlindReview && (
+              <Button
+                variant="outline"
+                size="sm"
+                data-testid="ta-task-blind-review-btn"
+                disabled={submitting}
+                onClick={() => void onTriggerBlindReview(selectedTask.taskId).catch(() => {})}
+              >
+                {t('task.blindReviewBtn')}
               </Button>
             )}
             {!isGuest && !isTerminal && (

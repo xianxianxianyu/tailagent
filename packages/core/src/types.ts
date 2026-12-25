@@ -345,13 +345,115 @@ export function isTaskStatus(value: unknown): value is TaskStatus {
 
 export type TaskRevisionAuthorKind = 'mouth' | 'human' | 'brain';
 export type TaskVerdict = 'PASS' | 'PASS+NOTES' | 'FAIL';
+export type TaskReviewVerdict = 'approved' | 'changes_requested' | 'blocked';
+
+export function isTaskReviewVerdict(value: unknown): value is TaskReviewVerdict {
+  return value === 'approved' || value === 'changes_requested' || value === 'blocked';
+}
+
+export type GcWorktreeBucket = 'safe_to_remove' | 'needs_review' | 'active_protected';
+
+export interface GcAuditItem {
+  readonly workspaceId: WorkspaceId | null;
+  readonly path: string;
+  readonly branch: string | null;
+  readonly headSha: string | null;
+  readonly mergedIntoBase: boolean;
+  readonly isDirty: boolean;
+  readonly dirtyCount: number;
+  readonly wipCount: number;
+  readonly scratchCount: number;
+  readonly unpushedCommits: number;
+  readonly hasActiveHandSession: boolean;
+  readonly hasActiveWriteLease: boolean;
+  readonly activeSessionIds: readonly HandSessionId[];
+  readonly ageMs: number;
+  readonly bucket: GcWorktreeBucket;
+  readonly reasons: readonly string[];
+  readonly removed?: boolean;
+  readonly removedAt?: number;
+}
+
+export type MergeStrategy = 'ff-or-no-ff' | 'ff-only' | 'no-ff' | 'squash';
+
+export function isMergeStrategy(value: unknown): value is MergeStrategy {
+  return value === 'ff-or-no-ff' || value === 'ff-only' || value === 'no-ff' || value === 'squash';
+}
+
+export type MergeReadinessStatus =
+  | 'ready'
+  | 'awaiting_review'
+  | 'changes_requested'
+  | 'blocked'
+  | 'needs_reverify'
+  | 'dirty'
+  | 'locked'
+  | 'blocked_by_dependency'
+  | 'conflict_circuit_broken'
+  | 'merged'
+  | 'not_worktree';
+
+export interface MergeStackEntry {
+  readonly taskId: TaskId;
+  readonly roomId: RoomId;
+  readonly title: string;
+  readonly projectId: ProjectId;
+  readonly projectSlug: string;
+  readonly workspaceId: WorkspaceId | null;
+  readonly branch: string | null;
+  readonly baseBranch: string;
+  readonly dependsOnTaskId: TaskId | null;
+  readonly parentTaskId: TaskId | null;
+  readonly status: TaskStatus;
+  readonly reviewVerdict: TaskReviewVerdict | null;
+  readonly blindReviewVerified: boolean;
+  readonly verifierPeerId: PeerId | null;
+  readonly needsReverify: boolean;
+  readonly headSha: string | null;
+  readonly verdictSha: string | null;
+  readonly recordedPatchId: string | null;
+  readonly currentPatchId: string | null;
+  readonly patchIdPreserved: boolean;
+  readonly readiness: MergeReadinessStatus;
+  readonly reasons: readonly string[];
+  readonly conflictFiles: readonly string[];
+  readonly retryCount: number;
+  readonly mergeCommitSha: string | null;
+}
+
+export interface MergeStackInspection {
+  readonly generatedAt: number;
+  readonly entries: readonly MergeStackEntry[];
+  readonly cycleTaskIds: readonly TaskId[];
+}
+
+export interface MergeTaskResult {
+  readonly task: TaskRecord;
+  readonly mergeCommitSha: string;
+  readonly targetBranch: string;
+  readonly sourceBranch: string;
+  readonly patchIdPreserved: boolean;
+}
+
+export interface MergeStackExecutionResult {
+  readonly merged: readonly MergeTaskResult[];
+  readonly stoppedAt?: {
+    readonly taskId: TaskId;
+    readonly code: string;
+    readonly message: string;
+    readonly conflictFiles?: readonly string[];
+  };
+}
 
 export interface TaskRecord {
   readonly taskId: TaskId;
   readonly roomId: RoomId;
   readonly parentTaskId: TaskId | null;
   readonly dependsOnTaskId: TaskId | null;
+  readonly reviewOfTaskId: TaskId | null;
   readonly ownerPeerId: PeerId;
+  readonly targetPeerId: PeerId | null;
+  readonly remoteTaskId: TaskId | null;
   readonly playbookName: string;
   readonly mode: TaskMode;
   readonly title: string;
@@ -362,12 +464,22 @@ export interface TaskRecord {
   readonly writeLockHeld: boolean;
   readonly activeHandSessionId: HandSessionId | null;
   readonly authorHandSessionId: HandSessionId | null;
+  readonly authorExternalConvId: string | null;
   readonly prNumber: number | null;
   readonly headSha: string | null;
   readonly verdictSha: string | null;
   readonly patchId: string | null;
   readonly verdict: TaskVerdict | null;
+  readonly reviewVerdict: TaskReviewVerdict | null;
+  readonly blindReviewVerified: boolean;
   readonly verifierPeerId: PeerId | null;
+  readonly verifierHandSessionId: HandSessionId | null;
+  readonly verifierExternalConvId: string | null;
+  readonly needsReverify: boolean;
+  readonly baseBranch: string | null;
+  readonly mergeCommitSha: string | null;
+  readonly mergeConflictFiles: readonly string[];
+  readonly mergeRetryCount: number;
   readonly summary: string | null;
   readonly errorMessage: string | null;
   readonly createdAt: number;
@@ -435,6 +547,79 @@ export interface FleetTaskCounts {
   readonly total: number;
 }
 
+export interface FleetTelemetryProjectSummary {
+  readonly slug: string;
+  readonly name: string;
+  readonly defaultBranch: string;
+  readonly workspaceCount: number;
+  readonly worktreeCount: number;
+  readonly dirtyCount: number;
+}
+
+export interface FleetTelemetryWorkspaceSummary {
+  readonly projectSlug: string;
+  readonly branch: string | null;
+  readonly kind: WorkspaceKind;
+  readonly isDirty: boolean;
+  readonly dirtyCount: number;
+  readonly status: WorkspaceStatus;
+  readonly writeLocked: boolean;
+  readonly activeHandSessions: number;
+}
+
+export interface FleetTelemetryTaskSummary {
+  readonly taskId: TaskId;
+  readonly roomId: RoomId;
+  readonly title: string;
+  readonly playbookName: string;
+  readonly mode: TaskMode;
+  readonly status: TaskStatus;
+  readonly currentRev: number;
+  readonly reviewVerdict: TaskReviewVerdict | null;
+  readonly blindReviewVerified: boolean;
+}
+
+export interface FleetTelemetryHandSessionSummary {
+  readonly handSessionId: HandSessionId;
+  readonly runnerKind: string;
+  readonly role: HandSessionRole;
+  readonly model: string;
+  readonly status: HandSessionStatus;
+  readonly turnCount: number;
+  readonly projectSlug?: string;
+  readonly branch?: string | null;
+}
+
+export interface FleetTelemetrySnapshot {
+  readonly peerId: PeerId;
+  readonly displayName: string;
+  readonly agentHandle: string;
+  readonly os: string;
+  readonly arch?: string;
+  readonly pluginVersion?: string;
+  readonly online: boolean;
+  readonly generatedAt: number;
+  readonly roomCount: number;
+  readonly projects: readonly FleetTelemetryProjectSummary[];
+  readonly workspaces: readonly FleetTelemetryWorkspaceSummary[];
+  readonly runningTasks: readonly FleetTelemetryTaskSummary[];
+  readonly handSessions: readonly FleetTelemetryHandSessionSummary[];
+  readonly taskCounts: FleetTaskCounts;
+  readonly brainQueueDepth: number;
+  readonly pendingGcCount: number;
+  readonly pendingMergeCount: number;
+  readonly playbooksAvailable: boolean;
+  readonly playbooksCount: number;
+  readonly modelSummary: {
+    readonly mouthModel: string;
+    readonly brainCli: string;
+    readonly brainModel: string;
+    readonly handCli: string;
+    readonly handModel: string;
+    readonly permissionPreset: NodePermissionPreset;
+  };
+}
+
 export interface FleetNodeSummary {
   readonly peerId: PeerId;
   readonly displayName: string;
@@ -444,6 +629,8 @@ export interface FleetNodeSummary {
   readonly trustSource?: TrustSource;
   readonly sameAccount?: boolean;
   readonly pluginVersion?: string;
+  readonly os?: string;
+  readonly arch?: string;
   readonly tailscale?: {
     readonly nodeId: string;
     readonly dnsName: string;
@@ -453,6 +640,16 @@ export interface FleetNodeSummary {
   readonly projects: readonly ProjectRecord[];
   readonly workspaces: readonly WorkspaceRecord[];
   readonly handSessions?: readonly HandSessionRecord[];
+  readonly remoteProjects?: readonly FleetTelemetryProjectSummary[];
+  readonly remoteWorkspaces?: readonly FleetTelemetryWorkspaceSummary[];
+  readonly remoteRunningTasks?: readonly FleetTelemetryTaskSummary[];
+  readonly remoteHandSessions?: readonly FleetTelemetryHandSessionSummary[];
+  readonly brainQueueDepth?: number;
+  readonly pendingGcCount?: number;
+  readonly pendingMergeCount?: number;
+  readonly telemetryUpdatedAt?: number;
+  readonly supportsTaskDispatch?: boolean;
+  readonly supportsFleetTelemetry?: boolean;
   readonly roomCount: number;
   readonly taskCounts: FleetTaskCounts;
   readonly settings?: NodeAgentSettings;
@@ -464,6 +661,32 @@ export interface FleetSnapshot {
   readonly generatedAt: number;
   readonly selfPeerId: PeerId;
   readonly nodes: readonly FleetNodeSummary[];
+  readonly gcAudits?: readonly MaintenanceAuditRecord[];
+  readonly mergeQueue?: readonly MergeStackEntry[];
+}
+
+export function deriveProjectSlug(project: Pick<ProjectRecord, 'name' | 'remoteUrl'>): string {
+  const remote = project.remoteUrl?.trim();
+  if (remote && !remote.startsWith('/') && !/^file:\/\//i.test(remote)) {
+    const match = /[:/]([^/:]+?)(?:\.git)?\/?$/.exec(remote);
+    if (match?.[1]) {
+      const cleaned = match[1].toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+      if (cleaned) return cleaned;
+    }
+  }
+  const byName = project.name.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+  return byName || 'project';
+}
+
+export function containsAbsoluteFsPath(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/') || trimmed.startsWith('\\') || trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return true;
+  }
+  if (/^[A-Za-z]:[\\/]/.test(trimmed)) return true;
+  if (/^file:\/\//i.test(trimmed)) return true;
+  return false;
 }
 
 export interface Logger {
@@ -1007,7 +1230,9 @@ export type TailAgentEvent =
   | { readonly type: 'room.workspaces_updated'; readonly roomId: RoomId; readonly workspaces: readonly RoomWorkspaceBindingView[] }
   | { readonly type: 'task.updated'; readonly roomId: RoomId; readonly task: TaskRecord; readonly latestRevision?: TaskRevisionRecord }
   | { readonly type: 'hand_session.updated'; readonly session: HandSessionRecord }
-  | { readonly type: 'settings.updated'; readonly settings: NodeAgentSettings };
+  | { readonly type: 'settings.updated'; readonly settings: NodeAgentSettings }
+  | { readonly type: 'fleet.updated'; readonly fleet: FleetSnapshot }
+  | { readonly type: 'maintenance.updated'; readonly audits: readonly MaintenanceAuditRecord[] };
 
 export interface TailAgentStateSnapshot {
   readonly self: PublicNodeInfo;
@@ -1036,6 +1261,8 @@ export interface TailAgentStateSnapshot {
   readonly roomWorkspaces: Readonly<Record<string, readonly RoomWorkspaceBindingView[]>>;
   readonly tasksByRoom: Readonly<Record<string, readonly TaskRecord[]>>;
   readonly handSessions: readonly HandSessionRecord[];
+  readonly gcAudits: readonly MaintenanceAuditRecord[];
+  readonly handRunners: readonly string[];
   readonly playbooksSummary: PlaybookCatalogSummary;
 }
 
@@ -1060,6 +1287,7 @@ export interface TailAgentNodeConfig {
   readonly moyuBin?: string;
   readonly agyBin?: string;
   readonly brainAutoDispatch?: boolean;
+  readonly gcIntervalMs?: number;
   readonly defaultNodeSettings?: Partial<NodeAgentSettings>;
   readonly now?: () => number;
 }

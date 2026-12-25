@@ -1,8 +1,16 @@
 import { Context, Service } from '@deepseek-ai/cordis';
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths';
 import Schema from '@deepseek-ai/schemastery';
-import { TailAgentNode, isNodePermissionPreset, type Logger, type NodePermissionPreset } from '@tailagent/core';
+import {
+  DEFAULT_GC_INTERVAL_MS,
+  DshHandRunner,
+  isNodePermissionPreset,
+  TailAgentNode,
+  type Logger,
+  type NodePermissionPreset,
+} from '@tailagent/core';
 import { mountTailAgentApiRoutes } from './api-routes.ts';
+import { createCordisDshHandExecutor } from './dsh-hand-adapter.ts';
 import {
   isTailAgentWakeSessionId,
   registerMouthTools,
@@ -61,6 +69,7 @@ export interface Config {
   handModel: string;
   agyBin?: string;
   brainAutoDispatch: boolean;
+  gcIntervalMs: number;
   wakeIdleTimeoutMs: number;
   wakeTimeoutMs: number;
   tailscaleBin?: string;
@@ -88,6 +97,7 @@ export const Config: Schema<Config> = Schema.object({
   handModel: Schema.string().default('gemini-4-neon-high').description('Default Hand CLI model preference.'),
   agyBin: Schema.string().description('Optional explicit path to the agy CLI binary used for Brain preflight and Hand execution.'),
   brainAutoDispatch: Schema.boolean().default(true).description('Automatically dispatch confirmed tasks through the Brain scheduler and HandRunner.'),
+  gcIntervalMs: Schema.number().default(DEFAULT_GC_INTERVAL_MS).description('Interval in ms for scheduled read-only Project GC safety audits (0 disables timer).'),
   wakeIdleTimeoutMs: Schema.number().default(DEFAULT_WAKE_IDLE_TIMEOUT_MS).description('Inactivity watchdog timeout between agent steps/tools/chunks (ms).'),
   wakeTimeoutMs: Schema.number().default(DEFAULT_WAKE_TIMEOUT_MS).description('Hard maximum wall-clock ceiling for an in-process agent turn (ms).'),
   tailscaleBin: Schema.string().description('Optional explicit path to the tailscale CLI binary.'),
@@ -116,7 +126,7 @@ export class TailAgentService extends Service {
 
     this.node = new TailAgentNode({
       dataDir,
-      pluginVersion: typeof __TAILAGENT_PLUGIN_VERSION__ === 'string' ? __TAILAGENT_PLUGIN_VERSION__ : '0.5.0',
+      pluginVersion: typeof __TAILAGENT_PLUGIN_VERSION__ === 'string' ? __TAILAGENT_PLUGIN_VERSION__ : '0.6.0',
       ...(config.displayName?.trim() ? { displayName: config.displayName.trim() } : {}),
       ...(config.agentHandle?.trim() ? { agentHandle: config.agentHandle.trim() } : {}),
       peerHost: config.peerHost,
@@ -129,6 +139,7 @@ export class TailAgentService extends Service {
       ...(config.tailscaleBin?.trim() ? { tailscaleBin: config.tailscaleBin.trim() } : {}),
       ...(config.agyBin?.trim() ? { agyBin: config.agyBin.trim() } : {}),
       brainAutoDispatch: config.brainAutoDispatch !== false,
+      gcIntervalMs: config.gcIntervalMs,
       defaultNodeSettings: {
         ...(config.defaultWorkspaceRoot?.trim() ? { defaultWorkspaceRoot: config.defaultWorkspaceRoot.trim() } : {}),
         ...(isNodePermissionPreset(config.permissionPreset) ? { permissionPreset: config.permissionPreset } : {}),
@@ -175,6 +186,8 @@ export class TailAgentService extends Service {
         wakeTimeoutMs: this.pluginConfig.wakeTimeoutMs,
       });
       this.node.setAgentWakeHandler((req) => bridge.handleWake(req));
+      const dshHandRunner = new DshHandRunner({ executor: createCordisDshHandExecutor(agentCtx) });
+      const unregisterDshHand = this.node.registerHandRunner(dshHandRunner);
       this.node.setAgentControlHandler({
         stopRoomTurn: async (roomId) => {
           const [mouthRes, brainRes] = await Promise.all([
@@ -186,12 +199,13 @@ export class TailAgentService extends Service {
         decideToolApproval: (input) => bridge.decideToolApproval(input),
       });
       agentCtx.effect(() => async () => {
+        unregisterDshHand();
         this.node.setAgentWakeHandler(null);
         this.node.setAgentControlHandler({
           stopRoomTurn: (roomId) => this.node.stopRoomTasks(roomId),
           decideToolApproval: async (input) => ({ resolved: false, decision: input.decision }),
         });
-        await bridge.dispose();
+        await Promise.allSettled([bridge.dispose(), dshHandRunner.dispose()]);
       }, 'tailagent: agent wake bridge');
     });
   }

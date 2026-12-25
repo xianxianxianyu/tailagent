@@ -49,7 +49,7 @@ test('v0.5.0 Real agy CLI live smoke: stream-json parse, real externalConvId, an
         mode: 'plan',
         sandbox: true,
         timeoutSeconds: 90,
-        prompt: 'Read token.txt and reply with only its exact contents.',
+        prompt: 'Read token.txt and reply directly in your final message with only its exact literal contents (do NOT create any implementation_plan.md or ask for confirmation).',
         signal: new AbortController().signal,
       },
       (ev) => turn1Events.push(ev),

@@ -23,8 +23,13 @@ import { parsePublicNodeInfo, parseStealthHelloInfo, type WsPromotedHostPeer } f
 import { DeterministicControlShell, type StaleRecoverySummary } from './brain/control-shell.ts';
 import { AgyBrainPreflightRunner, type BrainPreflightRunner } from './brain/preflight.ts';
 import { BrainScheduler } from './brain/scheduler.ts';
+import { CrossNodeDispatcher } from './cross-node-dispatch.ts';
+import { accumulateTaskCounts, FleetTelemetryManager } from './fleet-telemetry.ts';
+import { AgyAcpRunner } from './hand/agy-acp-runner.ts';
 import { AgyDirectoryRunner } from './hand/agy-directory-runner.ts';
-import type { HandRunner } from './hand/runner.ts';
+import { HandRunnerRegistry, type HandRunner } from './hand/runner.ts';
+import { DEFAULT_GC_INTERVAL_MS, ProjectGcAuditor } from './maintenance/gc.ts';
+import { StackedMergeCoordinator, topologicalSortTasks } from './maintenance/merge-stack.ts';
 import { PlaybookRegistry } from './playbooks.ts';
 import { RoomEngine } from './rooms.ts';
 import { RoomRouter } from './router.ts';
@@ -33,6 +38,7 @@ import { PeerTransport } from './transport.ts';
 import { WorkspaceManager } from './workspaces.ts';
 import {
   DEFAULT_NODE_AGENT_SETTINGS,
+  deriveProjectSlug,
   formatEndpoint,
   isChallengeId,
   isInviteId,
@@ -57,19 +63,25 @@ import {
   type AgentWakeHandler,
   type AgentWorkingStatus,
   type ApprovalId,
+  type AuditId,
   type ChainId,
   type DiscoveredLanInvite,
   type DiscoveredPeer,
   type FleetNodeSummary,
   type FleetSnapshot,
-  type FleetTaskCounts,
   type GuestAgentPolicy,
   type HandSessionRecord,
   type InviteId,
   type KnockId,
   type Logger,
+  type MaintenanceAuditRecord,
   type MatchedPeer,
   type MemberId,
+  type MergeStackEntry,
+  type MergeStackExecutionResult,
+  type MergeStackInspection,
+  type MergeStrategy,
+  type MergeTaskResult,
   type NodeAgentSettings,
   type PairingCodeRecord,
   type PeerId,
@@ -129,7 +141,12 @@ export class TailAgentNode {
   private readonly playbooks: PlaybookRegistry;
   private readonly workspaceManager: WorkspaceManager;
   private readonly controlShell: DeterministicControlShell;
+  private readonly handRunnerRegistry: HandRunnerRegistry;
   private readonly brainScheduler: BrainScheduler;
+  private readonly gcAuditor: ProjectGcAuditor;
+  private readonly mergeCoordinator: StackedMergeCoordinator;
+  private fleetTelemetry!: FleetTelemetryManager;
+  private crossNodeDispatcher!: CrossNodeDispatcher;
   private readonly brainAutoDispatch: boolean;
   private nodeSettings: NodeAgentSettings;
   private readonly tailscaleClient: TailscaleClient;
@@ -195,17 +212,21 @@ export class TailAgentNode {
       storage: this.storage,
       now: this.now,
       callbacks: {
-        onWorkspacesUpdated: (projects, workspaces) =>
-          this.emit({ type: 'workspace.updated', projects, workspaces }),
+        onWorkspacesUpdated: (projects, workspaces) => {
+          this.emit({ type: 'workspace.updated', projects, workspaces });
+          this.fleetTelemetry?.scheduleBroadcast();
+        },
         onRoomWorkspacesUpdated: (roomId, workspaces) =>
           this.emit({ type: 'room.workspaces_updated', roomId, workspaces }),
-        onTaskUpdated: (roomId, task, latestRevision) =>
+        onTaskUpdated: (roomId, task, latestRevision) => {
           this.emit({
             type: 'task.updated',
             roomId,
             task,
             ...(latestRevision ? { latestRevision } : {}),
-          }),
+          });
+          this.fleetTelemetry?.scheduleBroadcast();
+        },
       },
     });
 
@@ -215,22 +236,33 @@ export class TailAgentNode {
       workspaceManager: this.workspaceManager,
       now: this.now,
       callbacks: {
-        onWorkspacesUpdated: (projects, workspaces) =>
-          this.emit({ type: 'workspace.updated', projects, workspaces }),
+        onWorkspacesUpdated: (projects, workspaces) => {
+          this.emit({ type: 'workspace.updated', projects, workspaces });
+          this.fleetTelemetry?.scheduleBroadcast();
+        },
         onRoomWorkspacesUpdated: (roomId, workspaces) =>
           this.emit({ type: 'room.workspaces_updated', roomId, workspaces }),
-        onTaskUpdated: (roomId, task) =>
-          this.emit({ type: 'task.updated', roomId, task }),
-        onHandSessionUpdated: (session) =>
-          this.emit({ type: 'hand_session.updated', session }),
+        onTaskUpdated: (roomId, task) => {
+          this.emit({ type: 'task.updated', roomId, task });
+          this.fleetTelemetry?.scheduleBroadcast();
+        },
+        onHandSessionUpdated: (session) => {
+          this.emit({ type: 'hand_session.updated', session });
+          this.fleetTelemetry?.scheduleBroadcast();
+        },
       },
     });
 
-    const handRunner: HandRunner = config.handRunner ?? new AgyDirectoryRunner({
+    this.handRunnerRegistry = new HandRunnerRegistry();
+    const defaultHandRunner: HandRunner = config.handRunner ?? new AgyDirectoryRunner({
       ...(config.agyBin?.trim() ? { agyBin: config.agyBin.trim() } : {}),
     });
+    this.handRunnerRegistry.register(defaultHandRunner, { isDefault: true });
+    if (!this.handRunnerRegistry.get('agy-acp')) {
+      this.handRunnerRegistry.register(new AgyAcpRunner());
+    }
     const preflightRunner: BrainPreflightRunner = config.brainPreflightRunner ?? new AgyBrainPreflightRunner({
-      runner: handRunner,
+      runner: defaultHandRunner,
     });
 
     this.brainScheduler = new BrainScheduler({
@@ -239,17 +271,23 @@ export class TailAgentNode {
       controlShell: this.controlShell,
       playbooks: this.playbooks,
       preflightRunner,
-      handRunner,
+      handRunnerRegistry: this.handRunnerRegistry,
       logger: this.logger,
       now: this.now,
       callbacks: {
         getNodeSettings: () => this.getNodeSettings(),
-        onTaskUpdated: (roomId, task) =>
-          this.emit({ type: 'task.updated', roomId, task }),
-        onHandSessionUpdated: (session) =>
-          this.emit({ type: 'hand_session.updated', session }),
-        onWorkspacesUpdated: (projects, workspaces) =>
-          this.emit({ type: 'workspace.updated', projects, workspaces }),
+        onTaskUpdated: (roomId, task) => {
+          this.emit({ type: 'task.updated', roomId, task });
+          this.fleetTelemetry?.scheduleBroadcast();
+        },
+        onHandSessionUpdated: (session) => {
+          this.emit({ type: 'hand_session.updated', session });
+          this.fleetTelemetry?.scheduleBroadcast();
+        },
+        onWorkspacesUpdated: (projects, workspaces) => {
+          this.emit({ type: 'workspace.updated', projects, workspaces });
+          this.fleetTelemetry?.scheduleBroadcast();
+        },
         onRoomWorkspacesUpdated: (roomId, workspaces) =>
           this.emit({ type: 'room.workspaces_updated', roomId, workspaces }),
         tracePublisher: {
@@ -267,6 +305,46 @@ export class TailAgentNode {
         },
         postAgentReply: (input) => this.rooms.sendAgentMessage(input),
         postRoomNotice: (input) => this.rooms.sendSystemNotice(input),
+        onTaskRunEvent: (ev) => this.crossNodeDispatcher?.handleLocalTaskEvent(ev),
+      },
+    });
+
+    this.gcAuditor = new ProjectGcAuditor({
+      localPeerId: this.identity.peerId,
+      storage: this.storage,
+      workspaceManager: this.workspaceManager,
+      intervalMs: config.gcIntervalMs ?? DEFAULT_GC_INTERVAL_MS,
+      logger: this.logger,
+      now: this.now,
+      callbacks: {
+        onAuditsUpdated: (audits) => {
+          this.emit({ type: 'maintenance.updated', audits });
+          this.emit({ type: 'fleet.updated', fleet: this.getFleetSnapshot() });
+        },
+        onWorkspacesUpdated: (projects, workspaces) => {
+          this.emit({ type: 'workspace.updated', projects, workspaces });
+          this.emit({ type: 'fleet.updated', fleet: this.getFleetSnapshot() });
+        },
+        onTelemetryDirty: () => this.fleetTelemetry?.scheduleBroadcast(),
+      },
+    });
+
+    this.mergeCoordinator = new StackedMergeCoordinator({
+      localPeerId: this.identity.peerId,
+      storage: this.storage,
+      workspaceManager: this.workspaceManager,
+      now: this.now,
+      callbacks: {
+        onTaskUpdated: (roomId, task) => {
+          this.emit({ type: 'task.updated', roomId, task });
+          this.emit({ type: 'fleet.updated', fleet: this.getFleetSnapshot() });
+        },
+        onWorkspacesUpdated: (projects, workspaces) => {
+          this.emit({ type: 'workspace.updated', projects, workspaces });
+          this.emit({ type: 'fleet.updated', fleet: this.getFleetSnapshot() });
+        },
+        onTelemetryDirty: () => this.fleetTelemetry?.scheduleBroadcast(),
+        postRoomNotice: ({ roomId, content }) => this.rooms.sendSystemNotice({ roomId, content }),
       },
     });
 
@@ -481,6 +559,10 @@ export class TailAgentNode {
           }
           this.emit({ type: 'peer.connection', peerId: auth.peerId, connected: true });
           this.rooms.syncRoomsToPeer(auth.peerId);
+          if (this.rooms.isSameAccountPeer(auth.peerId)) {
+            this.fleetTelemetry.sendToPeer(auth.peerId);
+            this.fleetTelemetry.requestFromPeer(auth.peerId);
+          }
         },
         onWsDisconnected: (auth) => {
           if (auth.kind === 'room-guest') {
@@ -496,11 +578,25 @@ export class TailAgentNode {
             return;
           }
           this.rooms.clearPeerAgentStatuses(auth.peerId);
+          this.fleetTelemetry.clearPeer(auth.peerId);
           this.emit({ type: 'peer.connection', peerId: auth.peerId, connected: false });
         },
         onWsFrame: (auth, frame) => {
           if (auth.kind === 'trusted' && frame.type === 'peer.dismatched') {
             this.handleRemoteDismatched(auth.peerId, frame.reason);
+            return;
+          }
+          if (
+            frame.type === 'task.dispatch' ||
+            frame.type === 'task.dispatch_ack' ||
+            frame.type === 'task.event' ||
+            frame.type === 'task.cancel'
+          ) {
+            this.crossNodeDispatcher.handleIncomingFrame(auth, frame);
+            return;
+          }
+          if (frame.type === 'fleet.telemetry' || frame.type === 'fleet.telemetry_req') {
+            this.fleetTelemetry.handleIncomingFrame(auth, frame);
             return;
           }
           this.rooms.handleIncomingFrame(auth, frame);
@@ -552,6 +648,50 @@ export class TailAgentNode {
           this.emit({ type: 'peer.matched', peer });
           this.transport.connectToPeer(peer.peerId);
         },
+      },
+    });
+
+    this.fleetTelemetry = new FleetTelemetryManager({
+      localPeerId: this.identity.peerId,
+      storage: this.storage,
+      transport: this.transport,
+      now: this.now,
+      callbacks: {
+        getSelfIdentity: () => ({
+          peerId: this.identity.peerId,
+          displayName: this.identity.displayName,
+          agentHandle: this.identity.agentHandle,
+          ...(this.pluginVersion ? { pluginVersion: this.pluginVersion } : {}),
+        }),
+        getNodeSettings: () => this.getNodeSettings(),
+        getPlaybooksSummary: () => this.getPlaybooksSummary(),
+        getRoomCount: () => this.rooms.listRooms().length,
+        getPendingGcCount: () => this.gcAuditor.countPendingSafeItems(),
+        getPendingMergeCount: () => this.mergeCoordinator.countPendingMergeItems(),
+        isSameAccountPeer: (peerId) => this.rooms.isSameAccountPeer(peerId),
+        onRemoteTelemetryUpdated: () => {
+          this.emit({ type: 'fleet.updated', fleet: this.getFleetSnapshot() });
+        },
+      },
+    });
+
+    this.crossNodeDispatcher = new CrossNodeDispatcher({
+      localPeerId: this.identity.peerId,
+      storage: this.storage,
+      transport: this.transport,
+      workspaceManager: this.workspaceManager,
+      brainScheduler: this.brainScheduler,
+      logger: this.logger,
+      now: this.now,
+      callbacks: {
+        isSameAccountPeer: (peerId) => this.rooms.isSameAccountPeer(peerId),
+        onTaskUpdated: (roomId, task) => {
+          this.emit({ type: 'task.updated', roomId, task });
+          this.emit({ type: 'fleet.updated', fleet: this.getFleetSnapshot() });
+        },
+        onRemoteAgentStatus: (ev) => this.rooms.publishRemoteAgentStatus(ev),
+        postRoomNotice: ({ roomId, content }) => this.rooms.sendSystemNotice({ roomId, content }),
+        onTelemetryDirty: () => this.fleetTelemetry.scheduleBroadcast(),
       },
     });
 
@@ -798,6 +938,7 @@ export class TailAgentNode {
     this.transport.connectAllMatchedPeers();
     this.transport.connectAllRoomHostGrants();
     this.brainScheduler.start();
+    this.gcAuditor.start();
     void this.playbooks.list().catch(() => {});
     this.started = true;
     this.logger.info('TailAgent node started', {
@@ -823,6 +964,9 @@ export class TailAgentNode {
     }
     this.knockWaiters.clear();
     this.router.stop();
+    this.gcAuditor.stop();
+    this.fleetTelemetry.stop();
+    this.crossNodeDispatcher.stop();
     await this.brainScheduler.stop();
     this.rooms.stop();
     await Promise.all([
@@ -868,6 +1012,8 @@ export class TailAgentNode {
       roomWorkspaces: this.workspaceManager.listAllRoomWorkspaces(),
       tasksByRoom: this.workspaceManager.listTasksByRoomMap(),
       handSessions: this.listHandSessions(),
+      gcAudits: this.listMaintenanceAudits(),
+      handRunners: this.listHandRunners(),
       playbooksSummary: this.getPlaybooksSummary(),
     };
   }
@@ -995,6 +1141,9 @@ export class TailAgentNode {
     readonly playbookName: string;
     readonly specMarkdown: string;
     readonly workspaceId?: WorkspaceId | null;
+    readonly parentTaskId?: TaskId | null;
+    readonly dependsOnTaskId?: TaskId | null;
+    readonly baseBranch?: string | null;
     readonly mode?: TaskMode;
     readonly authorKind?: TaskRevisionAuthorKind;
     readonly changeNote?: string | null;
@@ -1010,12 +1159,109 @@ export class TailAgentNode {
     readonly title?: string;
     readonly playbookName?: string;
     readonly workspaceId?: WorkspaceId | null;
+    readonly dependsOnTaskId?: TaskId | null;
+    readonly baseBranch?: string | null;
     readonly mode?: TaskMode;
     readonly authorKind?: TaskRevisionAuthorKind;
     readonly changeNote?: string | null;
     readonly actorPeerId?: PeerId;
   }): { readonly task: TaskRecord; readonly revision: TaskRevisionRecord } {
     return this.workspaceManager.reviseTask(input);
+  }
+
+  registerHandRunner(runner: HandRunner, options?: { readonly isDefault?: boolean }): () => void {
+    return this.handRunnerRegistry.register(runner, options);
+  }
+
+  listHandRunners(): string[] {
+    return this.handRunnerRegistry.listKinds();
+  }
+
+  dispatchTaskToPeer(input: {
+    readonly taskId: TaskId;
+    readonly targetPeerId: PeerId;
+    readonly sessionPolicy?: 'reuse-preferred' | 'fresh-blind';
+    readonly branch?: string;
+    readonly baseRef?: string;
+    readonly actorPeerId?: PeerId;
+  }): Promise<{ readonly task: TaskRecord; readonly remoteTaskId: TaskId | null; readonly dispatchId: string }> {
+    return this.crossNodeDispatcher.dispatchTaskToPeer(input);
+  }
+
+  cancelRemoteTask(taskId: TaskId, actorPeerId?: PeerId): Promise<TaskRecord> {
+    return this.crossNodeDispatcher.cancelRemoteTask(taskId, actorPeerId);
+  }
+
+  triggerBlindReview(input: {
+    readonly parentTaskId: TaskId;
+    readonly targetPeerId?: PeerId;
+    readonly specMarkdown?: string;
+    readonly playbookName?: string;
+    readonly actorPeerId?: PeerId;
+  }): Promise<{ readonly reviewTask: TaskRecord; readonly remote: boolean }> {
+    return this.crossNodeDispatcher.triggerBlindReview(input);
+  }
+
+  linkTaskDependency(input: {
+    readonly taskId: TaskId;
+    readonly dependsOnTaskId: TaskId | null;
+    readonly baseBranch?: string | null;
+    readonly actorPeerId?: PeerId;
+  }): TaskRecord {
+    return this.mergeCoordinator.linkDependency(input);
+  }
+
+  runProjectGcAudit(projectId?: ProjectId): Promise<MaintenanceAuditRecord[]> {
+    if (projectId) {
+      return this.gcAuditor.auditProject(projectId).then((a) => [a]);
+    }
+    return this.gcAuditor.auditAllProjects();
+  }
+
+  listMaintenanceAudits(projectId?: ProjectId): MaintenanceAuditRecord[] {
+    return this.gcAuditor.listAudits(projectId);
+  }
+
+  confirmGcCleanup(input: {
+    readonly auditId: AuditId;
+    readonly workspacePaths?: readonly string[];
+    readonly actorPeerId?: PeerId;
+  }): Promise<{ readonly audit: MaintenanceAuditRecord; readonly removedPaths: readonly string[] }> {
+    return this.gcAuditor.confirmCleanup(input);
+  }
+
+  dismissGcAudit(auditId: AuditId, actorPeerId?: PeerId): MaintenanceAuditRecord {
+    return this.gcAuditor.dismissAudit(auditId, actorPeerId);
+  }
+
+  inspectMergeStack(projectId?: ProjectId): Promise<MergeStackInspection> {
+    return this.mergeCoordinator.inspectStack(projectId);
+  }
+
+  executeTaskMerge(input: {
+    readonly taskId: TaskId;
+    readonly strategy?: MergeStrategy;
+    readonly actorPeerId?: PeerId;
+  }): Promise<MergeTaskResult> {
+    return this.mergeCoordinator.executeTaskMerge(input);
+  }
+
+  executeMergeStack(input: {
+    readonly projectId?: ProjectId;
+    readonly taskIds?: readonly TaskId[];
+    readonly strategy?: MergeStrategy;
+    readonly actorPeerId?: PeerId;
+  }): Promise<MergeStackExecutionResult> {
+    return this.mergeCoordinator.executeMergeStack(input);
+  }
+
+  refreshRemoteFleetTelemetry(): void {
+    for (const peer of this.listMatchedPeers()) {
+      if (peer.connected && this.rooms.isSameAccountPeer(peer.peerId)) {
+        this.fleetTelemetry.requestFromPeer(peer.peerId);
+      }
+    }
+    this.fleetTelemetry.scheduleBroadcast(true);
   }
 
   isBrainAutoDispatchEnabled(): boolean {
@@ -1084,43 +1330,20 @@ export class TailAgentNode {
     const selfInfo = this.getSelfInfo();
     const rooms = this.rooms.listRooms();
     const allTasks = this.workspaceManager.listAllTasks();
-    const emptyCounts = (): { drafting: number; queued: number; running: number; done: number; cancelled: number; total: number } => ({
-      drafting: 0,
-      queued: 0,
-      running: 0,
-      done: 0,
-      cancelled: 0,
-      total: 0,
-    });
-    const accumulateCounts = (tasks: readonly TaskRecord[]): FleetTaskCounts => {
-      const c = emptyCounts();
-      for (const task of tasks) {
-        c.total += 1;
-        if (task.status === 'drafting' || task.status === 'ready') c.drafting += 1;
-        else if (task.status === 'queued') c.queued += 1;
-        else if (
-          task.status === 'dispatching' ||
-          task.status === 'running' ||
-          task.status === 'awaiting_approval' ||
-          task.status === 'verifying'
-        ) {
-          c.running += 1;
-        } else if (task.status === 'completed' || task.status === 'merged' || task.status === 'ready_to_merge') {
-          c.done += 1;
-        } else {
-          c.cancelled += 1;
-        }
-      }
-      return c;
-    };
-
+    const localTasks = allTasks.filter((t) => t.ownerPeerId === selfInfo.peerId);
+    const localProjects = this.listProjects();
+    const localWorkspaces = this.listWorkspaces();
+    const gcAudits = this.listMaintenanceAudits();
     const pbSummary = this.getPlaybooksSummary();
+
     const selfNode: FleetNodeSummary = {
       peerId: selfInfo.peerId,
       displayName: selfInfo.displayName,
       agentHandle: selfInfo.agentHandle,
       isSelf: true,
       online: true,
+      os: process.platform,
+      arch: process.arch,
       ...(selfInfo.pluginVersion ? { pluginVersion: selfInfo.pluginVersion } : {}),
       ...(selfInfo.tailscale
         ? {
@@ -1132,11 +1355,16 @@ export class TailAgentNode {
             },
           }
         : {}),
-      projects: this.listProjects(),
-      workspaces: this.listWorkspaces(),
+      projects: localProjects,
+      workspaces: localWorkspaces,
       handSessions: this.listHandSessions(),
+      brainQueueDepth: localTasks.filter((t) => t.status === 'queued' || t.status === 'dispatching').length,
+      pendingGcCount: this.gcAuditor.countPendingSafeItems(),
+      pendingMergeCount: this.mergeCoordinator.countPendingMergeItems(),
+      supportsTaskDispatch: true,
+      supportsFleetTelemetry: true,
       roomCount: rooms.length,
-      taskCounts: accumulateCounts(allTasks.filter((t) => t.ownerPeerId === selfInfo.peerId)),
+      taskCounts: accumulateTaskCounts(localTasks),
       settings: this.getNodeSettings(),
       playbooksAvailable: pbSummary.available,
       playbooksCount: pbSummary.count,
@@ -1145,6 +1373,8 @@ export class TailAgentNode {
     const peers = this.listMatchedPeers();
     const remoteNodes: FleetNodeSummary[] = peers.map((peer) => {
       const sharedRooms = rooms.filter((r) => r.members.some((m) => m.peerId === peer.peerId));
+      const sameAcct = this.rooms.isSameAccountPeer(peer.peerId);
+      const telemetry = sameAcct ? this.fleetTelemetry.getRemoteSnapshot(peer.peerId) : undefined;
       return {
         peerId: peer.peerId,
         displayName: peer.displayName,
@@ -1152,18 +1382,112 @@ export class TailAgentNode {
         isSelf: false,
         online: peer.connected,
         trustSource: peer.trustSource,
-        sameAccount: peer.sameAccount,
+        sameAccount: sameAcct,
+        ...(telemetry?.pluginVersion ? { pluginVersion: telemetry.pluginVersion } : {}),
+        ...(telemetry?.os ? { os: telemetry.os } : {}),
+        ...(telemetry?.arch ? { arch: telemetry.arch } : {}),
         projects: [],
         workspaces: [],
-        roomCount: sharedRooms.length,
-        taskCounts: accumulateCounts(allTasks.filter((t) => t.ownerPeerId === peer.peerId)),
+        ...(telemetry
+          ? {
+              remoteProjects: telemetry.projects,
+              remoteWorkspaces: telemetry.workspaces,
+              remoteRunningTasks: telemetry.runningTasks,
+              remoteHandSessions: telemetry.handSessions,
+              brainQueueDepth: telemetry.brainQueueDepth,
+              pendingGcCount: telemetry.pendingGcCount,
+              pendingMergeCount: telemetry.pendingMergeCount,
+              telemetryUpdatedAt: telemetry.generatedAt,
+              playbooksAvailable: telemetry.playbooksAvailable,
+              playbooksCount: telemetry.playbooksCount,
+              settings: {
+                defaultWorkspaceRoot: '',
+                permissionPreset: telemetry.modelSummary.permissionPreset,
+                mouthProvider: '',
+                mouthModel: telemetry.modelSummary.mouthModel,
+                brainCli: telemetry.modelSummary.brainCli,
+                brainModel: telemetry.modelSummary.brainModel,
+                handCli: telemetry.modelSummary.handCli,
+                handModel: telemetry.modelSummary.handModel,
+              },
+            }
+          : {}),
+        supportsTaskDispatch: sameAcct && peer.connected && this.transport.peerSupportsFeature(peer.peerId, 'task-dispatch'),
+        supportsFleetTelemetry: sameAcct && peer.connected && this.transport.peerSupportsFeature(peer.peerId, 'fleet-telemetry'),
+        roomCount: telemetry?.roomCount ?? sharedRooms.length,
+        taskCounts: telemetry?.taskCounts ?? accumulateTaskCounts(allTasks.filter((t) => t.ownerPeerId === peer.peerId)),
       };
     });
+
+    // Build fast synchronous merge queue view from SQLite tasks for Fleet cards.
+    const writeTasks = localTasks.filter(
+      (t) => (t.mode === 'write' || t.mode === 'maintenance') && t.status !== 'cancelled' && t.status !== 'archived' && t.workspaceId !== null,
+    );
+    const { ordered } = topologicalSortTasks(writeTasks);
+    const tasksById = new Map(localTasks.map((t) => [t.taskId, t]));
+    const wsById = new Map(localWorkspaces.map((w) => [w.workspaceId, w]));
+    const projById = new Map(localProjects.map((p) => [p.projectId, p]));
+    const mergeQueue: MergeStackEntry[] = [];
+    for (const task of ordered) {
+      const ws = task.workspaceId ? wsById.get(task.workspaceId) : undefined;
+      const proj = ws ? projById.get(ws.projectId) : undefined;
+      if (!ws || !proj || ws.kind !== 'worktree') continue;
+      const dep = task.dependsOnTaskId ? tasksById.get(task.dependsOnTaskId) : undefined;
+      const readiness: MergeStackEntry['readiness'] =
+        task.status === 'merged'
+          ? 'merged'
+          : task.mergeRetryCount >= 3
+            ? 'conflict_circuit_broken'
+            : task.needsReverify
+              ? 'needs_reverify'
+              : task.reviewVerdict === 'changes_requested'
+                ? 'changes_requested'
+                : task.reviewVerdict === 'blocked'
+                  ? 'blocked'
+                  : task.reviewVerdict !== 'approved' || !task.blindReviewVerified
+                    ? 'awaiting_review'
+                    : task.writeLockHeld
+                      ? 'locked'
+                      : ws.isDirty
+                        ? 'dirty'
+                        : dep && dep.status !== 'merged'
+                          ? 'blocked_by_dependency'
+                          : 'ready';
+      mergeQueue.push({
+        taskId: task.taskId,
+        roomId: task.roomId,
+        title: task.title,
+        projectId: proj.projectId,
+        projectSlug: deriveProjectSlug(proj),
+        workspaceId: task.workspaceId,
+        branch: ws.branch,
+        baseBranch: task.baseBranch || proj.defaultBranch || 'main',
+        dependsOnTaskId: task.dependsOnTaskId,
+        parentTaskId: task.parentTaskId,
+        status: task.status,
+        reviewVerdict: task.reviewVerdict,
+        blindReviewVerified: task.blindReviewVerified,
+        verifierPeerId: task.verifierPeerId,
+        needsReverify: task.needsReverify,
+        headSha: task.headSha,
+        verdictSha: task.verdictSha,
+        recordedPatchId: task.patchId,
+        currentPatchId: task.patchId,
+        patchIdPreserved: !task.needsReverify,
+        readiness,
+        reasons: task.mergeConflictFiles.length > 0 ? [`conflict: ${task.mergeConflictFiles.join(', ')}`] : [],
+        conflictFiles: task.mergeConflictFiles,
+        retryCount: task.mergeRetryCount,
+        mergeCommitSha: task.mergeCommitSha,
+      });
+    }
 
     return {
       generatedAt: this.now(),
       selfPeerId: selfInfo.peerId,
       nodes: [selfNode, ...remoteNodes],
+      gcAudits,
+      mergeQueue,
     };
   }
 
@@ -1410,6 +1734,7 @@ export class TailAgentNode {
 
   dismatchPeer(peerId: PeerId, reason = 'user-dismatch'): void {
     this.pairing.dismatchPeer(peerId, reason);
+    this.fleetTelemetry.clearPeer(peerId);
     this.transport.severPeer(peerId, reason);
     this.rooms.removePeerFromHostedRooms(peerId, reason);
     this.emit({ type: 'peer.dismatched', peerId, remote: false });
@@ -1417,6 +1742,7 @@ export class TailAgentNode {
 
   private handleRemoteDismatched(peerId: PeerId, reason: string): void {
     this.pairing.dismatchPeer(peerId, `remote:${reason}`);
+    this.fleetTelemetry.clearPeer(peerId);
     this.transport.severPeer(peerId, reason);
     this.rooms.removePeerFromHostedRooms(peerId, `remote:${reason}`);
     this.emit({ type: 'peer.dismatched', peerId, remote: true });

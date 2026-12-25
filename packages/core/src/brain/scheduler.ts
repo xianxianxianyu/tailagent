@@ -1,6 +1,9 @@
+import { randomBytes } from 'node:crypto';
+import { computeGitPatchId } from '../maintenance/merge-stack.ts';
 import type { PlaybookRegistry } from '../playbooks.ts';
 import type { TailAgentStorage } from '../storage.ts';
 import {
+  isRecord,
   noopLogger,
   parseChainId,
   TailAgentError,
@@ -18,16 +21,57 @@ import {
   type RoomWorkspaceBindingView,
   type TaskId,
   type TaskRecord,
+  type TaskReviewVerdict,
+  type TaskStatus,
   type WorkspaceId,
   type WorkspaceRecord,
 } from '../types.ts';
-import { randomBytes } from 'node:crypto';
-import type { HandRunner, HandTurnResult } from '../hand/runner.ts';
+import { HandRunnerRegistry, type HandRunner, type HandTurnResult } from '../hand/runner.ts';
 import { TaskTraceRecorder, type TaskTracePublisher } from '../hand/trace-adapter.ts';
 import { makeHandSessionId } from '../workspace-store.ts';
 import type { DeterministicControlShell, StaleRecoverySummary } from './control-shell.ts';
 import { verifyGitDirectory } from './git-worktree.ts';
 import type { BrainPreflightRunner } from './preflight.ts';
+
+export function parseBlindReviewVerdict(
+  replyText: string,
+  structuredOutput?: unknown,
+): TaskReviewVerdict {
+  if (isRecord(structuredOutput)) {
+    const raw = typeof structuredOutput.verdict === 'string'
+      ? structuredOutput.verdict
+      : (typeof structuredOutput.reviewVerdict === 'string' ? structuredOutput.reviewVerdict : '');
+    const norm = raw.trim().toLowerCase();
+    if (norm === 'approved' || norm === 'pass' || norm === 'pass+notes') return 'approved';
+    if (norm === 'changes_requested' || norm === 'changes-requested' || norm === 'fail') return 'changes_requested';
+    if (norm === 'blocked') return 'blocked';
+  }
+  const text = replyText.trim();
+  if (text.startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (isRecord(parsed) && typeof parsed.verdict === 'string') {
+        const norm = parsed.verdict.trim().toLowerCase();
+        if (norm === 'approved' || norm === 'pass') return 'approved';
+        if (norm === 'changes_requested' || norm === 'changes-requested' || norm === 'fail') return 'changes_requested';
+        if (norm === 'blocked') return 'blocked';
+      }
+    } catch {
+      // fall through to regex check
+    }
+  }
+  const explicitMatch = /verdict\s*[:=]\s*`?\s*(approved|changes_requested|changes-requested|blocked|pass|fail)\s*`?/i.exec(text);
+  if (explicitMatch?.[1]) {
+    const norm = explicitMatch[1].toLowerCase();
+    if (norm === 'approved' || norm === 'pass') return 'approved';
+    if (norm === 'changes_requested' || norm === 'changes-requested' || norm === 'fail') return 'changes_requested';
+    if (norm === 'blocked') return 'blocked';
+  }
+  if (/\bchanges_requested\b|\bchanges requested\b/i.test(text)) return 'changes_requested';
+  if (/\bblocked\b/i.test(text)) return 'blocked';
+  if (/\bapproved\b|\blgtm\b|\bverdict:\s*pass\b/i.test(text)) return 'approved';
+  return 'changes_requested';
+}
 
 function makeChainId(): ChainId {
   return parseChainId(`ch_${randomBytes(10).toString('base64url')}`);
@@ -100,6 +144,12 @@ export interface BrainSchedulerCallbacks {
     readonly chainId?: ChainId;
     readonly hop?: number;
   }) => Promise<unknown>;
+  readonly onTaskRunEvent?: (input: {
+    readonly task: TaskRecord;
+    readonly phase?: string;
+    readonly trace?: AgentExecutionTrace;
+    readonly terminal?: boolean;
+  }) => void;
 }
 
 export class BrainScheduler {
@@ -108,7 +158,7 @@ export class BrainScheduler {
   private readonly controlShell: DeterministicControlShell;
   private readonly playbooks: PlaybookRegistry;
   private readonly preflightRunner: BrainPreflightRunner;
-  private readonly handRunner: HandRunner;
+  private readonly handRunnerRegistry: HandRunnerRegistry;
   private readonly callbacks: BrainSchedulerCallbacks;
   private readonly logger: Logger;
   private readonly now: () => number;
@@ -121,7 +171,8 @@ export class BrainScheduler {
     readonly controlShell: DeterministicControlShell;
     readonly playbooks: PlaybookRegistry;
     readonly preflightRunner: BrainPreflightRunner;
-    readonly handRunner: HandRunner;
+    readonly handRunner?: HandRunner;
+    readonly handRunnerRegistry?: HandRunnerRegistry;
     readonly callbacks: BrainSchedulerCallbacks;
     readonly logger?: Logger;
     readonly now?: () => number;
@@ -131,10 +182,21 @@ export class BrainScheduler {
     this.controlShell = options.controlShell;
     this.playbooks = options.playbooks;
     this.preflightRunner = options.preflightRunner;
-    this.handRunner = options.handRunner;
+    if (options.handRunnerRegistry) {
+      this.handRunnerRegistry = options.handRunnerRegistry;
+    } else if (options.handRunner) {
+      this.handRunnerRegistry = new HandRunnerRegistry();
+      this.handRunnerRegistry.register(options.handRunner, { isDefault: true });
+    } else {
+      throw new Error('BrainScheduler requires handRunner or handRunnerRegistry');
+    }
     this.callbacks = options.callbacks;
     this.logger = options.logger ?? noopLogger;
     this.now = options.now ?? Date.now;
+  }
+
+  private getActiveRunner(): HandRunner {
+    return this.handRunnerRegistry.resolve(this.callbacks.getNodeSettings().handCli);
   }
 
   start(): StaleRecoverySummary {
@@ -182,7 +244,9 @@ export class BrainScheduler {
       run.stoppedByUser = true;
       run.abort.abort(new Error('user-stop'));
       if (run.activeHandSessionId) {
-        await this.handRunner.stop(run.activeHandSessionId);
+        const hs = this.storage.assets.getHandSession(run.activeHandSessionId);
+        const runner = this.handRunnerRegistry.resolve(hs?.runnerKind);
+        await runner.stop(run.activeHandSessionId);
       }
       await run.done.catch(() => {});
     }
@@ -221,13 +285,13 @@ export class BrainScheduler {
     for (const run of runs) {
       run.abort.abort(new Error('shutdown'));
       if (run.activeHandSessionId) {
-        void this.handRunner.stop(run.activeHandSessionId);
+        const hs = this.storage.assets.getHandSession(run.activeHandSessionId);
+        const runner = this.handRunnerRegistry.resolve(hs?.runnerKind);
+        void runner.stop(run.activeHandSessionId);
       }
     }
     await Promise.allSettled(runs.map((r) => r.done));
-    if (this.handRunner.dispose) {
-      await this.handRunner.dispose();
-    }
+    await this.handRunnerRegistry.disposeAll();
   }
 
   private setTaskState(
@@ -270,7 +334,8 @@ export class BrainScheduler {
     if (priorRun) {
       priorRun.abort.abort(new Error('superseded-by-followup-revision'));
       if (priorRun.activeHandSessionId) {
-        await this.handRunner.stop(priorRun.activeHandSessionId);
+        const hs = this.storage.assets.getHandSession(priorRun.activeHandSessionId);
+        await this.handRunnerRegistry.resolve(hs?.runnerKind).stop(priorRun.activeHandSessionId);
       }
       await priorRun.done.catch(() => {});
     }
@@ -314,6 +379,7 @@ export class BrainScheduler {
     }
     const localAgent = room.members.find((m) => m.kind === 'agent' && m.peerId === this.localPeerId);
     const settings = this.callbacks.getNodeSettings();
+    const handRunner = this.getActiveRunner();
     const brainModel = settings.brainModel || 'gemini-4-neon-high';
     const handModel = settings.handModel || 'gemini-4-neon-high';
     const chainId = makeChainId();
@@ -375,7 +441,12 @@ export class BrainScheduler {
         errorMessage: stopped ? 'Stopped by user' : summarizeText(errMsg, 'Task failed', 400),
         updatedAt: this.now(),
       });
-      recorder?.complete(stopped ? 'stopped' : 'error');
+      const finalTraceFail = recorder?.complete(stopped ? 'stopped' : 'error');
+      this.callbacks.onTaskRunEvent?.({
+        task: finalTask,
+        ...(finalTraceFail ? { trace: finalTraceFail } : {}),
+        terminal: true,
+      });
       const notice = stopped
         ? `Task "${finalTask.title}" stopped by user.`
         : `Task "${finalTask.title}" failed: ${summarizeText(errMsg, 'unexpected error', 240)}`;
@@ -507,7 +578,7 @@ export class BrainScheduler {
             peerId: this.localPeerId,
             workspaceId: opts.workspace.workspaceId,
             taskId,
-            runnerKind: this.handRunner.kind,
+            runnerKind: handRunner.kind,
             externalConvId: null,
             role: opts.role,
             model: handModel,
@@ -534,8 +605,12 @@ export class BrainScheduler {
         });
 
         recorder?.setPhase(opts.phaseLabel, true);
+        this.callbacks.onTaskRunEvent?.({
+          task: currentTask,
+          phase: opts.phaseLabel,
+        });
 
-        const result = await this.handRunner.runTurn(
+        const result = await handRunner.runTurn(
           {
             handSessionId: session.handSessionId,
             taskId,
@@ -557,6 +632,12 @@ export class BrainScheduler {
                 lastHeartbeatAt: this.now(),
               });
               activeSession = session;
+              if (event.externalConvId && (opts.role === 'writer' || opts.role === 'maintenance')) {
+                currentTask = this.setTaskState(taskId, {
+                  authorExternalConvId: event.externalConvId,
+                  updatedAt: this.now(),
+                });
+              }
             } else if (event.kind === 'tool_result' || event.kind === 'thinking') {
               session = this.updateSession(session.handSessionId, {
                 lastHeartbeatAt: this.now(),
@@ -580,6 +661,12 @@ export class BrainScheduler {
           lastHeartbeatAt: doneMs,
         });
         activeSession = session;
+        if (result.externalConvId && (opts.role === 'writer' || opts.role === 'maintenance')) {
+          currentTask = this.setTaskState(taskId, {
+            authorExternalConvId: result.externalConvId,
+            updatedAt: doneMs,
+          });
+        }
         return { session, result };
       };
 
@@ -602,7 +689,7 @@ export class BrainScheduler {
             'Reproduce and diagnose the root cause on `main` WITHOUT modifying any files.',
             'Summarize the exact root cause and planned fix files for Phase 2.',
           ].join('\n'),
-          phaseLabel: `Hand 复现 (${this.handRunner.kind} · ${execWorkspace.branch ?? 'main'} · read-only)`,
+          phaseLabel: `Hand 复现 (${handRunner.kind} · ${execWorkspace.branch ?? 'main'} · read-only)`,
         });
 
         this.controlShell.releaseReadOccupancy(execWorkspace.workspaceId, taskId);
@@ -648,7 +735,7 @@ export class BrainScheduler {
             '### Phase 1 Findings',
             reproTurn.result.replyText || '(no Phase 1 summary)',
           ].join('\n'),
-          phaseLabel: `Hand 执行 (${this.handRunner.kind} · ${promoted.branch})`,
+          phaseLabel: `Hand 执行 (${handRunner.kind} · ${promoted.branch})`,
         });
 
         activeSession = fixTurn.session;
@@ -697,7 +784,7 @@ export class BrainScheduler {
           sandbox: finalPlan.sandbox,
           dangerouslySkipPermissions: finalPlan.dangerouslySkipPermissions,
           prompt: handPrompt,
-          phaseLabel: `Hand 执行 (${this.handRunner.kind} · ${execWorkspace.branch ?? execWorkspace.kind}${existingSession ? ' · resume' : ''})`,
+          phaseLabel: `Hand 执行 (${handRunner.kind} · ${execWorkspace.branch ?? execWorkspace.kind}${existingSession ? ' · resume' : ''})`,
         });
 
         activeSession = singleTurn.session;
@@ -735,16 +822,124 @@ export class BrainScheduler {
         gateNotes: finalPlan.gateNotes,
       });
 
+      let patchId: string | null = currentTask.patchId;
+      if (latestWs.kind === 'worktree' && latestWs.branch && latestWs.branch !== 'DETACHED') {
+        const computed = await computeGitPatchId(project.rootPath, currentTask.baseBranch || project.defaultBranch || 'main', latestWs.branch);
+        if (computed) patchId = computed;
+      }
+
+      // Hard Control Shell blind-review isolation check for `verify_only` tasks.
+      let reviewVerdict: TaskReviewVerdict | null = null;
+      let blindReviewVerified = false;
+      let isolationError: string | null = null;
+      const isBlindVerify = currentTask.mode === 'verify_only';
+      if (isBlindVerify && activeSession) {
+        const distinctSession =
+          !currentTask.authorHandSessionId ||
+          activeSession.handSessionId !== currentTask.authorHandSessionId;
+        const distinctConv =
+          !currentTask.authorExternalConvId ||
+          !activeSession.externalConvId ||
+          activeSession.externalConvId !== currentTask.authorExternalConvId;
+        if (activeSession.role !== 'verifier' || !distinctSession || !distinctConv) {
+          blindReviewVerified = false;
+          reviewVerdict = 'blocked';
+          isolationError = 'BLIND_REVIEW_ISOLATION_VIOLATION';
+        } else {
+          blindReviewVerified = true;
+          reviewVerdict = parseBlindReviewVerdict(finalResult.replyText, finalResult.structuredOutput);
+        }
+      }
+
+      // Record verified verdict back onto local parent task BEFORE marking the review task completed,
+      // so callers observing `reviewTask.status === 'completed'` always see the committed parent verdict.
+      if (isBlindVerify && currentTask.reviewOfTaskId) {
+        const parent = this.storage.assets.getTask(currentTask.reviewOfTaskId);
+        if (parent) {
+          const parentDistinctSession =
+            !parent.authorHandSessionId ||
+            !activeSession ||
+            activeSession.handSessionId !== parent.authorHandSessionId;
+          const parentDistinctConv =
+            !parent.authorExternalConvId ||
+            !activeSession?.externalConvId ||
+            activeSession.externalConvId !== parent.authorExternalConvId;
+          const parentVerified = blindReviewVerified && parentDistinctSession && parentDistinctConv;
+          const parentVerdict: TaskReviewVerdict = parentVerified && reviewVerdict ? reviewVerdict : 'blocked';
+
+          let parentPatchId = parent.patchId;
+          let parentHeadSha = parent.headSha;
+          const parentWs = parent.workspaceId ? this.storage.assets.getWorkspace(parent.workspaceId) : undefined;
+          const parentProject = parentWs ? this.storage.assets.getProject(parentWs.projectId) : undefined;
+          if (parentProject && parentWs?.branch && parentWs.branch !== 'DETACHED') {
+            const pRefreshed = await this.controlShell.refreshWorkspaceState(parentWs.workspaceId);
+            if (pRefreshed?.headSha) parentHeadSha = pRefreshed.headSha;
+            let pBase = parent.baseBranch || parentProject.defaultBranch || 'main';
+            if (!parent.baseBranch && parent.dependsOnTaskId) {
+              const dep = this.storage.assets.getTask(parent.dependsOnTaskId);
+              if (dep && dep.status !== 'merged' && dep.workspaceId) {
+                const depWs = this.storage.assets.getWorkspace(dep.workspaceId);
+                if (depWs?.branch && depWs.branch !== 'DETACHED') {
+                  pBase = depWs.branch;
+                }
+              }
+            }
+            const computedParentPatchId = await computeGitPatchId(parentProject.rootPath, pBase, parentWs.branch);
+            if (computedParentPatchId) parentPatchId = computedParentPatchId;
+          }
+
+          const nextParentStatus: TaskStatus =
+            parentVerified && parentVerdict === 'approved' && (parent.mode === 'write' || parent.mode === 'maintenance')
+              ? 'ready_to_merge'
+              : parent.status;
+
+          const updatedParent = this.setTaskState(parent.taskId, {
+            status: nextParentStatus,
+            reviewVerdict: parentVerdict,
+            verdict: parentVerdict === 'approved' ? 'PASS' : 'FAIL',
+            blindReviewVerified: parentVerified,
+            verifierPeerId: this.localPeerId,
+            ...(activeSession ? {
+              verifierHandSessionId: activeSession.handSessionId,
+              verifierExternalConvId: activeSession.externalConvId,
+            } : {}),
+            verdictSha: parentHeadSha,
+            patchId: parentPatchId,
+            needsReverify: false,
+            errorMessage: parentVerified ? null : 'BLIND_REVIEW_ISOLATION_VIOLATION',
+            updatedAt: this.now(),
+          });
+          this.callbacks.onTaskRunEvent?.({ task: updatedParent });
+        }
+      }
+
       const completedTask = this.setTaskState(taskId, {
         status: 'completed',
         writeLockHeld: false,
         headSha,
+        ...(patchId ? { patchId } : {}),
+        ...(isBlindVerify && activeSession
+          ? {
+              reviewVerdict,
+              verdict: reviewVerdict === 'approved' ? 'PASS' : 'FAIL',
+              blindReviewVerified,
+              verifierPeerId: this.localPeerId,
+              verifierHandSessionId: activeSession.handSessionId,
+              verifierExternalConvId: activeSession.externalConvId,
+              verdictSha: headSha,
+            }
+          : {}),
         summary: summarizeText(finalResult.replyText, 'Completed', 500),
-        errorMessage: null,
+        errorMessage: isolationError,
         updatedAt: this.now(),
       });
 
-      const finalTrace = recorder?.complete('completed');
+      const finalTrace = recorder?.complete(isolationError ? 'error' : 'completed');
+      this.callbacks.onTaskRunEvent?.({
+        task: completedTask,
+        ...(finalTrace ? { trace: finalTrace } : {}),
+        terminal: true,
+      });
       await this.callbacks.postAgentReply({
         roomId: room.roomId,
         content: summaryMessage,

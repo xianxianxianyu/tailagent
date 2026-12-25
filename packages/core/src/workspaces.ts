@@ -421,6 +421,9 @@ export class WorkspaceManager {
     readonly playbookName: string;
     readonly specMarkdown: string;
     readonly workspaceId?: WorkspaceId | null;
+    readonly parentTaskId?: TaskId | null;
+    readonly dependsOnTaskId?: TaskId | null;
+    readonly baseBranch?: string | null;
     readonly mode?: TaskMode;
     readonly authorKind?: TaskRevisionAuthorKind;
     readonly changeNote?: string | null;
@@ -461,6 +464,9 @@ export class WorkspaceManager {
       mode,
       title,
       workspaceId,
+      ...(input.parentTaskId !== undefined ? { parentTaskId: input.parentTaskId } : {}),
+      ...(input.dependsOnTaskId !== undefined ? { dependsOnTaskId: input.dependsOnTaskId } : {}),
+      ...(input.baseBranch !== undefined ? { baseBranch: input.baseBranch } : {}),
       authorKind: input.authorKind ?? 'human',
       specMarkdown,
       changeNote: input.changeNote ?? 'Initial draft',
@@ -477,6 +483,8 @@ export class WorkspaceManager {
     readonly title?: string;
     readonly playbookName?: string;
     readonly workspaceId?: WorkspaceId | null;
+    readonly dependsOnTaskId?: TaskId | null;
+    readonly baseBranch?: string | null;
     readonly mode?: TaskMode;
     readonly authorKind?: TaskRevisionAuthorKind;
     readonly changeNote?: string | null;
@@ -532,6 +540,8 @@ export class WorkspaceManager {
       ...(nextTitle !== undefined ? { title: nextTitle } : {}),
       ...(nextPlaybook !== undefined ? { playbookName: nextPlaybook } : {}),
       ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
+      ...(input.dependsOnTaskId !== undefined ? { dependsOnTaskId: input.dependsOnTaskId } : {}),
+      ...(input.baseBranch !== undefined ? { baseBranch: input.baseBranch } : {}),
       ...(nextMode !== undefined ? { mode: nextMode } : {}),
       ...(input.changeNote !== undefined ? { changeNote: input.changeNote } : {}),
       nowMs: this.now(),

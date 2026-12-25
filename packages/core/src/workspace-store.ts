@@ -9,6 +9,7 @@ import {
   isRecord,
   isTaskId,
   isTaskMode,
+  isTaskReviewVerdict,
   isTaskStatus,
   isWorkspaceId,
   parseAuditId,
@@ -37,6 +38,7 @@ import {
   type TaskId,
   type TaskMode,
   type TaskRecord,
+  type TaskReviewVerdict,
   type TaskRevisionAuthorKind,
   type TaskRevisionRecord,
   type TaskStatus,
@@ -151,20 +153,39 @@ function rowToWorkspace(row: unknown): WorkspaceRecord {
   };
 }
 
+function parseStringArrayJson(raw: unknown): string[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === 'string');
+  } catch {
+    return [];
+  }
+}
+
 function rowToTask(row: unknown): TaskRecord {
   if (!isRecord(row)) throw new Error('Invalid task row');
   const rawParent = asNullableString(row.parent_task_id);
   const rawDepends = asNullableString(row.depends_on_task_id);
+  const rawReviewOf = asNullableString(row.review_of_task_id);
+  const rawTargetPeer = asNullableString(row.target_peer_id);
+  const rawRemoteTask = asNullableString(row.remote_task_id);
   const rawWs = asNullableString(row.workspace_id);
   const rawActiveHs = asNullableString(row.active_hand_session_id);
   const rawAuthorHs = asNullableString(row.author_hand_session_id);
   const rawVerifier = asNullableString(row.verifier_peer_id);
+  const rawVerifierHs = asNullableString(row.verifier_hand_session_id);
+  const rawReviewVerdict = asNullableString(row.review_verdict);
   return {
     taskId: parseTaskId(row.task_id),
     roomId: parseRoomId(row.room_id),
     parentTaskId: rawParent && isTaskId(rawParent) ? rawParent : null,
     dependsOnTaskId: rawDepends && isTaskId(rawDepends) ? rawDepends : null,
+    reviewOfTaskId: rawReviewOf && isTaskId(rawReviewOf) ? rawReviewOf : null,
     ownerPeerId: parsePeerId(row.owner_peer_id),
+    targetPeerId: rawTargetPeer && isPeerId(rawTargetPeer) ? rawTargetPeer : null,
+    remoteTaskId: rawRemoteTask && isTaskId(rawRemoteTask) ? rawRemoteTask : null,
     playbookName: asString(row.playbook_name),
     mode: isTaskMode(row.mode) ? row.mode : 'read_only',
     title: asString(row.title),
@@ -175,12 +196,22 @@ function rowToTask(row: unknown): TaskRecord {
     writeLockHeld: asNumber(row.write_lock_held) === 1,
     activeHandSessionId: rawActiveHs && isHandSessionId(rawActiveHs) ? rawActiveHs : null,
     authorHandSessionId: rawAuthorHs && isHandSessionId(rawAuthorHs) ? rawAuthorHs : null,
+    authorExternalConvId: asNullableString(row.author_external_conv_id),
     prNumber: asNullableNumber(row.pr_number),
     headSha: asNullableString(row.head_sha),
     verdictSha: asNullableString(row.verdict_sha),
     patchId: asNullableString(row.patch_id),
     verdict: parseVerdict(row.verdict),
+    reviewVerdict: isTaskReviewVerdict(rawReviewVerdict) ? rawReviewVerdict : null,
+    blindReviewVerified: asNumber(row.blind_review_verified) === 1,
     verifierPeerId: rawVerifier && isPeerId(rawVerifier) ? rawVerifier : null,
+    verifierHandSessionId: rawVerifierHs && isHandSessionId(rawVerifierHs) ? rawVerifierHs : null,
+    verifierExternalConvId: asNullableString(row.verifier_external_conv_id),
+    needsReverify: asNumber(row.needs_reverify) === 1,
+    baseBranch: asNullableString(row.base_branch),
+    mergeCommitSha: asNullableString(row.merge_commit_sha),
+    mergeConflictFiles: parseStringArrayJson(row.merge_conflict_files_json),
+    mergeRetryCount: asNumber(row.merge_retry_count, 0),
     summary: asNullableString(row.summary),
     errorMessage: asNullableString(row.error_message),
     createdAt: asNumber(row.created_at),
@@ -303,12 +334,22 @@ export interface CreateTaskDraftInput {
   readonly roomId: RoomId;
   readonly parentTaskId?: TaskId | null;
   readonly dependsOnTaskId?: TaskId | null;
+  readonly reviewOfTaskId?: TaskId | null;
   readonly ownerPeerId: PeerId;
+  readonly targetPeerId?: PeerId | null;
+  readonly remoteTaskId?: TaskId | null;
   readonly playbookName: string;
   readonly mode: TaskMode;
   readonly title: string;
+  readonly status?: TaskStatus;
+  readonly confirmedRev?: number | null;
   readonly workspaceId: WorkspaceId | null;
   readonly writeLockHeld?: boolean;
+  readonly authorHandSessionId?: HandSessionId | null;
+  readonly authorExternalConvId?: string | null;
+  readonly headSha?: string | null;
+  readonly patchId?: string | null;
+  readonly baseBranch?: string | null;
   readonly authorKind: TaskRevisionAuthorKind;
   readonly specMarkdown: string;
   readonly briefMarkdown?: string | null;
@@ -325,6 +366,8 @@ export interface ReviseTaskCasInput {
   readonly title?: string;
   readonly playbookName?: string;
   readonly workspaceId?: WorkspaceId | null;
+  readonly dependsOnTaskId?: TaskId | null;
+  readonly baseBranch?: string | null;
   readonly mode?: TaskMode;
   readonly changeNote?: string | null;
   readonly nowMs: number;
@@ -624,21 +667,33 @@ export class WorkspaceTaskStore {
       try {
         this.db.prepare(`
           INSERT INTO tasks (
-            task_id, room_id, parent_task_id, depends_on_task_id, owner_peer_id,
+            task_id, room_id, parent_task_id, depends_on_task_id, review_of_task_id,
+            owner_peer_id, target_peer_id, remote_task_id,
             playbook_name, mode, title, status, current_rev, confirmed_rev,
-            workspace_id, write_lock_held, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'drafting', 1, NULL, ?, ?, ?, ?)
+            workspace_id, write_lock_held, author_hand_session_id, author_external_conv_id,
+            head_sha, patch_id, base_branch, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           taskId,
           input.roomId,
           input.parentTaskId ?? null,
           input.dependsOnTaskId ?? null,
+          input.reviewOfTaskId ?? null,
           input.ownerPeerId,
+          input.targetPeerId ?? null,
+          input.remoteTaskId ?? null,
           input.playbookName,
           input.mode,
           input.title,
+          input.status ?? 'drafting',
+          input.confirmedRev ?? null,
           input.workspaceId,
           input.writeLockHeld ? 1 : 0,
+          input.authorHandSessionId ?? null,
+          input.authorExternalConvId ?? null,
+          input.headSha ?? null,
+          input.patchId ?? null,
+          input.baseBranch ?? null,
           input.nowMs,
           input.nowMs,
         );
@@ -703,6 +758,8 @@ export class WorkspaceTaskStore {
       const nextPlaybook = input.playbookName !== undefined ? input.playbookName : existing.playbookName;
       const nextMode = input.mode !== undefined ? input.mode : existing.mode;
       const nextWorkspaceId = input.workspaceId !== undefined ? input.workspaceId : existing.workspaceId;
+      const nextDependsOnTaskId = input.dependsOnTaskId !== undefined ? input.dependsOnTaskId : existing.dependsOnTaskId;
+      const nextBaseBranch = input.baseBranch !== undefined ? input.baseBranch : existing.baseBranch;
       const resetConfirm =
         existing.status === 'queued' ||
         existing.status === 'ready' ||
@@ -737,6 +794,7 @@ export class WorkspaceTaskStore {
         this.db.prepare(`
           UPDATE tasks
           SET title = ?, playbook_name = ?, mode = ?, workspace_id = ?,
+              depends_on_task_id = ?, base_branch = ?,
               status = ?, current_rev = ?, confirmed_rev = ?, updated_at = ?
           WHERE task_id = ?
         `).run(
@@ -744,6 +802,8 @@ export class WorkspaceTaskStore {
           nextPlaybook,
           nextMode,
           nextWorkspaceId,
+          nextDependsOnTaskId,
+          nextBaseBranch,
           nextStatus,
           nextRev,
           nextConfirmedRev,
@@ -936,6 +996,13 @@ export class WorkspaceTaskStore {
     return this.getTaskRevision(taskId, rev)!;
   }
 
+  findTaskByRemoteId(remoteTaskId: TaskId): TaskRecord | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM tasks WHERE remote_task_id = ? ORDER BY updated_at DESC LIMIT 1')
+      .get(remoteTaskId);
+    return row ? rowToTask(row) : undefined;
+  }
+
   updateTaskExecutionState(
     taskId: TaskId,
     patch: {
@@ -944,7 +1011,24 @@ export class WorkspaceTaskStore {
       readonly writeLockHeld?: boolean;
       readonly activeHandSessionId?: HandSessionId | null;
       readonly authorHandSessionId?: HandSessionId | null;
+      readonly authorExternalConvId?: string | null;
+      readonly targetPeerId?: PeerId | null;
+      readonly remoteTaskId?: TaskId | null;
+      readonly dependsOnTaskId?: TaskId | null;
+      readonly baseBranch?: string | null;
       readonly headSha?: string | null;
+      readonly verdictSha?: string | null;
+      readonly patchId?: string | null;
+      readonly verdict?: TaskVerdict | null;
+      readonly reviewVerdict?: TaskReviewVerdict | null;
+      readonly blindReviewVerified?: boolean;
+      readonly verifierPeerId?: PeerId | null;
+      readonly verifierHandSessionId?: HandSessionId | null;
+      readonly verifierExternalConvId?: string | null;
+      readonly needsReverify?: boolean;
+      readonly mergeCommitSha?: string | null;
+      readonly mergeConflictFiles?: readonly string[];
+      readonly mergeRetryCount?: number;
       readonly summary?: string | null;
       readonly errorMessage?: string | null;
       readonly updatedAt: number;
@@ -960,15 +1044,45 @@ export class WorkspaceTaskStore {
       const nextLock = patch.writeLockHeld !== undefined ? (patch.writeLockHeld ? 1 : 0) : (existing.writeLockHeld ? 1 : 0);
       const nextActiveHs = patch.activeHandSessionId !== undefined ? patch.activeHandSessionId : existing.activeHandSessionId;
       const nextAuthorHs = patch.authorHandSessionId !== undefined ? patch.authorHandSessionId : existing.authorHandSessionId;
+      const nextAuthorConv = patch.authorExternalConvId !== undefined ? patch.authorExternalConvId : existing.authorExternalConvId;
+      const nextTargetPeer = patch.targetPeerId !== undefined ? patch.targetPeerId : existing.targetPeerId;
+      const nextRemoteTask = patch.remoteTaskId !== undefined ? patch.remoteTaskId : existing.remoteTaskId;
+      const nextDependsOn = patch.dependsOnTaskId !== undefined ? patch.dependsOnTaskId : existing.dependsOnTaskId;
+      const nextBaseBranch = patch.baseBranch !== undefined ? patch.baseBranch : existing.baseBranch;
       const nextHeadSha = patch.headSha !== undefined ? patch.headSha : existing.headSha;
+      const nextVerdictSha = patch.verdictSha !== undefined ? patch.verdictSha : existing.verdictSha;
+      const nextPatchId = patch.patchId !== undefined ? patch.patchId : existing.patchId;
+      const nextVerdict = patch.verdict !== undefined ? patch.verdict : existing.verdict;
+      const nextReviewVerdict = patch.reviewVerdict !== undefined ? patch.reviewVerdict : existing.reviewVerdict;
+      const nextBlindVerified = patch.blindReviewVerified !== undefined
+        ? (patch.blindReviewVerified ? 1 : 0)
+        : (existing.blindReviewVerified ? 1 : 0);
+      const nextVerifierPeer = patch.verifierPeerId !== undefined ? patch.verifierPeerId : existing.verifierPeerId;
+      const nextVerifierHs = patch.verifierHandSessionId !== undefined ? patch.verifierHandSessionId : existing.verifierHandSessionId;
+      const nextVerifierConv = patch.verifierExternalConvId !== undefined ? patch.verifierExternalConvId : existing.verifierExternalConvId;
+      const nextNeedsReverify = patch.needsReverify !== undefined
+        ? (patch.needsReverify ? 1 : 0)
+        : (existing.needsReverify ? 1 : 0);
+      const nextMergeSha = patch.mergeCommitSha !== undefined ? patch.mergeCommitSha : existing.mergeCommitSha;
+      const nextConflictJson = patch.mergeConflictFiles !== undefined
+        ? JSON.stringify(patch.mergeConflictFiles)
+        : JSON.stringify(existing.mergeConflictFiles);
+      const nextRetryCount = patch.mergeRetryCount !== undefined
+        ? Math.max(0, Math.floor(patch.mergeRetryCount))
+        : existing.mergeRetryCount;
       const nextSummary = patch.summary !== undefined ? patch.summary : existing.summary;
       const nextError = patch.errorMessage !== undefined ? patch.errorMessage : existing.errorMessage;
       try {
         this.db.prepare(`
           UPDATE tasks
           SET status = ?, workspace_id = ?, write_lock_held = ?,
-              active_hand_session_id = ?, author_hand_session_id = ?,
-              head_sha = ?, summary = ?, error_message = ?, updated_at = ?
+              active_hand_session_id = ?, author_hand_session_id = ?, author_external_conv_id = ?,
+              target_peer_id = ?, remote_task_id = ?, depends_on_task_id = ?, base_branch = ?,
+              head_sha = ?, verdict_sha = ?, patch_id = ?,
+              verdict = ?, review_verdict = ?, blind_review_verified = ?,
+              verifier_peer_id = ?, verifier_hand_session_id = ?, verifier_external_conv_id = ?,
+              needs_reverify = ?, merge_commit_sha = ?, merge_conflict_files_json = ?, merge_retry_count = ?,
+              summary = ?, error_message = ?, updated_at = ?
           WHERE task_id = ?
         `).run(
           nextStatus,
@@ -976,7 +1090,24 @@ export class WorkspaceTaskStore {
           nextLock,
           nextActiveHs,
           nextAuthorHs,
+          nextAuthorConv,
+          nextTargetPeer,
+          nextRemoteTask,
+          nextDependsOn,
+          nextBaseBranch,
           nextHeadSha,
+          nextVerdictSha,
+          nextPatchId,
+          nextVerdict,
+          nextReviewVerdict,
+          nextBlindVerified,
+          nextVerifierPeer,
+          nextVerifierHs,
+          nextVerifierConv,
+          nextNeedsReverify,
+          nextMergeSha,
+          nextConflictJson,
+          nextRetryCount,
           nextSummary,
           nextError,
           patch.updatedAt,
@@ -1141,6 +1272,38 @@ export class WorkspaceTaskStore {
     );
     const row = this.db.prepare('SELECT * FROM maintenance_audits WHERE audit_id = ?').get(auditId);
     return rowToAudit(row);
+  }
+
+  getMaintenanceAudit(auditId: AuditId): MaintenanceAuditRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM maintenance_audits WHERE audit_id = ?').get(auditId);
+    return row ? rowToAudit(row) : undefined;
+  }
+
+  updateMaintenanceAudit(
+    auditId: AuditId,
+    patch: {
+      readonly status?: MaintenanceAuditStatus;
+      readonly dfAfter?: string | null;
+      readonly itemsJson?: string;
+      readonly resolvedAt?: number | null;
+    },
+  ): MaintenanceAuditRecord {
+    const existing = this.getMaintenanceAudit(auditId);
+    if (!existing) {
+      throw new TailAgentError('AUDIT_NOT_FOUND', `Maintenance audit not found: ${auditId}`, 404);
+    }
+    this.db.prepare(`
+      UPDATE maintenance_audits
+      SET status = ?, df_after = ?, items_json = ?, resolved_at = ?
+      WHERE audit_id = ?
+    `).run(
+      patch.status ?? existing.status,
+      patch.dfAfter !== undefined ? patch.dfAfter : existing.dfAfter,
+      patch.itemsJson ?? existing.itemsJson,
+      patch.resolvedAt !== undefined ? patch.resolvedAt : existing.resolvedAt,
+      auditId,
+    );
+    return this.getMaintenanceAudit(auditId)!;
   }
 
   listMaintenanceAudits(projectId?: ProjectId): MaintenanceAuditRecord[] {

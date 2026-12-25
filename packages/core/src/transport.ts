@@ -875,6 +875,23 @@ export class PeerTransport {
 
       // Hard transport-layer sandbox for inbound room-guest sockets.
       if (authenticatedAuth.kind === 'room-guest') {
+        if (frame.type === 'task.dispatch' || frame.type === 'task.cancel') {
+          ws.send(JSON.stringify({
+            type: 'task.dispatch_ack',
+            requestId: frame.requestId,
+            dispatchId: frame.dispatchId,
+            ok: false,
+            code: 'FORBIDDEN',
+            statusCode: 403,
+            error: 'Room guests cannot dispatch or cancel host tasks',
+          } satisfies WsFrame));
+          ws.close(WS_CLOSE_UNAUTHORIZED, 'scope-violation');
+          return;
+        }
+        if (frame.type === 'fleet.telemetry' || frame.type === 'fleet.telemetry_req') {
+          ws.close(WS_CLOSE_UNAUTHORIZED, 'scope-violation');
+          return;
+        }
         if (frame.type === 'room.agent_approval_decide' || frame.type === 'room.agent_stop') {
           ws.send(JSON.stringify({
             type: 'room.control_ack',

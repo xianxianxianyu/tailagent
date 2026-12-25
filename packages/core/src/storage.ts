@@ -682,7 +682,10 @@ export class TailAgentStorage {
         room_id TEXT NOT NULL,
         parent_task_id TEXT,
         depends_on_task_id TEXT,
+        review_of_task_id TEXT,
         owner_peer_id TEXT NOT NULL,
+        target_peer_id TEXT,
+        remote_task_id TEXT,
         playbook_name TEXT NOT NULL,
         mode TEXT NOT NULL CHECK (mode IN ('read_only', 'write', 'verify_only', 'maintenance')),
         title TEXT NOT NULL,
@@ -697,12 +700,22 @@ export class TailAgentStorage {
         write_lock_held INTEGER NOT NULL DEFAULT 0 CHECK (write_lock_held IN (0, 1)),
         active_hand_session_id TEXT,
         author_hand_session_id TEXT,
+        author_external_conv_id TEXT,
         pr_number INTEGER,
         head_sha TEXT,
         verdict_sha TEXT,
         patch_id TEXT,
         verdict TEXT CHECK (verdict IN ('PASS','PASS+NOTES','FAIL')),
+        review_verdict TEXT,
+        blind_review_verified INTEGER NOT NULL DEFAULT 0,
         verifier_peer_id TEXT,
+        verifier_hand_session_id TEXT,
+        verifier_external_conv_id TEXT,
+        needs_reverify INTEGER NOT NULL DEFAULT 0,
+        base_branch TEXT,
+        merge_commit_sha TEXT,
+        merge_conflict_files_json TEXT,
+        merge_retry_count INTEGER NOT NULL DEFAULT 0,
         summary TEXT,
         error_message TEXT,
         created_at INTEGER NOT NULL,
@@ -780,6 +793,19 @@ export class TailAgentStorage {
     this.ensureColumn('local_profile', 'node_settings_json', 'TEXT');
     this.ensureColumn('tasks', 'summary', 'TEXT');
     this.ensureColumn('tasks', 'error_message', 'TEXT');
+    this.ensureColumn('tasks', 'review_of_task_id', 'TEXT');
+    this.ensureColumn('tasks', 'target_peer_id', 'TEXT');
+    this.ensureColumn('tasks', 'remote_task_id', 'TEXT');
+    this.ensureColumn('tasks', 'blind_review_verified', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('tasks', 'review_verdict', 'TEXT');
+    this.ensureColumn('tasks', 'verifier_hand_session_id', 'TEXT');
+    this.ensureColumn('tasks', 'verifier_external_conv_id', 'TEXT');
+    this.ensureColumn('tasks', 'author_external_conv_id', 'TEXT');
+    this.ensureColumn('tasks', 'needs_reverify', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('tasks', 'base_branch', 'TEXT');
+    this.ensureColumn('tasks', 'merge_commit_sha', 'TEXT');
+    this.ensureColumn('tasks', 'merge_conflict_files_json', 'TEXT');
+    this.ensureColumn('tasks', 'merge_retry_count', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('hand_sessions', 'pid', 'INTEGER');
   }
 

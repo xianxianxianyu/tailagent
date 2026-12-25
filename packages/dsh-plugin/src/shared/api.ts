@@ -15,11 +15,27 @@ import type {
   FleetNodeSummary,
   FleetSnapshot,
   FleetTaskCounts,
+  FleetTelemetryHandSessionSummary,
+  FleetTelemetryProjectSummary,
+  FleetTelemetrySnapshot,
+  FleetTelemetryTaskSummary,
+  FleetTelemetryWorkspaceSummary,
+  GcAuditItem,
+  GcWorktreeBucket,
   GuestAgentPolicy,
   HandSessionRecord,
   HandSessionRole,
   HandSessionStatus,
+  MaintenanceAuditKind,
+  MaintenanceAuditRecord,
+  MaintenanceAuditStatus,
   MatchedPeer,
+  MergeReadinessStatus,
+  MergeStackEntry,
+  MergeStackExecutionResult,
+  MergeStackInspection,
+  MergeStrategy,
+  MergeTaskResult,
   NodeAgentSettings,
   NodePermissionPreset,
   PairingCodeRecord,
@@ -47,6 +63,7 @@ import type {
   TaskDetail,
   TaskMode,
   TaskRecord,
+  TaskReviewVerdict,
   TaskRevisionAuthorKind,
   TaskRevisionRecord,
   TaskStatus,
@@ -72,11 +89,27 @@ export type {
   FleetNodeSummary,
   FleetSnapshot,
   FleetTaskCounts,
+  FleetTelemetryHandSessionSummary,
+  FleetTelemetryProjectSummary,
+  FleetTelemetrySnapshot,
+  FleetTelemetryTaskSummary,
+  FleetTelemetryWorkspaceSummary,
+  GcAuditItem,
+  GcWorktreeBucket,
   GuestAgentPolicy,
   HandSessionRecord,
   HandSessionRole,
   HandSessionStatus,
+  MaintenanceAuditKind,
+  MaintenanceAuditRecord,
+  MaintenanceAuditStatus,
   MatchedPeer,
+  MergeReadinessStatus,
+  MergeStackEntry,
+  MergeStackExecutionResult,
+  MergeStackInspection,
+  MergeStrategy,
+  MergeTaskResult,
   NodeAgentSettings,
   NodePermissionPreset,
   PairingCodeRecord,
@@ -104,6 +137,7 @@ export type {
   TaskDetail,
   TaskMode,
   TaskRecord,
+  TaskReviewVerdict,
   TaskRevisionAuthorKind,
   TaskRevisionRecord,
   TaskStatus,
@@ -312,6 +346,9 @@ export interface TailAgentRpcMap {
       readonly playbookName: string;
       readonly specMarkdown: string;
       readonly workspaceId?: string | null;
+      readonly parentTaskId?: string | null;
+      readonly dependsOnTaskId?: string | null;
+      readonly baseBranch?: string | null;
       readonly mode?: TaskMode;
       readonly changeNote?: string | null;
     };
@@ -325,6 +362,8 @@ export interface TailAgentRpcMap {
       readonly title?: string;
       readonly playbookName?: string;
       readonly workspaceId?: string | null;
+      readonly dependsOnTaskId?: string | null;
+      readonly baseBranch?: string | null;
       readonly mode?: TaskMode;
       readonly changeNote?: string | null;
     };
@@ -357,6 +396,69 @@ export interface TailAgentRpcMap {
   fleetSnapshot: {
     input: Record<string, never>;
     output: FleetSnapshot;
+  };
+  taskDispatchRemote: {
+    input: {
+      readonly taskId: string;
+      readonly targetPeerId: string;
+      readonly sessionPolicy?: 'reuse-preferred' | 'fresh-blind';
+      readonly branch?: string;
+      readonly baseRef?: string;
+    };
+    output: { readonly task: TaskRecord; readonly remoteTaskId: string | null; readonly dispatchId: string };
+  };
+  taskBlindReview: {
+    input: {
+      readonly parentTaskId: string;
+      readonly targetPeerId?: string;
+      readonly specMarkdown?: string;
+      readonly playbookName?: string;
+    };
+    output: { readonly reviewTask: TaskRecord; readonly remote: boolean };
+  };
+  taskLinkDependency: {
+    input: {
+      readonly taskId: string;
+      readonly dependsOnTaskId: string | null;
+      readonly baseBranch?: string | null;
+    };
+    output: TaskRecord;
+  };
+  gcAuditRun: {
+    input: { readonly projectId?: string };
+    output: readonly MaintenanceAuditRecord[];
+  };
+  gcAuditList: {
+    input: { readonly projectId?: string };
+    output: readonly MaintenanceAuditRecord[];
+  };
+  gcAuditConfirm: {
+    input: { readonly auditId: string; readonly workspacePaths?: readonly string[] };
+    output: { readonly audit: MaintenanceAuditRecord; readonly removedPaths: readonly string[] };
+  };
+  gcAuditDismiss: {
+    input: { readonly auditId: string };
+    output: MaintenanceAuditRecord;
+  };
+  mergeStackInspect: {
+    input: { readonly projectId?: string };
+    output: MergeStackInspection;
+  };
+  mergeTaskExecute: {
+    input: { readonly taskId: string; readonly strategy?: MergeStrategy };
+    output: MergeTaskResult;
+  };
+  mergeStackExecute: {
+    input: {
+      readonly projectId?: string;
+      readonly taskIds?: readonly string[];
+      readonly strategy?: MergeStrategy;
+    };
+    output: MergeStackExecutionResult;
+  };
+  handRunnersList: {
+    input: Record<string, never>;
+    output: readonly string[];
   };
 }
 

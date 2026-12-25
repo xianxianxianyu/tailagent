@@ -70,6 +70,7 @@ interface RightDrawerProps {
   readonly onConfirmTask: (taskId: string, expectedRev: number) => Promise<TaskRecord>;
   readonly onCancelTask: (taskId: string) => Promise<TaskRecord>;
   readonly onStopTask: (taskId: string) => Promise<TaskRecord>;
+  readonly onTriggerBlindReview?: (parentTaskId: string, targetPeerId?: string) => Promise<void>;
 }
 
 export function RightDrawer({
@@ -103,6 +104,7 @@ export function RightDrawer({
   onConfirmTask,
   onCancelTask,
   onStopTask,
+  onTriggerBlindReview,
 }: RightDrawerProps) {
   const [wsPathInput, setWsPathInput] = useState('');
   const [wsSubmitting, setWsSubmitting] = useState(false);
@@ -196,6 +198,7 @@ export function RightDrawer({
             onConfirmTask={onConfirmTask}
             onCancelTask={onCancelTask}
             onStopTask={onStopTask}
+            {...(onTriggerBlindReview ? { onTriggerBlindReview } : {})}
           />
         )}
 
