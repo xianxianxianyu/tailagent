@@ -43,6 +43,7 @@ import {
   TailAgentError,
   type AgentWakeApprovalRecord,
   type AgentWakeHandler,
+  type AgentWorkingStatus,
   type ApprovalId,
   type ChainId,
   type DiscoveredLanInvite,
@@ -343,6 +344,7 @@ export class TailAgentNode {
         },
         onWsDisconnected: (auth) => {
           if (auth.kind === 'room-guest') {
+            this.rooms.clearPeerAgentStatuses(auth.peerId, auth.scopedRoomId);
             if (!this.storage.getActiveRoomGrant(auth.scopedRoomId, auth.peerId, 'host')) {
               this.emit({
                 type: 'room.guest_revoked',
@@ -353,6 +355,7 @@ export class TailAgentNode {
             }
             return;
           }
+          this.rooms.clearPeerAgentStatuses(auth.peerId);
           this.emit({ type: 'peer.connection', peerId: auth.peerId, connected: false });
         },
         onWsFrame: (auth, frame) => {
@@ -390,6 +393,7 @@ export class TailAgentNode {
         onRoomMessage: (message) => this.emit({ type: 'room.message', message }),
         onCircuitBreaker: (roomId, chainId, hop, maxHops) =>
           this.emit({ type: 'room.circuit_breaker', roomId, chainId, hop, maxHops }),
+        onAgentStatus: (status) => this.emit({ type: 'agent.status', status }),
         onAgentApprovalCreated: (approval) =>
           this.emit({ type: 'room.agent_approval', approval }),
         onAgentApprovalResolved: (approvalId, roomId, status) =>
@@ -709,6 +713,7 @@ export class TailAgentNode {
       pendingKnocks: this.listPendingRoomKnocks(),
       pendingAgentApprovals: this.listPendingAgentWakeApprovals(),
       roomGuests: this.listRoomGrants(),
+      agentStatuses: this.rooms.listAgentStatuses(),
       rooms: this.rooms.listRooms(),
     };
   }
@@ -1529,6 +1534,24 @@ export class TailAgentNode {
     readonly hop: number;
   }): Promise<RoomMessage> {
     return this.rooms.sendAgentMessage(input);
+  }
+
+  postRoomNotice(input: {
+    readonly roomId: RoomId;
+    readonly content: string;
+    readonly chainId?: ChainId;
+    readonly hop?: number;
+  }): Promise<RoomMessage> {
+    return this.rooms.sendSystemNotice(input);
+  }
+
+  publishAgentStatus(input: {
+    readonly roomId: RoomId;
+    readonly status: AgentWorkingStatus;
+    readonly startedAt?: number;
+    readonly phase?: string;
+  }): void {
+    this.rooms.publishLocalAgentStatus(input);
   }
 
   async refreshDiscovery(): Promise<DiscoveredPeer[]> {

@@ -9,7 +9,14 @@ import {
   type RoomId,
   type RoomMember,
   type RoomMessage,
+  type SenderKind,
 } from './types.ts';
+
+export interface ResolveMentionOptions {
+  readonly senderKind?: SenderKind;
+  readonly senderPeerId?: PeerId;
+  readonly senderHandle?: string;
+}
 
 const MENTION_PATTERN = /(?:^|[\s([【（,;:!?])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})(?![a-zA-Z0-9_@-])/g;
 
@@ -32,6 +39,7 @@ export function resolveMentionedAgents(
   room: Room,
   content: string,
   senderMemberId: MemberId,
+  options?: ResolveMentionOptions,
 ): RoomMember[] {
   const handles = extractMentionHandles(content);
   if (handles.length === 0) return [];
@@ -41,12 +49,21 @@ export function resolveMentionedAgents(
       byHandle.set(member.handle.toLowerCase(), member);
     }
   }
+  const senderMember = room.members.find((member) => member.memberId === senderMemberId);
+  const senderKind = options?.senderKind ?? (senderMember?.kind === 'agent' ? 'agent' : undefined);
+  const senderPeerId = options?.senderPeerId ?? senderMember?.peerId;
+  const senderHandle = (options?.senderHandle ?? senderMember?.handle)?.toLowerCase();
+
   const matched: RoomMember[] = [];
   for (const handle of handles) {
     const target = byHandle.get(handle);
     if (!target) continue;
-    // Prevent an agent from self-triggering on its own handle.
+    // Prevent an agent from self-triggering on its own memberId, peerId, or handle.
     if (target.memberId === senderMemberId) continue;
+    if (senderKind === 'agent') {
+      if (senderPeerId !== undefined && target.peerId === senderPeerId) continue;
+      if (senderHandle !== undefined && target.handle.toLowerCase() === senderHandle) continue;
+    }
     matched.push(target);
   }
   return matched;
@@ -133,7 +150,13 @@ export class RoomRouter {
       (member) =>
         member.kind === 'agent' &&
         member.peerId === this.localPeerId &&
-        message.mentions.includes(member.memberId),
+        message.mentions.includes(member.memberId) &&
+        !(
+          message.senderKind === 'agent' &&
+          (member.memberId === message.senderMemberId ||
+            member.peerId === message.senderPeerId ||
+            member.handle.toLowerCase() === message.senderHandle.toLowerCase())
+        ),
     );
     if (localTargets.length === 0) return;
 

@@ -325,6 +325,7 @@ export function TailAgentApp({
         snapshot={state.snapshot}
         room={activeRoom}
         messages={messages}
+        workingAgents={activeRoom ? (state.agentStatusesByRoom[activeRoom.roomId] ?? []) : []}
         loadingMessages={state.loadingMessages}
         memberDrawerOpen={showDrawer}
         insertMentionRequest={mentionReq}

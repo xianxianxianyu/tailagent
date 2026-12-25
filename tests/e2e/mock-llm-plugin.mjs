@@ -45,17 +45,26 @@ function makeMockAdapter() {
     async *stream(options) {
       const logPath = process.env.TAILAGENT_MOCK_LLM_LOG;
       const handle = process.env.TAILAGENT_AGENT_HANDLE || 'agent';
+      const delayMs = Number(process.env.TAILAGENT_MOCK_LLM_DELAY_MS || '0');
       const promptText = (options.messages || [])
         .filter((m) => m && m.role === 'user' && Array.isArray(m.content))
         .flatMap((m) => m.content.map((b) => (b && b.type === 'text' ? b.text : '')))
         .join('\n');
+      const toolNames = Array.isArray(options.tools)
+        ? options.tools.map((t) => (t && typeof t.name === 'string' ? t.name : '')).filter(Boolean)
+        : [];
       if (logPath) {
         appendFileSync(
           logPath,
-          `${JSON.stringify({ at: Date.now(), handle, promptPreview: promptText.slice(0, 300) })}\n`,
+          `${JSON.stringify({ at: Date.now(), handle, toolNames, promptPreview: promptText.slice(0, 300) })}\n`,
         );
       }
-      const text = `Mock reply from ${handle}: acknowledged (${promptText.includes('summarize') ? 'summary ready' : 'ok'}).`;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      const text = promptText.includes('self-mention-test')
+        ? `Mock reply from @${handle} (self mention check): done.`
+        : `Mock reply from ${handle}: acknowledged (${promptText.includes('summarize') ? 'summary ready' : 'ok'}).`;
       yield { type: 'block-start', index: 0, blockType: 'text' };
       yield { type: 'text-delta', index: 0, text };
       yield { type: 'block-end', index: 0, block: { type: 'text', text } };

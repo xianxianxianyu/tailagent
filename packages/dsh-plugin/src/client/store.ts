@@ -1,5 +1,6 @@
 import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store';
 import type {
+  AgentStatusEvent,
   AgentWakeApprovalRecord,
   DiscoveredLanInvite,
   GuestAgentPolicy,
@@ -42,6 +43,7 @@ export interface TailAgentClientState {
   readonly connectionStatus: ConnectionStatus;
   readonly selectedRoomId: string | null;
   readonly messagesByRoom: Readonly<Record<string, readonly RoomMessage[]>>;
+  readonly agentStatusesByRoom: Readonly<Record<string, readonly AgentStatusEvent[]>>;
   readonly loadingMessages: boolean;
   readonly lastReadSeqByRoom: Readonly<Record<string, number>>;
   readonly unreadByRoom: Readonly<Record<string, number>>;
@@ -132,6 +134,63 @@ function appendUniqueMessage(list: readonly RoomMessage[], message: RoomMessage)
   return next;
 }
 
+function groupAgentStatusesByRoom(list: readonly AgentStatusEvent[] | undefined): Record<string, AgentStatusEvent[]> {
+  const grouped: Record<string, AgentStatusEvent[]> = {};
+  for (const item of list ?? []) {
+    if (item.status !== 'working') continue;
+    const bucket = grouped[item.roomId] ?? [];
+    const existingIdx = bucket.findIndex((entry) => entry.agentMemberId === item.agentMemberId);
+    if (existingIdx !== -1) {
+      bucket[existingIdx] = item;
+    } else {
+      bucket.push(item);
+    }
+    grouped[item.roomId] = bucket;
+  }
+  return grouped;
+}
+
+function upsertAgentStatus(
+  map: Readonly<Record<string, readonly AgentStatusEvent[]>>,
+  event: AgentStatusEvent,
+): Record<string, readonly AgentStatusEvent[]> {
+  const current = map[event.roomId] ?? [];
+  const filtered = current.filter((item) => item.agentMemberId !== event.agentMemberId);
+  if (event.status === 'idle') {
+    if (filtered.length === current.length) return { ...map };
+    const next = { ...map };
+    if (filtered.length === 0) {
+      delete next[event.roomId];
+    } else {
+      next[event.roomId] = filtered;
+    }
+    return next;
+  }
+  return {
+    ...map,
+    [event.roomId]: [...filtered, event].sort((a, b) => a.startedAt - b.startedAt),
+  };
+}
+
+function removeAgentStatusMember(
+  map: Readonly<Record<string, readonly AgentStatusEvent[]>>,
+  roomId: string,
+  agentMemberId: string,
+): Record<string, readonly AgentStatusEvent[]> {
+  const current = map[roomId];
+  if (!current || !current.some((item) => item.agentMemberId === agentMemberId)) {
+    return { ...map };
+  }
+  const next = { ...map };
+  const remaining = current.filter((item) => item.agentMemberId !== agentMemberId);
+  if (remaining.length === 0) {
+    delete next[roomId];
+  } else {
+    next[roomId] = remaining;
+  }
+  return next;
+}
+
 export class TailAgentClientStore {
   readonly state = createSnapshotStore<TailAgentClientState>({
     snapshot: null,
@@ -140,6 +199,7 @@ export class TailAgentClientStore {
     connectionStatus: 'connecting',
     selectedRoomId: null,
     messagesByRoom: {},
+    agentStatusesByRoom: {},
     loadingMessages: false,
     lastReadSeqByRoom: readJsonRecord(LAST_READ_STORAGE_KEY),
     unreadByRoom: {},
@@ -301,6 +361,7 @@ export class TailAgentClientStore {
           error: null,
           selectedRoomId,
           lastReadSeqByRoom: nextLastRead,
+          agentStatusesByRoom: groupAgentStatusesByRoom(snapshot.agentStatuses),
         });
 
         if (selectedRoomId && (options?.reloadActiveMessages || !this.loadedRooms.has(selectedRoomId))) {
@@ -430,11 +491,16 @@ export class TailAgentClientStore {
           writeStorage(LAST_READ_STORAGE_KEY, JSON.stringify(nextLastRead));
         }
 
+        const nextStatuses = event.message.senderKind === 'agent'
+          ? removeAgentStatusMember(prev.agentStatusesByRoom, roomId, event.message.senderMemberId)
+          : prev.agentStatusesByRoom;
+
         this.patch({
           ...(nextSnapshot ? { snapshot: nextSnapshot } : {}),
           ...(this.loadedRooms.has(roomId)
             ? { messagesByRoom: { ...prev.messagesByRoom, [roomId]: updatedList } }
             : {}),
+          agentStatusesByRoom: nextStatuses,
           lastReadSeqByRoom: nextLastRead,
         });
 
@@ -554,6 +620,12 @@ export class TailAgentClientStore {
 
       case 'room.guest_revoked':
         void this.refresh({ reloadActiveMessages: true });
+        return;
+
+      case 'agent.status':
+        this.patch({
+          agentStatusesByRoom: upsertAgentStatus(prev.agentStatusesByRoom, event.status),
+        });
         return;
     }
   }

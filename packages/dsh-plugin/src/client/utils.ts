@@ -143,6 +143,7 @@ export function resolveHumanDevicesInfo(
 export function shouldGroupMessage(prev: RoomMessage | undefined, curr: RoomMessage, room: Room | null = null): boolean {
   if (!prev) return false;
   if (curr.senderKind === 'system' || prev.senderKind === 'system') return false;
+  if ((prev.mentions.length === 0) !== (curr.mentions.length === 0)) return false;
   const prevMemberId = resolveMessageMember(prev, room)?.memberId ?? prev.senderMemberId;
   const currMemberId = resolveMessageMember(curr, room)?.memberId ?? curr.senderMemberId;
   if (prevMemberId !== currMemberId) return false;

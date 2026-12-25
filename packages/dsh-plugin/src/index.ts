@@ -3,9 +3,23 @@ import { dshHomePath } from '@deepseek-ai/dsh-home-paths';
 import Schema from '@deepseek-ai/schemastery';
 import { TailAgentNode, type Logger } from '@tailagent/core';
 import { mountTailAgentApiRoutes } from './api-routes.ts';
-import { registerTailAgentTools } from './tools.ts';
-import { DshAgentWakeBridge } from './wake.ts';
+import { isTailAgentWakeSessionId, registerTailAgentTools, WAKE_SESSION_PREFIX } from './tools.ts';
+import {
+  DEFAULT_AGENT_PRESET,
+  DEFAULT_WAKE_IDLE_TIMEOUT_MS,
+  DEFAULT_WAKE_TIMEOUT_MS,
+  DshAgentWakeBridge,
+  formatWakePrompt,
+} from './wake.ts';
 import { mountTailAgentWebUi } from './web-ui.ts';
+
+export {
+  DshAgentWakeBridge,
+  formatWakePrompt,
+  isTailAgentWakeSessionId,
+  registerTailAgentTools,
+  WAKE_SESSION_PREFIX,
+};
 
 declare const __TAILAGENT_PLUGIN_VERSION__: string | undefined;
 
@@ -29,6 +43,8 @@ export interface Config {
   defaultMaxHops: number;
   pairingCodeTtlMs: number;
   uiPath: string;
+  agentPreset: string;
+  wakeIdleTimeoutMs: number;
   wakeTimeoutMs: number;
   tailscaleBin?: string;
 }
@@ -45,7 +61,9 @@ export const Config: Schema<Config> = Schema.object({
   defaultMaxHops: Schema.number().default(6).description('Default A2A hop circuit-breaker limit for new rooms.'),
   pairingCodeTtlMs: Schema.number().default(60_000).description('TTL for single-use 6-digit LAN pairing codes.'),
   uiPath: Schema.string().default('/tailagent').description('Path mounted on the dsh local web server.'),
-  wakeTimeoutMs: Schema.number().default(120_000).description('Maximum wait time for an in-process agent turn.'),
+  agentPreset: Schema.string().default(DEFAULT_AGENT_PRESET).description('Coding agent preset mounted for room wake sessions.'),
+  wakeIdleTimeoutMs: Schema.number().default(DEFAULT_WAKE_IDLE_TIMEOUT_MS).description('Inactivity watchdog timeout between agent steps/tools/chunks (ms).'),
+  wakeTimeoutMs: Schema.number().default(DEFAULT_WAKE_TIMEOUT_MS).description('Hard maximum wall-clock ceiling for an in-process agent turn (ms).'),
   tailscaleBin: Schema.string().description('Optional explicit path to the tailscale CLI binary.'),
 });
 
@@ -72,7 +90,7 @@ export class TailAgentService extends Service {
 
     this.node = new TailAgentNode({
       dataDir,
-      pluginVersion: typeof __TAILAGENT_PLUGIN_VERSION__ === 'string' ? __TAILAGENT_PLUGIN_VERSION__ : '0.3.0',
+      pluginVersion: typeof __TAILAGENT_PLUGIN_VERSION__ === 'string' ? __TAILAGENT_PLUGIN_VERSION__ : '0.3.1',
       ...(config.displayName?.trim() ? { displayName: config.displayName.trim() } : {}),
       ...(config.agentHandle?.trim() ? { agentHandle: config.agentHandle.trim() } : {}),
       peerHost: config.peerHost,
@@ -107,7 +125,11 @@ export class TailAgentService extends Service {
     });
 
     this.ctx.inject(['agents', 'sessions'], (agentCtx) => {
-      const bridge = new DshAgentWakeBridge(agentCtx, this.node, this.pluginConfig.wakeTimeoutMs);
+      const bridge = new DshAgentWakeBridge(agentCtx, this.node, {
+        agentPreset: this.pluginConfig.agentPreset,
+        wakeIdleTimeoutMs: this.pluginConfig.wakeIdleTimeoutMs,
+        wakeTimeoutMs: this.pluginConfig.wakeTimeoutMs,
+      });
       this.node.setAgentWakeHandler((req) => bridge.handleWake(req));
       agentCtx.effect(() => async () => {
         this.node.setAgentWakeHandler(null);

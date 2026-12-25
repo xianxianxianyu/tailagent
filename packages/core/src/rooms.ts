@@ -21,7 +21,9 @@ import {
   parseMessageId,
   parseRoomId,
   TailAgentError,
+  type AgentStatusEvent,
   type AgentWakeApprovalRecord,
+  type AgentWorkingStatus,
   type ApprovalId,
   type ChainId,
   type GuestAgentPolicy,
@@ -160,10 +162,17 @@ export interface RoomEventCallbacks {
   readonly onRoomUpdated: (room: Room) => void;
   readonly onRoomMessage: (message: RoomMessage) => void;
   readonly onCircuitBreaker: (roomId: RoomId, chainId: ChainId, hop: number, maxHops: number) => void;
+  readonly onAgentStatus?: (status: AgentStatusEvent) => void;
   readonly onAgentApprovalCreated?: (approval: AgentWakeApprovalRecord) => void;
   readonly onAgentApprovalResolved?: (approvalId: ApprovalId, roomId: RoomId, status: 'approved' | 'denied') => void;
   readonly onRoomGuestRevoked?: (roomId: RoomId, peerId: PeerId, reason: string) => void;
   readonly onGuestPromotedByHost?: (roomId: RoomId, hostPeer: WsPromotedHostPeer) => void;
+}
+
+const STALE_AGENT_STATUS_MS = 6 * 60_000;
+
+function agentStatusKey(roomId: RoomId, agentMemberId: MemberId): string {
+  return `${roomId}:${agentMemberId}`;
 }
 
 export class RoomEngine {
@@ -181,6 +190,7 @@ export class RoomEngine {
     string,
     { resolve: (msg: RoomMessage) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
   >();
+  private readonly agentStatuses = new Map<string, AgentStatusEvent>();
 
   constructor(options: {
     readonly identity: LocalIdentity;
@@ -211,6 +221,136 @@ export class RoomEngine {
       clearTimeout(pending.timer);
       pending.reject(new TailAgentError('SHUTDOWN', 'Node shutting down', 503));
       this.pendingAcks.delete(id);
+    }
+    this.agentStatuses.clear();
+  }
+
+  listAgentStatuses(): AgentStatusEvent[] {
+    const cutoff = this.now() - STALE_AGENT_STATUS_MS;
+    const out: AgentStatusEvent[] = [];
+    for (const [key, entry] of this.agentStatuses) {
+      if (entry.startedAt < cutoff) {
+        this.agentStatuses.delete(key);
+        continue;
+      }
+      out.push(entry);
+    }
+    return out;
+  }
+
+  publishLocalAgentStatus(input: {
+    readonly roomId: RoomId;
+    readonly status: AgentWorkingStatus;
+    readonly startedAt?: number;
+    readonly phase?: string;
+  }): void {
+    const room = this.storage.getRoom(input.roomId);
+    if (!room) return;
+    const agentMember = room.members.find((m) => m.kind === 'agent' && m.peerId === this.identity.peerId);
+    if (!agentMember) return;
+    const startedAt = input.startedAt ?? this.now();
+    const trimmedPhase = input.phase?.trim().slice(0, 80);
+    const event: AgentStatusEvent = {
+      roomId: room.roomId,
+      peerId: this.identity.peerId,
+      agentMemberId: agentMember.memberId,
+      agentHandle: agentMember.handle,
+      status: input.status,
+      startedAt,
+      ...(trimmedPhase ? { phase: trimmedPhase } : {}),
+    };
+    this.applyAgentStatus(event);
+    this.sendAgentStatusFrame(room, {
+      type: 'room.agent_status',
+      roomId: event.roomId,
+      agentMemberId: event.agentMemberId,
+      agentHandle: event.agentHandle,
+      status: event.status,
+      startedAt: event.startedAt,
+      ...(event.phase !== undefined ? { phase: event.phase } : {}),
+    });
+  }
+
+  clearPeerAgentStatuses(peerId: PeerId, scopedRoomId?: RoomId): void {
+    for (const [key, entry] of [...this.agentStatuses]) {
+      if (entry.peerId !== peerId) continue;
+      if (scopedRoomId !== undefined && entry.roomId !== scopedRoomId) continue;
+      this.agentStatuses.delete(key);
+      this.callbacks.onAgentStatus?.({
+        roomId: entry.roomId,
+        peerId: entry.peerId,
+        agentMemberId: entry.agentMemberId,
+        agentHandle: entry.agentHandle,
+        status: 'idle',
+        startedAt: entry.startedAt,
+      });
+    }
+  }
+
+  private clearRoomAgentStatuses(roomId: RoomId): void {
+    for (const [key, entry] of [...this.agentStatuses]) {
+      if (entry.roomId !== roomId) continue;
+      this.agentStatuses.delete(key);
+      this.callbacks.onAgentStatus?.({
+        roomId: entry.roomId,
+        peerId: entry.peerId,
+        agentMemberId: entry.agentMemberId,
+        agentHandle: entry.agentHandle,
+        status: 'idle',
+        startedAt: entry.startedAt,
+      });
+    }
+  }
+
+  private applyAgentStatus(event: AgentStatusEvent): void {
+    const key = agentStatusKey(event.roomId, event.agentMemberId);
+    if (event.status === 'idle') {
+      if (!this.agentStatuses.has(key)) return;
+      this.agentStatuses.delete(key);
+    } else {
+      this.agentStatuses.set(key, event);
+    }
+    this.callbacks.onAgentStatus?.(event);
+  }
+
+  private clearAgentStatusForMessage(message: RoomMessage): void {
+    if (message.senderKind !== 'agent') return;
+    const key = agentStatusKey(message.roomId, message.senderMemberId);
+    const existing = this.agentStatuses.get(key);
+    if (!existing) return;
+    this.agentStatuses.delete(key);
+    this.callbacks.onAgentStatus?.({
+      roomId: existing.roomId,
+      peerId: existing.peerId,
+      agentMemberId: existing.agentMemberId,
+      agentHandle: existing.agentHandle,
+      status: 'idle',
+      startedAt: existing.startedAt,
+    });
+  }
+
+  private sendAgentStatusFrame(room: Room, frame: Extract<WsFrame, { readonly type: 'room.agent_status' }>, excludePeerId?: PeerId): void {
+    if (room.ownerPeerId === this.identity.peerId) {
+      for (const peerId of this.uniqueRemoteTrustedPeerIds(room)) {
+        if (peerId === excludePeerId) continue;
+        if (!this.transport.peerSupportsFeature(peerId, 'agent-status')) continue;
+        this.transport.sendFrame(peerId, frame);
+      }
+      for (const grant of this.storage.listRoomGrants({ roomId: room.roomId, role: 'guest', activeOnly: true })) {
+        if (grant.peerId === excludePeerId) continue;
+        if (!this.transport.roomGuestSupportsFeature(room.roomId, grant.peerId, 'agent-status')) continue;
+        this.transport.sendFrameToRoomGuest(room.roomId, grant.peerId, frame);
+      }
+      return;
+    }
+    if (excludePeerId === room.ownerPeerId) return;
+    const isHostGrant = this.storage.getActiveRoomGrant(room.roomId, room.ownerPeerId, 'host') !== undefined;
+    if (isHostGrant) {
+      if (this.transport.roomGuestSupportsFeature(room.roomId, room.ownerPeerId, 'agent-status')) {
+        this.transport.sendFrameToRoomHost(room.roomId, room.ownerPeerId, frame);
+      }
+    } else if (this.transport.peerSupportsFeature(room.ownerPeerId, 'agent-status')) {
+      this.transport.sendFrame(room.ownerPeerId, frame);
     }
   }
 
@@ -721,6 +861,56 @@ export class RoomEngine {
     });
   }
 
+  async sendSystemNotice(input: {
+    readonly roomId: RoomId;
+    readonly content: string;
+    readonly chainId?: ChainId;
+    readonly hop?: number;
+  }): Promise<RoomMessage> {
+    const trimmed = input.content.trim();
+    if (!trimmed) {
+      throw new TailAgentError('EMPTY_MESSAGE', 'System notice cannot be empty', 400);
+    }
+    const room = this.storage.getRoom(input.roomId);
+    if (!room) {
+      throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${input.roomId}`, 404);
+    }
+    if (room.closedAt !== null) {
+      throw new TailAgentError('ROOM_CLOSED', 'Room is closed', 409);
+    }
+    if (room.ownerPeerId === this.identity.peerId) {
+      return this.commitPrimaryMessage({
+        room,
+        senderPeerId: this.identity.peerId,
+        senderKind: 'system',
+        content: trimmed,
+        messageId: makeMessageId(),
+        ...(input.chainId ? { chainId: input.chainId } : {}),
+        hop: input.hop ?? 0,
+      });
+    }
+    const isHostGrant = this.storage.getActiveRoomGrant(room.roomId, room.ownerPeerId, 'host') !== undefined;
+    const ownerSupportsNotice = isHostGrant
+      ? this.transport.roomGuestSupportsFeature(room.roomId, room.ownerPeerId, 'room-notice')
+      : this.transport.peerSupportsFeature(room.ownerPeerId, 'room-notice');
+    if (ownerSupportsNotice) {
+      return this.sendMessage({
+        roomId: input.roomId,
+        senderKind: 'system',
+        content: trimmed,
+        ...(input.chainId ? { chainId: input.chainId } : {}),
+        hop: input.hop ?? 0,
+      });
+    }
+    // Backwards-compatible fallback for v0.3.0 room owners that do not accept system room.send frames.
+    return this.sendAgentMessage({
+      roomId: input.roomId,
+      content: trimmed,
+      chainId: input.chainId ?? makeChainId(),
+      hop: Math.max(1, input.hop ?? 1),
+    });
+  }
+
   postCircuitBreakerNotice(room: Room, triggerMessage: RoomMessage): void {
     if (room.ownerPeerId !== this.identity.peerId) return;
     if (room.circuitBrokenChainId === triggerMessage.chainId) return;
@@ -769,6 +959,7 @@ export class RoomEngine {
         createdAt: nowMs,
       });
 
+      this.clearPeerAgentStatuses(peerId, room.roomId);
       this.callbacks.onRoomUpdated(updatedRoom);
       this.callbacks.onRoomMessage(notice);
       for (const targetPeerId of this.uniqueRemotePeerIds(updatedRoom)) {
@@ -1028,6 +1219,7 @@ export class RoomEngine {
       4403,
     );
 
+    this.clearPeerAgentStatuses(peerId, roomId);
     this.callbacks.onRoomUpdated(updatedRoom);
     this.callbacks.onRoomMessage(notice);
     this.callbacks.onRoomGuestRevoked?.(roomId, peerId, reason);
@@ -1095,6 +1287,7 @@ export class RoomEngine {
     });
 
     this.router.interruptRoom(roomId);
+    this.clearRoomAgentStatuses(roomId);
     this.callbacks.onRoomUpdated(updatedRoom);
     this.callbacks.onRoomMessage(notice);
     this.broadcastRoomSync(updatedRoom);
@@ -1153,8 +1346,37 @@ export class RoomEngine {
 
     if (auth.kind === 'room-guest') {
       const scopedRoomId = auth.scopedRoomId;
-      // Guest -> Host: strictly permit room.send targeting scopedRoomId only.
+      // Guest -> Host: strictly permit room.send and room.agent_status targeting scopedRoomId only.
       if (this.storage.getActiveRoomGrant(scopedRoomId, fromPeerId, 'guest')) {
+        if (frame.type === 'room.agent_status') {
+          if (frame.roomId !== scopedRoomId) return;
+          const room = this.storage.getRoom(scopedRoomId);
+          if (!room || room.ownerPeerId !== this.identity.peerId || room.closedAt !== null) return;
+          const agentMember = room.members.find(
+            (m) => m.kind === 'agent' && m.memberId === frame.agentMemberId && m.peerId === fromPeerId,
+          );
+          if (!agentMember) return;
+          const statusEvent: AgentStatusEvent = {
+            roomId: room.roomId,
+            peerId: fromPeerId,
+            agentMemberId: agentMember.memberId,
+            agentHandle: agentMember.handle,
+            status: frame.status,
+            startedAt: frame.startedAt,
+            ...(frame.phase !== undefined ? { phase: frame.phase } : {}),
+          };
+          this.applyAgentStatus(statusEvent);
+          this.sendAgentStatusFrame(room, {
+            type: 'room.agent_status',
+            roomId: statusEvent.roomId,
+            agentMemberId: statusEvent.agentMemberId,
+            agentHandle: statusEvent.agentHandle,
+            status: statusEvent.status,
+            startedAt: statusEvent.startedAt,
+            ...(statusEvent.phase !== undefined ? { phase: statusEvent.phase } : {}),
+          }, fromPeerId);
+          return;
+        }
         if (frame.type !== 'room.send' || frame.roomId !== scopedRoomId) {
           if (frame.type === 'room.send') {
             this.transport.sendFrameToRoomGuest(scopedRoomId, fromPeerId, {
@@ -1213,6 +1435,9 @@ export class RoomEngine {
           break;
         case 'room.message':
           if (frame.message.roomId !== scopedRoomId) return;
+          break;
+        case 'room.agent_status':
+          if (frame.roomId !== scopedRoomId) return;
           break;
         case 'room.ack':
           if (frame.ok && frame.message.roomId !== scopedRoomId) return;
@@ -1283,9 +1508,57 @@ export class RoomEngine {
         if (!room || room.ownerPeerId !== fromPeerId) return;
         const { inserted, room: updatedRoom } = this.storage.upsertReplicatedMessage(frame.message);
         if (!inserted) return;
+        this.clearAgentStatusForMessage(frame.message);
         this.callbacks.onRoomUpdated(updatedRoom);
         this.callbacks.onRoomMessage(frame.message);
         this.router.routeMessage(updatedRoom, frame.message);
+        return;
+      }
+
+      case 'room.agent_status': {
+        const room = this.storage.getRoom(frame.roomId);
+        if (!room || room.closedAt !== null) return;
+        if (room.ownerPeerId === this.identity.peerId) {
+          // Verify sender owns the agent member so no peer can spoof another peer's status.
+          const agentMember = room.members.find(
+            (m) => m.kind === 'agent' && m.memberId === frame.agentMemberId && m.peerId === fromPeerId,
+          );
+          if (!agentMember) return;
+          const statusEvent: AgentStatusEvent = {
+            roomId: room.roomId,
+            peerId: fromPeerId,
+            agentMemberId: agentMember.memberId,
+            agentHandle: agentMember.handle,
+            status: frame.status,
+            startedAt: frame.startedAt,
+            ...(frame.phase !== undefined ? { phase: frame.phase } : {}),
+          };
+          this.applyAgentStatus(statusEvent);
+          this.sendAgentStatusFrame(room, {
+            type: 'room.agent_status',
+            roomId: statusEvent.roomId,
+            agentMemberId: statusEvent.agentMemberId,
+            agentHandle: statusEvent.agentHandle,
+            status: statusEvent.status,
+            startedAt: statusEvent.startedAt,
+            ...(statusEvent.phase !== undefined ? { phase: statusEvent.phase } : {}),
+          }, fromPeerId);
+          return;
+        }
+        if (room.ownerPeerId !== fromPeerId) return;
+        const agentMember = room.members.find(
+          (m) => m.kind === 'agent' && m.memberId === frame.agentMemberId,
+        );
+        if (!agentMember) return;
+        this.applyAgentStatus({
+          roomId: room.roomId,
+          peerId: agentMember.peerId,
+          agentMemberId: agentMember.memberId,
+          agentHandle: agentMember.handle,
+          status: frame.status,
+          startedAt: frame.startedAt,
+          ...(frame.phase !== undefined ? { phase: frame.phase } : {}),
+        });
         return;
       }
 
@@ -1346,6 +1619,7 @@ export class RoomEngine {
           if (room) {
             const { inserted, room: updatedRoom } = this.storage.upsertReplicatedMessage(frame.message);
             if (inserted) {
+              this.clearAgentStatusForMessage(frame.message);
               this.callbacks.onRoomUpdated(updatedRoom);
               this.callbacks.onRoomMessage(frame.message);
               this.router.routeMessage(updatedRoom, frame.message);
@@ -1381,7 +1655,7 @@ export class RoomEngine {
 
   private async sendMessage(input: {
     readonly roomId: RoomId;
-    readonly senderKind: 'human' | 'agent';
+    readonly senderKind: 'human' | 'agent' | 'system';
     readonly content: string;
     readonly chainId?: ChainId;
     readonly hop?: number;
@@ -1481,7 +1755,7 @@ export class RoomEngine {
   private commitPrimaryMessage(input: {
     readonly room: Room;
     readonly senderPeerId: PeerId;
-    readonly senderKind: 'human' | 'agent';
+    readonly senderKind: 'human' | 'agent' | 'system';
     readonly content: string;
     readonly messageId: MessageId;
     readonly chainId?: ChainId;
@@ -1491,6 +1765,36 @@ export class RoomEngine {
     if (room.closedAt !== null) {
       throw new TailAgentError('ROOM_CLOSED', 'Room is closed', 409);
     }
+    if (input.senderKind === 'system') {
+      const hasMember = room.members.some((m) => memberHasDevice(m, input.senderPeerId));
+      if (input.senderPeerId !== this.identity.peerId && !hasMember) {
+        throw new TailAgentError('NOT_ROOM_MEMBER', `Sender is not a member of room ${room.roomId}`, 403);
+      }
+      const systemSenderMember = room.members.find(
+        (m) => m.kind === 'agent' && m.peerId === input.senderPeerId,
+      ) ?? room.members.find(
+        (m) => m.kind === 'human' && memberHasDevice(m, input.senderPeerId),
+      );
+      const { message, room: updatedRoom } = this.storage.appendPrimaryMessage({
+        roomId: room.roomId,
+        messageId: input.messageId,
+        senderMemberId: systemSenderMember?.memberId ?? makeAgentMemberId(input.senderPeerId),
+        senderPeerId: input.senderPeerId,
+        senderKind: 'system',
+        senderHandle: 'system',
+        content: input.content,
+        mentions: [],
+        hop: Math.max(0, input.hop ?? 0),
+        maxHops: room.maxHops,
+        chainId: input.chainId ?? makeChainId(),
+        createdAt: this.now(),
+      });
+      this.callbacks.onRoomUpdated(updatedRoom);
+      this.callbacks.onRoomMessage(message);
+      this.broadcastRoomMessage(updatedRoom, message);
+      return message;
+    }
+
     const sender = input.senderKind === 'human'
       ? room.members.find((m) => m.kind === 'human' && memberHasDevice(m, input.senderPeerId))
       : room.members.find((m) => m.kind === 'agent' && m.peerId === input.senderPeerId);
@@ -1499,7 +1803,11 @@ export class RoomEngine {
     }
 
     const isSenderGuest = this.isPeerRoomGuest(room, input.senderPeerId);
-    const mentionedAgents = resolveMentionedAgents(room, input.content, sender.memberId);
+    const mentionedAgents = resolveMentionedAgents(room, input.content, sender.memberId, {
+      senderKind: input.senderKind,
+      senderPeerId: input.senderPeerId,
+      senderHandle: sender.handle,
+    });
     const chainId = input.senderKind === 'human' ? makeChainId() : (input.chainId ?? makeChainId());
     const hop = input.senderKind === 'human' ? 0 : Math.max(1, input.hop ?? 1);
     const senderDeviceName = this.resolvePeerDisplayName(input.senderPeerId);
@@ -1527,6 +1835,7 @@ export class RoomEngine {
         : {}),
     });
 
+    this.clearAgentStatusForMessage(message);
     this.callbacks.onRoomUpdated(updatedRoom);
     this.callbacks.onRoomMessage(message);
     this.broadcastRoomMessage(updatedRoom, message);

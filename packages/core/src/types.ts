@@ -477,6 +477,18 @@ export interface AgentWakeRequest {
 
 export type AgentWakeHandler = (request: AgentWakeRequest) => Promise<void> | void;
 
+export type AgentWorkingStatus = 'working' | 'idle';
+
+export interface AgentStatusEvent {
+  readonly roomId: RoomId;
+  readonly peerId: PeerId;
+  readonly agentMemberId: MemberId;
+  readonly agentHandle: string;
+  readonly status: AgentWorkingStatus;
+  readonly startedAt: number;
+  readonly phase?: string;
+}
+
 export type TailAgentEvent =
   | { readonly type: 'self.updated'; readonly self: PublicNodeInfo }
   | { readonly type: 'discovery.updated'; readonly discovered: readonly DiscoveredPeer[] }
@@ -495,7 +507,8 @@ export type TailAgentEvent =
   | { readonly type: 'room.knock_result'; readonly knockId: KnockId; readonly status: RoomKnockStatus; readonly roomId?: RoomId; readonly error?: string }
   | { readonly type: 'room.agent_approval'; readonly approval: AgentWakeApprovalRecord }
   | { readonly type: 'room.agent_approval_resolved'; readonly approvalId: ApprovalId; readonly roomId: RoomId; readonly status: 'approved' | 'denied' }
-  | { readonly type: 'room.guest_revoked'; readonly roomId: RoomId; readonly peerId: PeerId; readonly reason: string };
+  | { readonly type: 'room.guest_revoked'; readonly roomId: RoomId; readonly peerId: PeerId; readonly reason: string }
+  | { readonly type: 'agent.status'; readonly status: AgentStatusEvent };
 
 export interface TailAgentStateSnapshot {
   readonly self: PublicNodeInfo;
@@ -516,6 +529,7 @@ export interface TailAgentStateSnapshot {
   readonly pendingKnocks: readonly RoomKnockRecord[];
   readonly pendingAgentApprovals: readonly AgentWakeApprovalRecord[];
   readonly roomGuests: readonly RoomGrantRecord[];
+  readonly agentStatuses: readonly AgentStatusEvent[];
   readonly rooms: readonly Room[];
 }
 

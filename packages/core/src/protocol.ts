@@ -548,8 +548,33 @@ export type WsPromotedHostPeer = {
   readonly endpoints: readonly string[];
 };
 
+export const LOCAL_WS_FEATURES = ['agent-status', 'room-notice'] as const;
+
+export const KNOWN_WS_FRAME_TYPES = new Set<string>([
+  'auth.challenge',
+  'auth.response',
+  'auth.ok',
+  'ping',
+  'pong',
+  'peer.dismatched',
+  'room.sync',
+  'room.message',
+  'room.send',
+  'room.ack',
+  'room.member_removed',
+  'room.closed',
+  'room.guest_promoted',
+  'room.agent_status',
+]);
+
 export type WsFrame =
-  | { readonly type: 'auth.challenge'; readonly challengeId: ChallengeId; readonly serverNonce: string; readonly serverPeerId: PeerId }
+  | {
+      readonly type: 'auth.challenge';
+      readonly challengeId: ChallengeId;
+      readonly serverNonce: string;
+      readonly serverPeerId: PeerId;
+      readonly features?: readonly string[];
+    }
   | {
       readonly type: 'auth.response';
       readonly challengeId: ChallengeId;
@@ -559,8 +584,14 @@ export type WsFrame =
       readonly endpoints: readonly string[];
       readonly scope?: 'trusted' | 'room-guest';
       readonly scopedRoomId?: RoomId;
+      readonly features?: readonly string[];
     }
-  | { readonly type: 'auth.ok'; readonly serverPeerId: PeerId; readonly serverSignature: string }
+  | {
+      readonly type: 'auth.ok';
+      readonly serverPeerId: PeerId;
+      readonly serverSignature: string;
+      readonly features?: readonly string[];
+    }
   | { readonly type: 'ping'; readonly ts: number }
   | { readonly type: 'pong'; readonly ts: number }
   | { readonly type: 'peer.dismatched'; readonly peerId: PeerId; readonly reason: string }
@@ -570,7 +601,7 @@ export type WsFrame =
       readonly type: 'room.send';
       readonly requestId: string;
       readonly roomId: RoomId;
-      readonly senderKind: 'human' | 'agent';
+      readonly senderKind: 'human' | 'agent' | 'system';
       readonly content: string;
       readonly chainId?: ChainId;
       readonly hop?: number;
@@ -580,7 +611,16 @@ export type WsFrame =
   | { readonly type: 'room.ack'; readonly requestId: string; readonly ok: false; readonly error: string }
   | { readonly type: 'room.member_removed'; readonly roomId: RoomId; readonly peerId: PeerId; readonly notice?: RoomMessage }
   | { readonly type: 'room.closed'; readonly roomId: RoomId; readonly reason: string }
-  | { readonly type: 'room.guest_promoted'; readonly roomId: RoomId; readonly hostPeer: WsPromotedHostPeer };
+  | { readonly type: 'room.guest_promoted'; readonly roomId: RoomId; readonly hostPeer: WsPromotedHostPeer }
+  | {
+      readonly type: 'room.agent_status';
+      readonly roomId: RoomId;
+      readonly agentMemberId: MemberId;
+      readonly agentHandle: string;
+      readonly status: 'working' | 'idle';
+      readonly startedAt: number;
+      readonly phase?: string;
+    };
 
 export function parseWsFrame(raw: unknown): WsFrame | undefined {
   if (!isRecord(raw) || typeof raw.type !== 'string') return undefined;
@@ -589,8 +629,16 @@ export function parseWsFrame(raw: unknown): WsFrame | undefined {
       const challengeId = raw.challengeId;
       const serverNonce = readString(raw, 'serverNonce');
       const serverPeerId = raw.serverPeerId;
+      const features = raw.features !== undefined ? readStringArray(raw, 'features') : undefined;
       if (!isChallengeId(challengeId) || !serverNonce || !isPeerId(serverPeerId)) return undefined;
-      return { type: 'auth.challenge', challengeId, serverNonce, serverPeerId };
+      if (raw.features !== undefined && !features) return undefined;
+      return {
+        type: 'auth.challenge',
+        challengeId,
+        serverNonce,
+        serverPeerId,
+        ...(features ? { features } : {}),
+      };
     }
     case 'auth.response': {
       const challengeId = raw.challengeId;
@@ -598,7 +646,9 @@ export function parseWsFrame(raw: unknown): WsFrame | undefined {
       const clientNonce = readString(raw, 'clientNonce');
       const signature = readString(raw, 'signature');
       const endpoints = readStringArray(raw, 'endpoints') ?? [];
+      const features = raw.features !== undefined ? readStringArray(raw, 'features') : undefined;
       if (!isChallengeId(challengeId) || !isPeerId(clientPeerId) || !clientNonce || !signature) return undefined;
+      if (raw.features !== undefined && !features) return undefined;
       const rawScope = raw.scope;
       if (rawScope !== undefined && rawScope !== 'trusted' && rawScope !== 'room-guest') return undefined;
       const rawScopedRoomId = raw.scopedRoomId;
@@ -613,13 +663,21 @@ export function parseWsFrame(raw: unknown): WsFrame | undefined {
         endpoints,
         ...(rawScope !== undefined ? { scope: rawScope } : {}),
         ...(rawScopedRoomId !== undefined ? { scopedRoomId: rawScopedRoomId } : {}),
+        ...(features ? { features } : {}),
       };
     }
     case 'auth.ok': {
       const serverPeerId = raw.serverPeerId;
       const serverSignature = readString(raw, 'serverSignature');
+      const features = raw.features !== undefined ? readStringArray(raw, 'features') : undefined;
       if (!isPeerId(serverPeerId) || !serverSignature) return undefined;
-      return { type: 'auth.ok', serverPeerId, serverSignature };
+      if (raw.features !== undefined && !features) return undefined;
+      return {
+        type: 'auth.ok',
+        serverPeerId,
+        serverSignature,
+        ...(features ? { features } : {}),
+      };
     }
     case 'ping': {
       const ts = readNumber(raw, 'ts');
@@ -659,7 +717,7 @@ export function parseWsFrame(raw: unknown): WsFrame | undefined {
       if (
         !requestId ||
         !isRoomId(roomId) ||
-        (senderKind !== 'human' && senderKind !== 'agent') ||
+        (senderKind !== 'human' && senderKind !== 'agent' && senderKind !== 'system') ||
         content === undefined ||
         !isMessageId(messageId)
       ) {
@@ -730,6 +788,37 @@ export function parseWsFrame(raw: unknown): WsFrame | undefined {
         type: 'room.guest_promoted',
         roomId,
         hostPeer: { peerId, publicKey, displayName, agentHandle, endpoints },
+      };
+    }
+    case 'room.agent_status': {
+      const roomId = raw.roomId;
+      const agentMemberId = raw.agentMemberId;
+      const agentHandle = readString(raw, 'agentHandle');
+      const status = raw.status;
+      const startedAt = readNumber(raw, 'startedAt');
+      if (
+        !isRoomId(roomId) ||
+        !isMemberId(agentMemberId) ||
+        !agentHandle ||
+        (status !== 'working' && status !== 'idle') ||
+        startedAt === undefined
+      ) {
+        return undefined;
+      }
+      let phase: string | undefined;
+      if (raw.phase !== undefined) {
+        if (typeof raw.phase !== 'string') return undefined;
+        const trimmed = raw.phase.trim().slice(0, 80);
+        if (trimmed) phase = trimmed;
+      }
+      return {
+        type: 'room.agent_status',
+        roomId,
+        agentMemberId,
+        agentHandle,
+        status,
+        startedAt,
+        ...(phase !== undefined ? { phase } : {}),
       };
     }
     default:

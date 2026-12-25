@@ -3,6 +3,8 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import WebSocket, { WebSocketServer } from 'ws';
 import { verifyEd25519Signature, type LocalIdentity } from './identity.ts';
 import {
+  KNOWN_WS_FRAME_TYPES,
+  LOCAL_WS_FEATURES,
   parseLanChallengeRequest,
   parseLanCompleteRequest,
   parseRoomInviteChallengeRequest,
@@ -17,6 +19,7 @@ import {
   canonicalJson,
   formatEndpoint,
   isPeerId,
+  isRecord,
   noopLogger,
   normalizeRemoteIp,
   parseChallengeId,
@@ -53,6 +56,7 @@ interface ActiveConnection {
   readonly peerId: PeerId;
   readonly ws: WebSocket;
   readonly outbound: boolean;
+  readonly features: ReadonlySet<string>;
 }
 
 interface ActiveGuestConnection {
@@ -60,6 +64,11 @@ interface ActiveGuestConnection {
   readonly peerId: PeerId;
   readonly ws: WebSocket;
   readonly outbound: boolean;
+  readonly features: ReadonlySet<string>;
+}
+
+function isUnknownForwardCompatFrame(raw: unknown): boolean {
+  return isRecord(raw) && typeof raw.type === 'string' && !KNOWN_WS_FRAME_TYPES.has(raw.type);
 }
 
 function guestConnKey(roomId: RoomId, peerId: PeerId): string {
@@ -232,6 +241,16 @@ export class PeerTransport {
     return conn !== undefined && conn.ws.readyState === WebSocket.OPEN;
   }
 
+  peerSupportsFeature(peerId: PeerId, feature: string): boolean {
+    const conn = this.connections.get(peerId);
+    return conn !== undefined && conn.ws.readyState === WebSocket.OPEN && conn.features.has(feature);
+  }
+
+  roomGuestSupportsFeature(roomId: RoomId, peerId: PeerId, feature: string): boolean {
+    const conn = this.guestConnections.get(guestConnKey(roomId, peerId));
+    return conn !== undefined && conn.ws.readyState === WebSocket.OPEN && conn.features.has(feature);
+  }
+
   async start(): Promise<void> {
     if (this.httpServer) return;
     const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
@@ -363,6 +382,7 @@ export class PeerTransport {
     let clientNonce = '';
     let challengeId: ChallengeId | null = null;
     let serverNonce = '';
+    const remoteFeatures = new Set<string>();
     const auth: PeerConnectionAuth = { kind: 'room-guest', peerId: hostPeerId, scopedRoomId: roomId };
 
     const cleanup = () => {
@@ -380,6 +400,14 @@ export class PeerTransport {
       }
       const frame = parseWsFrame(parsed);
       if (!frame) {
+        if (authenticated && isUnknownForwardCompatFrame(parsed)) {
+          this.logger.debug('Ignoring unknown WS frame from authenticated host', {
+            roomId,
+            hostPeerId,
+            type: isRecord(parsed) ? parsed.type : undefined,
+          });
+          return;
+        }
         ws.close(WS_CLOSE_UNAUTHORIZED, 'invalid-frame');
         return;
       }
@@ -395,6 +423,7 @@ export class PeerTransport {
             ws.close(WS_CLOSE_UNAUTHORIZED, 'peer-id-mismatch');
             return;
           }
+          for (const f of frame.features ?? []) remoteFeatures.add(f);
           challengeId = frame.challengeId;
           serverNonce = frame.serverNonce;
           clientNonce = randomBytes(24).toString('base64url');
@@ -416,6 +445,7 @@ export class PeerTransport {
             endpoints: this.getLocalEndpoints(),
             scope: 'room-guest',
             scopedRoomId: roomId,
+            features: [...LOCAL_WS_FEATURES],
           };
           ws.send(JSON.stringify(responseFrame));
           return;
@@ -444,10 +474,11 @@ export class PeerTransport {
             ws.close(WS_CLOSE_UNAUTHORIZED, 'bad-server-signature');
             return;
           }
+          for (const f of frame.features ?? []) remoteFeatures.add(f);
           authenticated = true;
           cleanup();
           this.guestReconnectAttempts.delete(key);
-          this.registerGuestConnection(roomId, hostPeerId, ws, true);
+          this.registerGuestConnection(roomId, hostPeerId, ws, true, remoteFeatures);
           return;
         }
 
@@ -509,6 +540,7 @@ export class PeerTransport {
     let clientNonce = '';
     let challengeId: ChallengeId | null = null;
     let serverNonce = '';
+    const remoteFeatures = new Set<string>();
 
     const cleanup = () => {
       this.connectingPeers.delete(peerId);
@@ -525,6 +557,13 @@ export class PeerTransport {
       }
       const frame = parseWsFrame(parsed);
       if (!frame) {
+        if (authenticated && isUnknownForwardCompatFrame(parsed)) {
+          this.logger.debug('Ignoring unknown WS frame from authenticated peer', {
+            peerId,
+            type: isRecord(parsed) ? parsed.type : undefined,
+          });
+          return;
+        }
         ws.close(WS_CLOSE_UNAUTHORIZED, 'invalid-frame');
         return;
       }
@@ -540,6 +579,7 @@ export class PeerTransport {
             ws.close(WS_CLOSE_UNAUTHORIZED, 'peer-id-mismatch');
             return;
           }
+          for (const f of frame.features ?? []) remoteFeatures.add(f);
           challengeId = frame.challengeId;
           serverNonce = frame.serverNonce;
           clientNonce = randomBytes(24).toString('base64url');
@@ -551,6 +591,7 @@ export class PeerTransport {
             clientNonce,
             signature: this.identity.sign(sigPayload),
             endpoints: this.getLocalEndpoints(),
+            features: [...LOCAL_WS_FEATURES],
           };
           ws.send(JSON.stringify(responseFrame));
           return;
@@ -571,10 +612,11 @@ export class PeerTransport {
             ws.close(WS_CLOSE_UNAUTHORIZED, 'bad-server-signature');
             return;
           }
+          for (const f of frame.features ?? []) remoteFeatures.add(f);
           authenticated = true;
           cleanup();
           this.reconnectAttempts.delete(peerId);
-          this.registerAuthenticatedConnection(peerId, ws, true);
+          this.registerAuthenticatedConnection(peerId, ws, true, remoteFeatures);
           return;
         }
 
@@ -705,6 +747,7 @@ export class PeerTransport {
       challengeId,
       serverNonce,
       serverPeerId: this.identity.peerId,
+      features: [...LOCAL_WS_FEATURES],
     };
     ws.send(JSON.stringify(challenge));
 
@@ -718,6 +761,13 @@ export class PeerTransport {
       }
       const frame = parseWsFrame(parsed);
       if (!frame) {
+        if (authenticatedAuth !== null && isUnknownForwardCompatFrame(parsed)) {
+          this.logger.debug('Ignoring unknown WS frame from authenticated client', {
+            peerId: authenticatedAuth.peerId,
+            type: isRecord(parsed) ? parsed.type : undefined,
+          });
+          return;
+        }
         ws.close(WS_CLOSE_UNAUTHORIZED, 'invalid-frame');
         return;
       }
@@ -767,9 +817,10 @@ export class PeerTransport {
             type: 'auth.ok',
             serverPeerId: this.identity.peerId,
             serverSignature: this.identity.sign(serverSigPayload),
+            features: [...LOCAL_WS_FEATURES],
           };
           ws.send(JSON.stringify(okFrame));
-          this.registerGuestConnection(frame.scopedRoomId, frame.clientPeerId, ws, false);
+          this.registerGuestConnection(frame.scopedRoomId, frame.clientPeerId, ws, false, new Set(frame.features ?? []));
           return;
         }
 
@@ -808,10 +859,11 @@ export class PeerTransport {
           type: 'auth.ok',
           serverPeerId: this.identity.peerId,
           serverSignature: this.identity.sign(serverSigPayload),
+          features: [...LOCAL_WS_FEATURES],
         };
         ws.send(JSON.stringify(okFrame));
         this.reconnectAttempts.delete(peer.peerId);
-        this.registerAuthenticatedConnection(peer.peerId, ws, false);
+        this.registerAuthenticatedConnection(peer.peerId, ws, false, new Set(frame.features ?? []));
         return;
       }
 
@@ -823,7 +875,7 @@ export class PeerTransport {
 
       // Hard transport-layer sandbox for inbound room-guest sockets.
       if (authenticatedAuth.kind === 'room-guest') {
-        if (frame.type !== 'room.send' || frame.roomId !== authenticatedAuth.scopedRoomId) {
+        if ((frame.type !== 'room.send' && frame.type !== 'room.agent_status') || frame.roomId !== authenticatedAuth.scopedRoomId) {
           if (frame.type === 'room.send') {
             ws.send(JSON.stringify({
               type: 'room.ack',
@@ -842,12 +894,14 @@ export class PeerTransport {
         );
         const scopedRoom = this.storage.getRoom(authenticatedAuth.scopedRoomId);
         if (!activeGrant || !scopedRoom || scopedRoom.closedAt !== null) {
-          ws.send(JSON.stringify({
-            type: 'room.ack',
-            requestId: frame.requestId,
-            ok: false,
-            error: 'Guest access revoked or room closed',
-          } satisfies WsFrame));
+          if (frame.type === 'room.send') {
+            ws.send(JSON.stringify({
+              type: 'room.ack',
+              requestId: frame.requestId,
+              ok: false,
+              error: 'Guest access revoked or room closed',
+            } satisfies WsFrame));
+          }
           ws.close(WS_CLOSE_UNAUTHORIZED, 'guest-revoked');
           return;
         }
@@ -876,7 +930,12 @@ export class PeerTransport {
     });
   }
 
-  private registerAuthenticatedConnection(peerId: PeerId, ws: WebSocket, outbound: boolean): void {
+  private registerAuthenticatedConnection(
+    peerId: PeerId,
+    ws: WebSocket,
+    outbound: boolean,
+    features: ReadonlySet<string>,
+  ): void {
     const existing = this.connections.get(peerId);
     if (existing && existing.ws !== ws && existing.ws.readyState === WebSocket.OPEN) {
       // Deterministic tie-breaker: keep the socket initiated by the lexicographically smaller peerId.
@@ -887,7 +946,7 @@ export class PeerTransport {
       }
       existing.ws.close(WS_CLOSE_DUPLICATE, 'duplicate-connection');
     }
-    this.connections.set(peerId, { peerId, ws, outbound });
+    this.connections.set(peerId, { peerId, ws, outbound, features });
     this.cancelReconnect(peerId);
     this.storage.touchPeer(peerId, this.now());
     this.handlers.onWsAuthenticated({ kind: 'trusted', peerId });
@@ -901,13 +960,19 @@ export class PeerTransport {
     }
   }
 
-  private registerGuestConnection(roomId: RoomId, peerId: PeerId, ws: WebSocket, outbound: boolean): void {
+  private registerGuestConnection(
+    roomId: RoomId,
+    peerId: PeerId,
+    ws: WebSocket,
+    outbound: boolean,
+    features: ReadonlySet<string>,
+  ): void {
     const key = guestConnKey(roomId, peerId);
     const existing = this.guestConnections.get(key);
     if (existing && existing.ws !== ws && existing.ws.readyState === WebSocket.OPEN) {
       existing.ws.close(WS_CLOSE_DUPLICATE, 'duplicate-guest-connection');
     }
-    this.guestConnections.set(key, { roomId, peerId, ws, outbound });
+    this.guestConnections.set(key, { roomId, peerId, ws, outbound, features });
     this.cancelGuestReconnect(key);
     this.handlers.onWsAuthenticated({ kind: 'room-guest', peerId, scopedRoomId: roomId });
   }

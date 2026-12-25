@@ -1,4 +1,4 @@
-/* TailAgent v0.3.0 — Discord-style 3-column chatroom built natively on dsh --dsw-* tokens. */
+/* TailAgent v0.3.1 — Discord-style 3-column chatroom built natively on dsh --dsw-* tokens. */
 
 .ta-shell {
   container-type: inline-size;
@@ -862,6 +862,66 @@
   position: relative;
   padding: 6px 16px 14px;
   flex: none;
+}
+
+.ta-working-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 4px 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-1);
+  border: 1px solid var(--dsw-alias-border-l2);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.ta-working-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.ta-working-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--dsw-alias-state-business-primary);
+  opacity: 0.35;
+  animation: ta-working-pulse 1.2s ease-in-out infinite;
+}
+
+.ta-working-dot:nth-child(2) {
+  animation-delay: 0.2s;
+}
+
+.ta-working-dot:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+.ta-working-text {
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary);
+}
+
+@keyframes ta-working-pulse {
+  0%, 80%, 100% {
+    opacity: 0.3;
+    transform: scale(0.85);
+  }
+  40% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ta-working-dot {
+    animation: none;
+    opacity: 0.85;
+  }
 }
 
 .ta-mention-menu {

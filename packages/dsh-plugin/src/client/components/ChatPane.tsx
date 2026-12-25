@@ -21,6 +21,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives/client';
 import {
   extractMentionHandles,
+  type AgentStatusEvent,
   type AgentWakeApprovalRecord,
   type GuestAgentPolicy,
   type Room,
@@ -51,6 +52,7 @@ interface ChatPaneProps {
   readonly snapshot: TailAgentStateSnapshot | null;
   readonly room: Room | null;
   readonly messages: readonly RoomMessage[];
+  readonly workingAgents: readonly AgentStatusEvent[];
   readonly loadingMessages: boolean;
   readonly memberDrawerOpen: boolean;
   readonly insertMentionRequest: { readonly handle: string; readonly seq: number } | null;
@@ -92,6 +94,7 @@ export function ChatPane({
   snapshot,
   room,
   messages,
+  workingAgents,
   loadingMessages,
   memberDrawerOpen,
   insertMentionRequest,
@@ -582,12 +585,16 @@ export function ChatPane({
           ) : (
             messages.map((msg, idx) => {
               if (msg.senderKind === 'system') {
-                const isBreaker = msg.content.toLowerCase().includes('circuit breaker');
+                const lower = msg.content.toLowerCase();
+                const isWarnNotice =
+                  lower.includes('circuit breaker') ||
+                  lower.includes('timed out') ||
+                  lower.includes('failed while processing');
                 return (
                   <div key={msg.messageId} className="ta-system-row">
                     <span className="ta-system-line" />
-                    <span className={`ta-system-pill${isBreaker ? ' ta-warn' : ''}`}>
-                      {isBreaker && <IconWarningOutlineRegular size={13} />}
+                    <span className={`ta-system-pill${isWarnNotice ? ' ta-warn' : ''}`}>
+                      {isWarnNotice && <IconWarningOutlineRegular size={13} />}
                       <span>{msg.content}</span>
                     </span>
                     <span className="ta-system-line" />
@@ -675,6 +682,35 @@ export function ChatPane({
       </div>
 
       <div className="ta-composer-wrap">
+        {workingAgents.length > 0 && (
+          <div
+            className="ta-working-bar"
+            data-testid="ta-agent-working-indicator"
+            role="status"
+            aria-live="polite"
+          >
+            <span className="ta-working-dots" aria-hidden="true">
+              <span className="ta-working-dot" />
+              <span className="ta-working-dot" />
+              <span className="ta-working-dot" />
+            </span>
+            <span className="ta-working-text">
+              {workingAgents.length === 1
+                ? (workingAgents[0]!.phase
+                    ? formatTemplate(t('composer.agentWorkingOnePhase'), {
+                        handle: workingAgents[0]!.agentHandle,
+                        phase: workingAgents[0]!.phase,
+                      })
+                    : formatTemplate(t('composer.agentWorkingOne'), {
+                        handle: workingAgents[0]!.agentHandle,
+                      }))
+                : formatTemplate(t('composer.agentWorkingMany'), {
+                    handles: workingAgents.map((a) => `@${a.agentHandle}`).join(', '),
+                  })}
+            </span>
+          </div>
+        )}
+
         {mentionOptions.flat.length > 0 && (
           <div className="ta-mention-menu" role="listbox" data-testid="ta-mention-menu">
             {mentionOptions.agents.length > 0 && (

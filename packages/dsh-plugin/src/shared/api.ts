@@ -1,5 +1,7 @@
 import type {
+  AgentStatusEvent,
   AgentWakeApprovalRecord,
+  AgentWorkingStatus,
   DiscoveredLanInvite,
   DiscoveredPeer,
   DismatchTombstone,
@@ -19,7 +21,9 @@ import type {
 } from '@tailagent/core';
 
 export type {
+  AgentStatusEvent,
   AgentWakeApprovalRecord,
+  AgentWorkingStatus,
   DiscoveredLanInvite,
   DiscoveredPeer,
   DismatchTombstone,

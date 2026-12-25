@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-agent';
 import { HarnessError } from '@deepseek-ai/dsh-error';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import {
@@ -10,6 +11,15 @@ import {
   type PeerId,
   type TailAgentNode,
 } from '@tailagent/core';
+
+export const WAKE_SESSION_PREFIX = 'tailagent-';
+
+export function isTailAgentWakeSessionId(sessionId: string | undefined): boolean {
+  if (typeof sessionId !== 'string' || !sessionId.startsWith(WAKE_SESSION_PREFIX)) {
+    return false;
+  }
+  return isRoomId(sessionId.slice(WAKE_SESSION_PREFIX.length));
+}
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 
@@ -190,7 +200,7 @@ export function registerTailAgentTools(ctx: Context, node: TailAgentNode): () =>
     ctx.tools.register(
       defineTool({
         name: 'tailagent_room_send',
-        description: 'Send a message to a TailAgent room. Messages without @agent mentions wake 0 agents.',
+        description: 'Send a message to a TailAgent room as the human user. Messages without @agent mentions wake 0 agents. Do NOT use this inside a TailAgent room wake session (reply directly in your final assistant message instead).',
         host: 'independent',
         parameters: {
           roomId: { type: 'string', required: true, description: 'Target room ID.' },
@@ -200,8 +210,15 @@ export function registerTailAgentTools(ctx: Context, node: TailAgentNode): () =>
           schema: { type: 'json' },
           render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
         },
-        async execute(args) {
+        async execute(args, exec) {
           try {
+            const callerSessionId = exec?.agent?.id ?? ctx.get('agents')?.currentInitiator()?.id;
+            if (isTailAgentWakeSessionId(callerSessionId)) {
+              throw new TailAgentToolError(
+                'WAKE_SESSION_SEND_FORBIDDEN',
+                'tailagent_room_send is disabled inside TailAgent room wake sessions because it posts as the human user. Reply directly with your final assistant message text — TailAgent automatically posts your final response to the room as your @agent identity.',
+              );
+            }
             if (!isRoomId(args.roomId)) {
               throw new TailAgentToolError('INVALID_ROOM_ID', `Invalid roomId: ${args.roomId}`);
             }

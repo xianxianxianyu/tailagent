@@ -460,7 +460,8 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
     assert.equal(inviteRes.status, 200);
     assert.equal(inviteRes.json.ok, true);
 
-    // 8. Cross-node @agent mention wakes ONLY Node B's in-process dsh agent and replicates reply to Node A.
+    // 8. Cross-node @agent mention wakes ONLY Node B's in-process dsh agent, verifies coding preset tools,
+    // single reply authority (agent identity, NOT human; tailagent_room_send hidden), and ephemeral agent.status SSE.
     await nodeA.rpc('sendMessage', { roomId, content: '@node-b please summarize this room' });
 
     await waitFor(async () => {
@@ -470,8 +471,58 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
       );
     }, 'Node B agent reply replicated to Node A', 10_000);
 
+    const msgsAfterWake = (await nodeA.rpc('roomMessages', { roomId })).json.data;
+    const nodeBReply = msgsAfterWake.find((m) => m.senderKind === 'agent' && m.senderHandle === 'node-b');
+    assert.ok(nodeBReply, 'Expected Node B reply as senderKind=agent');
+    assert.equal(nodeBReply.hop, 1, 'Expected agent reply hop === 1');
+    assert.equal(nodeBReply.senderKind, 'agent');
+
     assert.equal(readJsonLines(mockLogA).length, 0, 'Node A agent must NOT wake when only @node-b is mentioned');
-    assert.equal(readJsonLines(mockLogB).length, 1, 'Node B agent must wake exactly once');
+    const mockBLogs1 = readJsonLines(mockLogB);
+    assert.equal(mockBLogs1.length, 1, 'Node B agent must wake exactly once');
+    const toolsB = mockBLogs1[0].toolNames ?? [];
+    assert.equal(toolsB.includes('tailagent_room_send'), false, `Wake session must hide tailagent_room_send; got: ${toolsB.join(', ')}`);
+    assert.equal(toolsB.includes('tailagent_room_read'), true, `Wake session must keep tailagent_room_read; got: ${toolsB.join(', ')}`);
+    assert.equal(
+      toolsB.includes('bash') || toolsB.includes('pwsh'),
+      true,
+      `Wake session must mount coding preset with shell tool; got: ${toolsB.join(', ')}`,
+    );
+    assert.equal(
+      toolsB.some((n) => n === 'read' || n === 'read_file' || n === 'write_file' || n === 'glob' || n === 'grep'),
+      true,
+      `Wake session must mount coding preset with fs tools; got: ${toolsB.join(', ')}`,
+    );
+
+    await waitFor(
+      () =>
+        sseEvents.some((e) => e.type === 'agent.status' && e.status.agentHandle === 'node-b' && e.status.status === 'working') &&
+        sseEvents.some((e) => e.type === 'agent.status' && e.status.agentHandle === 'node-b' && e.status.status === 'idle'),
+      'Node A SSE received ephemeral agent.status working & idle for node-b',
+      5000,
+    );
+
+    // 8a. Verify Node B's persisted session projection cache records agentPreset: 'standard' (NOT null).
+    const projCachePath = join(homeB, 'storages', 'session_projcache', 'sessions', `tailagent-${roomId}.json`);
+    if (existsSync(projCachePath)) {
+      const projRaw = readFileSync(projCachePath, 'utf8');
+      assert.match(projRaw, /"agentPreset":\{"ver":\d+,"seq":\d+,"val":"standard"\}/, 'Session projcache must record agentPreset=standard');
+    }
+
+    // 8b. Self-@mention in agent reply must NOT re-wake Node B and must record mentions: [].
+    await nodeA.rpc('sendMessage', { roomId, content: '@node-b self-mention-test' });
+    await waitFor(async () => {
+      const msgsA = await nodeA.rpc('roomMessages', { roomId });
+      return msgsA.json.data.some(
+        (m) => m.senderKind === 'agent' && m.senderHandle === 'node-b' && m.content.includes('self mention check'),
+      );
+    }, 'Node B self-mention-test reply replicated to Node A', 10_000);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(readJsonLines(mockLogB).length, 2, 'Self-@node-b in agent reply must NOT trigger another turn');
+    const selfMentionReply = (await nodeA.rpc('roomMessages', { roomId })).json.data.find(
+      (m) => m.senderKind === 'agent' && m.senderHandle === 'node-b' && m.content.includes('self mention check'),
+    );
+    assert.deepEqual(selfMentionReply.mentions, [], 'Self-@mention must be suppressed from mentions');
 
     // 9. Single-sided Dismatch severs connection & removes Node B from Node A's room.
     const dmRes = await nodeA.rpc('dismatch', { peerId: peerIdB, reason: 'e2e-sever' });

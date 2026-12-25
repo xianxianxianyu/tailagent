@@ -104,6 +104,9 @@ export const en = {
   'composer.guardReset': 'Sending resets circuit breaker',
   'composer.mentionAgents': 'Agents',
   'composer.mentionHumans': 'Humans',
+  'composer.agentWorkingOne': '@{handle} is working…',
+  'composer.agentWorkingOnePhase': '@{handle} is working ({phase})…',
+  'composer.agentWorkingMany': '{handles} are working…',
 
   'drawer.title': 'Members',
   'drawer.humans': 'Humans',
@@ -335,6 +338,9 @@ export const zh: Record<TailAgentLocaleKey, string> = {
   'composer.guardReset': '发送将重置熔断状态',
   'composer.mentionAgents': 'Agents',
   'composer.mentionHumans': '人类成员',
+  'composer.agentWorkingOne': '@{handle} 正在处理…',
+  'composer.agentWorkingOnePhase': '@{handle} 正在处理（{phase}）…',
+  'composer.agentWorkingMany': '{handles} 正在处理…',
 
   'drawer.title': '成员',
   'drawer.humans': '人类',

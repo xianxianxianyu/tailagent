@@ -13,5 +13,7 @@
         defaultMaxHops: !!js "process.env.TAILAGENT_MAX_HOPS ? Number(process.env.TAILAGENT_MAX_HOPS) : 6"
         pairingCodeTtlMs: 60000
         uiPath: !!js "process.env.TAILAGENT_UI_PATH || '/tailagent'"
-        wakeTimeoutMs: 120000
+        agentPreset: !!js "process.env.TAILAGENT_AGENT_PRESET || 'standard'"
+        wakeIdleTimeoutMs: !!js "process.env.TAILAGENT_WAKE_IDLE_TIMEOUT_MS ? Number(process.env.TAILAGENT_WAKE_IDLE_TIMEOUT_MS) : 90000"
+        wakeTimeoutMs: !!js "process.env.TAILAGENT_WAKE_TIMEOUT_MS ? Number(process.env.TAILAGENT_WAKE_TIMEOUT_MS) : 300000"
         tailscaleBin: !!js "process.env.TAILAGENT_TAILSCALE_BIN || undefined"

@@ -4,7 +4,7 @@ set -euo pipefail
 PROFILE="web"
 SOURCE=""
 REPO="xianxianxianyu/tailagent"
-VERSION="v0.3.0"
+VERSION="v0.3.1"
 
 usage() {
   cat <<'EOF'
