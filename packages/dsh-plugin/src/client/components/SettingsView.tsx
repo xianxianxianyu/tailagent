@@ -244,7 +244,7 @@ export function SettingsView({
           </div>
           <div className="ta-card-footer-row">
             <span className="ta-mono-muted">
-              {snapshot ? `${snapshot.self.peerId} · :${snapshot.self.peerPort} · v${snapshot.self.pluginVersion ?? '0.6.0'}` : ''}
+              {snapshot ? `${snapshot.self.peerId} · :${snapshot.self.peerPort} · v${snapshot.self.pluginVersion ?? '0.8.0'}` : ''}
             </span>
             <Button
               variant="primary"

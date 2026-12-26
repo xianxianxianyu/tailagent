@@ -38,6 +38,8 @@ import { rpcCall, runEventStream, type ConnectionStatus } from './transport.ts';
 
 const LAST_READ_STORAGE_KEY = 'tailagent:lastReadSeq:v1';
 const MEMBER_DRAWER_STORAGE_KEY = 'tailagent:memberDrawerOpen:v1';
+const SIDEBAR_COLLAPSED_STORAGE_KEY = 'tailagent:sidebarCollapsed:v1';
+const PLAYBOOK_USAGE_STORAGE_KEY = 'tailagent:playbookUsage:v1';
 
 export interface ToastNotice {
   readonly id: number;
@@ -55,7 +57,6 @@ export interface PendingKnockClientState {
 }
 
 export type TailAgentMainView = 'rooms' | 'fleet' | 'settings';
-export type TailAgentRightTab = 'tasks' | 'playbooks';
 
 export interface TailAgentClientState {
   readonly snapshot: TailAgentStateSnapshot | null;
@@ -63,13 +64,13 @@ export interface TailAgentClientState {
   readonly error: string | null;
   readonly connectionStatus: ConnectionStatus;
   readonly activeView: TailAgentMainView;
-  readonly rightDrawerTab: TailAgentRightTab;
   readonly rightDrawerExpanded: boolean;
   readonly selectedRoomId: string | null;
   readonly selectedTaskIdByRoom: Readonly<Record<string, string | null>>;
   readonly taskDetailById: Readonly<Record<string, TaskDetail>>;
   readonly playbooks: PlaybookListResult | null;
   readonly playbookDetailByName: Readonly<Record<string, PlaybookDetail>>;
+  readonly playbookUsage: Readonly<Record<string, number>>;
   readonly fleet: FleetSnapshot | null;
   readonly messagesByRoom: Readonly<Record<string, readonly RoomMessage[]>>;
   readonly agentStatusesByRoom: Readonly<Record<string, readonly AgentStatusEvent[]>>;
@@ -78,6 +79,7 @@ export interface TailAgentClientState {
   readonly unreadByRoom: Readonly<Record<string, number>>;
   readonly isPanelActive: boolean;
   readonly memberDrawerOpen: boolean;
+  readonly sidebarCollapsed: boolean;
   readonly pendingKnockClient: PendingKnockClientState | null;
   readonly toast: ToastNotice | null;
 }
@@ -117,6 +119,17 @@ function readMemberDrawerPreference(): boolean {
     // Ignore storage errors.
   }
   return true;
+}
+
+function readSidebarCollapsedPreference(): boolean {
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY);
+    if (raw === '1') return true;
+    if (raw === '0') return false;
+  } catch {
+    // Ignore storage errors.
+  }
+  return false;
 }
 
 function computeUnread(
@@ -227,13 +240,13 @@ export class TailAgentClientStore {
     error: null,
     connectionStatus: 'connecting',
     activeView: 'rooms',
-    rightDrawerTab: 'tasks',
     rightDrawerExpanded: false,
     selectedRoomId: null,
     selectedTaskIdByRoom: {},
     taskDetailById: {},
     playbooks: null,
     playbookDetailByName: {},
+    playbookUsage: readJsonRecord(PLAYBOOK_USAGE_STORAGE_KEY),
     fleet: null,
     messagesByRoom: {},
     agentStatusesByRoom: {},
@@ -242,6 +255,7 @@ export class TailAgentClientStore {
     unreadByRoom: {},
     isPanelActive: false,
     memberDrawerOpen: readMemberDrawerPreference(),
+    sidebarCollapsed: readSidebarCollapsedPreference(),
     pendingKnockClient: null,
     toast: null,
   });
@@ -349,6 +363,21 @@ export class TailAgentClientStore {
     this.patch({ memberDrawerOpen: next });
   };
 
+  toggleSidebarCollapsed = (): void => {
+    const next = !this.state.getSnapshot().sidebarCollapsed;
+    writeStorage(SIDEBAR_COLLAPSED_STORAGE_KEY, next ? '1' : '0');
+    this.patch({ sidebarCollapsed: next });
+  };
+
+  recordPlaybookUsage = (name: string): void => {
+    const clean = name.trim().toLowerCase();
+    if (!clean) return;
+    const prev = this.state.getSnapshot().playbookUsage;
+    const next = { ...prev, [clean]: (prev[clean] ?? 0) + 1 };
+    writeStorage(PLAYBOOK_USAGE_STORAGE_KEY, JSON.stringify(next));
+    this.patch({ playbookUsage: next });
+  };
+
   setActiveView = (activeView: TailAgentMainView): void => {
     this.patch({ activeView });
     if (activeView === 'fleet') {
@@ -358,22 +387,12 @@ export class TailAgentClientStore {
     }
   };
 
-  setRightDrawerTab = (rightDrawerTab: TailAgentRightTab): void => {
+  openRightDrawer = (): void => {
     writeStorage(MEMBER_DRAWER_STORAGE_KEY, '1');
-    this.patch({ rightDrawerTab, memberDrawerOpen: true });
+    this.patch({ memberDrawerOpen: true });
     if (!this.state.getSnapshot().playbooks) {
       void this.loadPlaybooks().catch(() => {});
     }
-  };
-
-  openRightDrawerTab = (tab: TailAgentRightTab): void => {
-    const prev = this.state.getSnapshot();
-    if (prev.memberDrawerOpen && prev.rightDrawerTab === tab) {
-      writeStorage(MEMBER_DRAWER_STORAGE_KEY, '0');
-      this.patch({ memberDrawerOpen: false });
-      return;
-    }
-    this.setRightDrawerTab(tab);
   };
 
   toggleRightDrawerExpanded = (): void => {
@@ -749,11 +768,6 @@ export class TailAgentClientStore {
           ...existingList.filter((t) => t.taskId !== event.task.taskId),
         ].sort((a, b) => b.updatedAt - a.updatedAt);
 
-        const nextSelectedByRoom = { ...prev.selectedTaskIdByRoom };
-        if (!nextSelectedByRoom[event.roomId]) {
-          nextSelectedByRoom[event.roomId] = event.task.taskId;
-        }
-
         const nextDetailById = { ...prev.taskDetailById };
         const cached = nextDetailById[event.task.taskId];
         if (cached) {
@@ -775,7 +789,6 @@ export class TailAgentClientStore {
               [event.roomId]: nextList,
             },
           },
-          selectedTaskIdByRoom: nextSelectedByRoom,
           taskDetailById: nextDetailById,
         });
         if (prev.activeView === 'fleet') {
@@ -1221,8 +1234,10 @@ export class TailAgentClientStore {
     readonly workspaceId?: string | null;
     readonly mode?: TaskMode;
     readonly changeNote?: string | null;
+    readonly selectOnCreate?: boolean;
   }): Promise<TaskDetail> => {
-    const detail = await rpcCall('taskCreate', input, this.abort.signal);
+    const { selectOnCreate = true, ...rpcInput } = input;
+    const detail = await rpcCall('taskCreate', rpcInput, this.abort.signal);
     const prev = this.state.getSnapshot();
     const snap = prev.snapshot;
     const roomTasks = snap?.tasksByRoom[input.roomId] ?? [];
@@ -1238,7 +1253,10 @@ export class TailAgentClientStore {
             },
           }
         : {}),
-      selectedTaskIdByRoom: { ...prev.selectedTaskIdByRoom, [input.roomId]: detail.task.taskId },
+      selectedTaskIdByRoom: {
+        ...prev.selectedTaskIdByRoom,
+        [input.roomId]: selectOnCreate ? detail.task.taskId : null,
+      },
       taskDetailById: { ...prev.taskDetailById, [detail.task.taskId]: detail },
     });
     return detail;

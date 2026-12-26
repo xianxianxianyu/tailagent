@@ -180,6 +180,7 @@ function rowToTask(row: unknown): TaskRecord {
   const rawVerifier = asNullableString(row.verifier_peer_id);
   const rawVerifierHs = asNullableString(row.verifier_hand_session_id);
   const rawReviewVerdict = asNullableString(row.review_verdict);
+  const updatedAt = asNumber(row.updated_at);
   return {
     taskId: parseTaskId(row.task_id),
     roomId: parseRoomId(row.room_id),
@@ -218,8 +219,10 @@ function rowToTask(row: unknown): TaskRecord {
     summary: asNullableString(row.summary),
     errorMessage: asNullableString(row.error_message),
     planSteps: parseTaskPlanStepsJson(row.plan_steps_json),
+    statusSummary: asNullableString(row.status_summary),
+    lastActivityAt: asNullableNumber(row.last_activity_at) ?? updatedAt,
     createdAt: asNumber(row.created_at),
-    updatedAt: asNumber(row.updated_at),
+    updatedAt,
   };
 }
 
@@ -359,6 +362,8 @@ export interface CreateTaskDraftInput {
   readonly briefMarkdown?: string | null;
   readonly changeNote?: string | null;
   readonly planSteps?: readonly TaskPlanStep[];
+  readonly statusSummary?: string | null;
+  readonly lastActivityAt?: number;
   readonly nowMs: number;
 }
 
@@ -678,8 +683,8 @@ export class WorkspaceTaskStore {
             owner_peer_id, target_peer_id, remote_task_id,
             playbook_name, mode, title, status, current_rev, confirmed_rev,
             workspace_id, write_lock_held, author_hand_session_id, author_external_conv_id,
-            head_sha, patch_id, base_branch, plan_steps_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            head_sha, patch_id, base_branch, plan_steps_json, status_summary, last_activity_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           taskId,
           input.roomId,
@@ -702,6 +707,8 @@ export class WorkspaceTaskStore {
           input.patchId ?? null,
           input.baseBranch ?? null,
           JSON.stringify(planSteps),
+          input.statusSummary ?? null,
+          input.lastActivityAt ?? input.nowMs,
           input.nowMs,
           input.nowMs,
         );
@@ -808,7 +815,7 @@ export class WorkspaceTaskStore {
           UPDATE tasks
           SET title = ?, playbook_name = ?, mode = ?, workspace_id = ?,
               depends_on_task_id = ?, base_branch = ?,
-              status = ?, current_rev = ?, confirmed_rev = ?, plan_steps_json = ?, updated_at = ?
+              status = ?, current_rev = ?, confirmed_rev = ?, plan_steps_json = ?, last_activity_at = ?, updated_at = ?
           WHERE task_id = ?
         `).run(
           nextTitle,
@@ -821,6 +828,7 @@ export class WorkspaceTaskStore {
           nextRev,
           nextConfirmedRev,
           JSON.stringify(nextPlanSteps),
+          input.nowMs,
           input.nowMs,
           existing.taskId,
         );
@@ -882,9 +890,9 @@ export class WorkspaceTaskStore {
       }
       this.db.prepare(`
         UPDATE tasks
-        SET status = 'queued', confirmed_rev = ?, error_message = NULL, updated_at = ?
+        SET status = 'queued', confirmed_rev = ?, error_message = NULL, status_summary = NULL, last_activity_at = ?, updated_at = ?
         WHERE task_id = ?
-      `).run(existing.currentRev, input.nowMs, existing.taskId);
+      `).run(existing.currentRev, input.nowMs, input.nowMs, existing.taskId);
       return this.getTask(existing.taskId)!;
     });
   }
@@ -897,9 +905,9 @@ export class WorkspaceTaskStore {
       }
       this.db.prepare(`
         UPDATE tasks
-        SET status = 'cancelled', write_lock_held = 0, updated_at = ?
+        SET status = 'cancelled', write_lock_held = 0, last_activity_at = ?, updated_at = ?
         WHERE task_id = ?
-      `).run(updatedAt, taskId);
+      `).run(updatedAt, updatedAt, taskId);
       return this.getTask(taskId)!;
     });
   }
@@ -1046,6 +1054,8 @@ export class WorkspaceTaskStore {
       readonly summary?: string | null;
       readonly errorMessage?: string | null;
       readonly planSteps?: readonly TaskPlanStep[];
+      readonly statusSummary?: string | null;
+      readonly lastActivityAt?: number;
       readonly updatedAt: number;
     },
   ): TaskRecord {
@@ -1088,6 +1098,8 @@ export class WorkspaceTaskStore {
       const nextSummary = patch.summary !== undefined ? patch.summary : existing.summary;
       const nextError = patch.errorMessage !== undefined ? patch.errorMessage : existing.errorMessage;
       const nextPlanStepsJson = JSON.stringify(patch.planSteps !== undefined ? patch.planSteps : existing.planSteps);
+      const nextStatusSummary = patch.statusSummary !== undefined ? patch.statusSummary : existing.statusSummary;
+      const nextLastActivityAt = patch.lastActivityAt !== undefined ? patch.lastActivityAt : patch.updatedAt;
       try {
         this.db.prepare(`
           UPDATE tasks
@@ -1098,7 +1110,7 @@ export class WorkspaceTaskStore {
               verdict = ?, review_verdict = ?, blind_review_verified = ?,
               verifier_peer_id = ?, verifier_hand_session_id = ?, verifier_external_conv_id = ?,
               needs_reverify = ?, merge_commit_sha = ?, merge_conflict_files_json = ?, merge_retry_count = ?,
-              summary = ?, error_message = ?, plan_steps_json = ?, updated_at = ?
+              summary = ?, error_message = ?, plan_steps_json = ?, status_summary = ?, last_activity_at = ?, updated_at = ?
           WHERE task_id = ?
         `).run(
           nextStatus,
@@ -1127,6 +1139,8 @@ export class WorkspaceTaskStore {
           nextSummary,
           nextError,
           nextPlanStepsJson,
+          nextStatusSummary,
+          nextLastActivityAt,
           patch.updatedAt,
           taskId,
         );
@@ -1151,6 +1165,7 @@ export class WorkspaceTaskStore {
     readonly title?: string;
     readonly evidence?: string | null;
     readonly durationMs?: number | null;
+    readonly statusSummary?: string | null;
     readonly nowMs: number;
   }): TaskRecord {
     return this.withTransaction(() => {
@@ -1196,8 +1211,13 @@ export class WorkspaceTaskStore {
             }
           : step,
       );
-      this.db.prepare('UPDATE tasks SET plan_steps_json = ?, updated_at = ? WHERE task_id = ?')
-        .run(JSON.stringify(nextSteps), input.nowMs, input.taskId);
+      if (input.statusSummary !== undefined) {
+        this.db.prepare('UPDATE tasks SET plan_steps_json = ?, status_summary = ?, last_activity_at = ?, updated_at = ? WHERE task_id = ?')
+          .run(JSON.stringify(nextSteps), input.statusSummary, input.nowMs, input.nowMs, input.taskId);
+      } else {
+        this.db.prepare('UPDATE tasks SET plan_steps_json = ?, last_activity_at = ?, updated_at = ? WHERE task_id = ?')
+          .run(JSON.stringify(nextSteps), input.nowMs, input.nowMs, input.taskId);
+      }
       return this.getTask(input.taskId)!;
     });
   }
@@ -1207,6 +1227,7 @@ export class WorkspaceTaskStore {
     readonly title: string;
     readonly status?: TaskPlanStepStatus;
     readonly evidence?: string;
+    readonly statusSummary?: string | null;
     readonly addedDynamically: boolean;
     readonly nowMs: number;
   }): TaskRecord {
@@ -1231,8 +1252,13 @@ export class WorkspaceTaskStore {
         updatedAt: input.nowMs,
       };
       const nextSteps = [...existing.planSteps, newStep];
-      this.db.prepare('UPDATE tasks SET plan_steps_json = ?, updated_at = ? WHERE task_id = ?')
-        .run(JSON.stringify(nextSteps), input.nowMs, input.taskId);
+      if (input.statusSummary !== undefined) {
+        this.db.prepare('UPDATE tasks SET plan_steps_json = ?, status_summary = ?, last_activity_at = ?, updated_at = ? WHERE task_id = ?')
+          .run(JSON.stringify(nextSteps), input.statusSummary, input.nowMs, input.nowMs, input.taskId);
+      } else {
+        this.db.prepare('UPDATE tasks SET plan_steps_json = ?, last_activity_at = ?, updated_at = ? WHERE task_id = ?')
+          .run(JSON.stringify(nextSteps), input.nowMs, input.nowMs, input.taskId);
+      }
       return this.getTask(input.taskId)!;
     });
   }

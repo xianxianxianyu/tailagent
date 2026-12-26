@@ -9,9 +9,11 @@ import type {
   NodeAgentSettings,
   TaskPlanStepStatus,
 } from '../../shared/api.ts';
+import type { ParsedMermaidGraph, ParsedMermaidNode } from '../../shared/playbook-mermaid.ts';
+import { buildSlashDraftSpec, type SlashPlaybookEntry } from '../../shared/slash-catalog.ts';
 import type { TailAgentClientState, TailAgentClientStore } from '../store.ts';
 import type { TailAgentLocaleKey } from '../locales.ts';
-import { formatTemplate, resolveActiveRoom } from '../utils.ts';
+import { formatTemplate, isRoomGuestOnSelf, resolveActiveRoom } from '../utils.ts';
 import { ChatPane } from './ChatPane.tsx';
 import { FleetView } from './FleetView.tsx';
 import {
@@ -86,14 +88,9 @@ export function TailAgentApp({
   });
   const [dismatchTarget, setDismatchTarget] = useState<{ peerId: string; name: string } | null>(null);
   const [mentionReq, setMentionReq] = useState<{ handle: string; seq: number } | null>(null);
-  const [insertTextReq, setInsertTextReq] = useState<{ text: string; seq: number } | null>(null);
 
   const requestMention = useCallback((handle: string) => {
     setMentionReq((prev) => ({ handle, seq: (prev?.seq ?? 0) + 1 }));
-  }, []);
-
-  const requestInsertText = useCallback((text: string) => {
-    setInsertTextReq((prev) => ({ text, seq: (prev?.seq ?? 0) + 1 }));
   }, []);
 
   const handleQuickGenerateCode = useCallback(async () => {
@@ -268,6 +265,7 @@ export function TailAgentApp({
     readonly playbookName: string;
     readonly specMarkdown: string;
     readonly workspaceId?: string | null;
+    readonly selectOnCreate?: boolean;
   }) => {
     try {
       const detail = await store.createTask(input);
@@ -278,6 +276,37 @@ export function TailAgentApp({
       throw err;
     }
   }, [store, t]);
+
+  const handleDraftTaskFromSlash = useCallback(async (input: {
+    readonly playbook: SlashPlaybookEntry;
+    readonly attachedSkills: readonly string[];
+    readonly focusedNode: ParsedMermaidNode | null;
+    readonly graph: ParsedMermaidGraph | null;
+    readonly goalText: string;
+  }) => {
+    if (!activeRoom) return;
+    const defaultWs = roomWorkspaces.find((b) => b.isDefault) ?? roomWorkspaces[0];
+    const uiLocale: 'zh' | 'en' = t('pb.badgeReadOnly') === 'main 只读' ? 'zh' : 'en';
+    const draft = buildSlashDraftSpec({
+      playbook: input.playbook,
+      detail: state.playbookDetailByName[input.playbook.slug] ?? null,
+      attachedSkills: input.attachedSkills,
+      focusedNode: input.focusedNode,
+      graph: input.graph,
+      goalText: input.goalText,
+      locale: uiLocale,
+    });
+    await handleCreateTask({
+      roomId: activeRoom.roomId,
+      title: draft.title,
+      playbookName: input.playbook.slug,
+      specMarkdown: draft.specMarkdown,
+      workspaceId: defaultWs?.workspaceId ?? null,
+      selectOnCreate: false,
+    });
+    store.selectTask(activeRoom.roomId, null);
+    store.openRightDrawer();
+  }, [activeRoom, roomWorkspaces, state.playbookDetailByName, handleCreateTask, store, t]);
 
   const handleReviseTask = useCallback(async (input: {
     readonly taskId: string;
@@ -573,6 +602,7 @@ export function TailAgentApp({
   }, [store, t]);
 
   const showDrawer = Boolean(state.activeView === 'rooms' && activeRoom && state.memberDrawerOpen);
+  const isGuestInActiveRoom = Boolean(activeRoom && isRoomGuestOnSelf(activeRoom, state.snapshot));
 
   return (
     <div className="ta-app-root" data-testid="tailagent-shell">
@@ -588,7 +618,7 @@ export function TailAgentApp({
 
       {state.activeView === 'rooms' && (
         <div
-          className={`ta-shell${showDrawer ? '' : ' ta-no-drawer'}${showDrawer && state.rightDrawerExpanded ? ' ta-drawer-expanded' : ''}`}
+          className={`ta-shell${showDrawer ? '' : ' ta-no-drawer'}${showDrawer && state.rightDrawerExpanded ? ' ta-drawer-expanded' : ''}${state.sidebarCollapsed ? ' ta-sidebar-collapsed' : ''}`}
         >
           <div
             className={`ta-backdrop${mobileSidebarOpen ? ' ta-left-open' : ''}${showDrawer ? ' ta-right-open' : ''}`}
@@ -624,13 +654,20 @@ export function TailAgentApp({
             workingAgents={activeRoom ? (state.agentStatusesByRoom[activeRoom.roomId] ?? []) : []}
             loadingMessages={state.loadingMessages}
             memberDrawerOpen={showDrawer}
-            rightDrawerTab={state.rightDrawerTab}
+            sidebarCollapsed={state.sidebarCollapsed}
             taskCount={roomTasks.length}
+            playbooks={state.playbooks}
+            playbookDetailByName={state.playbookDetailByName}
+            playbookUsage={state.playbookUsage}
+            isGuest={isGuestInActiveRoom}
             insertMentionRequest={mentionReq}
-            insertTextRequest={insertTextReq}
             t={t}
+            onLoadPlaybookDetail={(name) => store.loadPlaybookDetail(name)}
+            onRecordPlaybookUsage={store.recordPlaybookUsage}
+            onDraftTaskFromSlash={handleDraftTaskFromSlash}
             onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
-            onOpenDrawerTab={store.openRightDrawerTab}
+            onToggleSidebar={store.toggleSidebarCollapsed}
+            onToggleDrawer={store.toggleMemberDrawer}
             onOpenCreateRoom={() => setCreateRoomOpen(true)}
             onOpenInvite={(tab = 'tailnet') => setInviteModal({ open: true, tab })}
             onOpenCloseRoom={() => setCloseRoomOpen(true)}
@@ -653,7 +690,6 @@ export function TailAgentApp({
             <RightDrawer
               open={showDrawer}
               expanded={state.rightDrawerExpanded}
-              tab={state.rightDrawerTab}
               room={activeRoom}
               snapshot={state.snapshot}
               roomWorkspaces={roomWorkspaces}
@@ -663,14 +699,11 @@ export function TailAgentApp({
               selectedTaskId={selectedTaskId}
               taskDetailById={state.taskDetailById}
               playbooks={state.playbooks}
-              playbookDetailByName={state.playbookDetailByName}
               t={t}
-              onSelectTab={store.setRightDrawerTab}
               onToggleExpand={store.toggleRightDrawerExpanded}
               onClose={store.toggleMemberDrawer}
               onSelectTask={(taskId) => store.selectTask(activeRoom.roomId, taskId)}
               onLoadTaskDetail={store.loadTaskDetail}
-              onLoadPlaybookDetail={(name) => store.loadPlaybookDetail(name)}
               onCreateTask={handleCreateTask}
               onReviseTask={handleReviseTask}
               onRequestMouthIterate={handleRequestMouthIterate}
@@ -679,9 +712,9 @@ export function TailAgentApp({
               onStopTask={handleStopTask}
               onUpdatePlanStep={handleUpdatePlanStep}
               onAddPlanStep={handleAddPlanStep}
-              onInsertIntoChat={requestInsertText}
-              onNotify={(text, tone = 'info') => store.showToast(text, tone)}
               onTriggerBlindReview={handleTriggerBlindReview}
+              onDecideToolApproval={handleDecideToolApproval}
+              onExecuteTaskMerge={handleExecuteTaskMerge}
             />
           )}
         </div>
@@ -700,7 +733,7 @@ export function TailAgentApp({
           onJumpToTask={(roomId, taskId) => {
             store.selectRoom(roomId);
             store.selectTask(roomId, taskId);
-            store.setRightDrawerTab('tasks');
+            store.openRightDrawer();
             store.setActiveView('rooms');
           }}
           onStopTask={handleStopTask}

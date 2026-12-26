@@ -20,6 +20,10 @@
   - **Cross-Machine `task.dispatch` & Heterogeneous Blind Review (`shipping`)**: Verified same-account owner peers dispatch confirmed tasks or `fresh-blind` read-only reviews over Peer WS using logical targeting (`projectSlug`, `branch`, `baseRef` — never host absolute paths). Strictly rejects `room-guest` and non-same-account peers (`403`). Control Shell hard-enforces distinct `handSessionId` and `externalConvId` (`blindReviewVerified: true`) before recording verdicts (`approved | changes_requested | blocked`) on the parent task.
   - **Live `Fleet` Dashboard & Room Topbar Mini Pulse**: Real-time `fleet.telemetry` gossip over authenticated same-account Peer WS (strictly hidden from `room-guest` and LAN peers) renders per-machine cards, expandable Project → Workspace → Hand Session trees, running task queues, and a clickable Topbar Mini Pulse pill (`2 running · 1 GC ready` / `Idle`).
   - **Scheduled Project GC (`worktree-cleanup`) & Stacked Merge Coordinator (`git patch-id`)**: Periodic read-only GC scans (`TAILAGENT_GC_INTERVAL_MS`, default 6h, `0` disables) classify `git worktree list --porcelain` into `safe_to_remove` / `needs_review` / `active_protected`, never auto-delete, and re-verify `merged && clean && !activeSession && !activeWriteLease` right before owner-confirmed `git worktree remove` + `prune` (preserving branch refs). DAG-aware stacked merge validates bottom-up topological order, preserves blind-review verdicts across clean rebases when `git patch-id` matches (or marks `needs_reverify` on drift), and cleanly aborts conflicts leaving `main` spotless.
+- **In-flight Task Board, Clean Composer & `/` Dual-Pane Slash Canvas Palette (`v0.8.0`)**:
+  - **Pure right-side In-flight multi-card Task Board**: Dedicated task board drawer with no tab clutter — pins **`Needs you`** (`approval`, `blocked`, `ready_to_merge`, `draft`) at the top, stacks active **`In flight`** cards with live progress bars and builder self-updates (`[TAILAGENT_STATUS]` / `[TAILAGENT_PLAN_STEP]` markers with automatic tool-call heartbeat fallbacks), highlights stale working cards (`no word for a while`) without killing agents, and collapses **`Completed`** at the bottom.
+  - **De-cluttered composer & flexible room chrome**: Removes the bottom `0 token` status bar and uninvited auto-floating workflow pills; keeps the collapsible left Room rail toggle and the Room header **Members** popover intact.
+  - **Spacious `/` Dual-Pane Slash Canvas Palette (100% offline-capable)**: Typing `/` (at start or after whitespace) or clicking the subtle `/` trigger opens a floating dual-pane overlay (`~820px` wide) with zero network/CLI dependency (bundles all **26 fixed 6-stage Playbooks** with Mermaid flowcharts & mounted `/skill` SVG pills, **37 fixed 4-verb-slot Skills** + quiet system entry & Playbook-linked groups, and **10 Close-Calls disambiguation groups**, merged with live `PlaybookRegistry` playbooks). Supports `Tab` switching, `↑`/`↓` + `Enter` insertion (preserving pre-slash text), passive pre-slash + active post-slash **in-place Match highlighting** (never scrambling fixed spatial coordinates), subroutine jump breadcrumbs, Skill Memory Anchor cards with Close-Calls & reverse Playbook backlinks, and a 1-line command preview with direct task drafting.
 
 ## Architecture
 
@@ -62,12 +66,12 @@ packages/dsh-plugin (dsh-tailagent)   # Dual-face dsh Cordis bundle wrapper (pub
 
 ## Install
 
-No compiler, `node-gyp`, or macOS binaries are required. `dsh-tailagent-0.6.0.tgz` contains both the Node Host bundle (`lib/index.js`) and the browser Client bundle (`lib/client.js`) with zero native dependencies.
+No compiler, `node-gyp`, or macOS binaries are required. `dsh-tailagent-0.8.0.tgz` contains both the Node Host bundle (`lib/index.js`) and the browser Client bundle (`lib/client.js`) with zero native dependencies.
 
 ### `dsh web` profile (Ubuntu Linux & macOS)
 
 ```sh
-dsh plugin --profile web add https://github.com/xianxianxianyu/tailagent/releases/download/v0.6.0/dsh-tailagent-0.6.0.tgz
+dsh plugin --profile web add https://github.com/xianxianxianyu/tailagent/releases/download/v0.8.0/dsh-tailagent-0.8.0.tgz
 ```
 
 Or using the helper script:
@@ -90,7 +94,7 @@ The `dsh` CLI intentionally reserves the `desktop` profile for the Electron app 
 2. Go to **Plugins** in the left sidebar → **Add plugin**.
 3. Paste the release tarball URL (or a local `.tgz` path):
    ```text
-   https://github.com/xianxianxianyu/tailagent/releases/download/v0.6.0/dsh-tailagent-0.6.0.tgz
+   https://github.com/xianxianxianyu/tailagent/releases/download/v0.8.0/dsh-tailagent-0.8.0.tgz
    ```
 4. Enable **TailAgent** — it appears immediately in the left sidebar next to Plugins and Tasks.
 
@@ -101,7 +105,7 @@ git clone https://github.com/xianxianxianyu/tailagent.git
 cd tailagent
 pnpm install
 pnpm run pack:plugin
-dsh plugin --profile web add ./dist/dsh-tailagent-0.6.0.tgz
+dsh plugin --profile web add ./dist/dsh-tailagent-0.8.0.tgz
 ```
 
 ## Open the In-App Chatroom
@@ -115,9 +119,9 @@ dsh web
 There is **no separate browser tab or `/tailagent` URL required**. (Opening `/tailagent` directly cleanly redirects back to the main `dsh` App.)
 
 The 3-column Discord-style layout adapts automatically to narrower panes:
-- **Left Sidebar**: Self identity (click or use the edit icon to rename your display name & `@agentHandle` locally), live SSE & Tailnet status, Rooms (`# room-name`, unread badges, owner star, `+ Create Room`), Peers & Pairing (Tailnet 1-click Match, LAN 6-digit code generator with live countdown, Join with Code, Pending Approvals, and Tombstone/Dismatch status).
-- **Center Chat Stream & Composer**: Compact author-grouped messages (account-scoped Human identity across all of a user's Tailnet machines with subtle `via <device>` tags when multi-device), `HUMAN` / `AGENT` pills, `0 tokens` H2H indicator, `hop X/Y` badges, centered system notices, native `dsh` Markdown & Shiki code-block rendering, live `@` mention autocomplete dropdown, and a pre-send guardrail bar (`0 tokens · humans only` vs `Will wake @handle (delta only)`).
-- **Right Member Drawer (collapsible)**: Grouped **Humans** (deduplicated 1 per Tailnet account; ACL `tagged-devices` add no Human) and **Agents** (1 per machine) with online/offline presence dots, device count pill, quick `@mention`, and `Dismatch`.
+- **Left Sidebar (collapsible)**: Self identity (click or use the edit icon to rename your display name & `@agentHandle` locally), live SSE & Tailnet status, Rooms (`# room-name`, unread badges, owner star, `+ Create Room`), bound Workspaces, and Peers & Pairing (Tailnet 1-click Match, LAN 6-digit code generator with live countdown, Join with Code, Pending Approvals, and Tombstone/Dismatch status).
+- **Center Chat Stream, Clean Composer & `/` Slash Canvas Palette**: Compact author-grouped messages (account-scoped Human identity across all of a user's Tailnet machines with subtle `via <device>` tags when multi-device), `HUMAN` / `AGENT` pills, `0 tokens` H2H indicator, `hop X/Y` badges, centered system notices, native `dsh` Markdown & Shiki code-block rendering, live `@` mention autocomplete, a clean clutter-free composer (no bottom `0 token` bar or uninvited popups), a Room header **Members** popover (grouped Humans/Agents with presence, `@mention`, and `Dismatch`), and the `/` Dual-Pane Slash Canvas Palette.
+- **Right In-flight Task Board (pure task drawer)**: Dedicated multi-card Task Board with `Needs you` pinned on top, stacked active `In flight` cards (live status summaries, `3px` progress bar, Plan steps, stale heartbeat badge), collapsed `Completed` section, and click-card drill-down (Plan, Spec, Edit, Diff, Stop, Blind Review, Merge).
 
 ## Configuration
 
@@ -183,7 +187,7 @@ When `ctx.tools` is available, TailAgent registers 8 tools:
 
 ## Two-Node Verification (`mac-mini` ↔ `moyu`)
 
-1. Install `dsh-tailagent-0.6.0.tgz` on both `mac-mini` (macOS Desktop or Web) and `moyu` (Ubuntu Linux `dsh web` / Desktop).
+1. Install `dsh-tailagent-0.8.0.tgz` on both `mac-mini` (macOS Desktop or Web) and `moyu` (Ubuntu Linux `dsh web` / Desktop).
 2. Ensure TCP port `7420` (or your configured `TAILAGENT_PORT`) is reachable over Tailnet or LAN (`sudo ufw allow in on tailscale0 to any port 7420 proto tcp` if `ufw` is active on Ubuntu).
 3. Start `dsh` on both machines with distinct handles, e.g.:
    - Mac mini: `TAILAGENT_AGENT_HANDLE=mac-mini dsh web` (or launch Desktop)

@@ -632,6 +632,7 @@ export class WorkspaceManager {
     readonly title?: string;
     readonly evidence?: string | null;
     readonly durationMs?: number | null;
+    readonly statusSummary?: string | null;
     readonly actorPeerId?: PeerId;
   }): TaskRecord {
     const existing = this.storage.assets.getTask(input.taskId);
@@ -649,6 +650,7 @@ export class WorkspaceManager {
       ...(input.title !== undefined ? { title: input.title } : {}),
       ...(input.evidence !== undefined ? { evidence: input.evidence } : {}),
       ...(input.durationMs !== undefined ? { durationMs: input.durationMs } : {}),
+      ...(input.statusSummary !== undefined ? { statusSummary: input.statusSummary } : {}),
       nowMs: this.now(),
     });
     this.callbacks.onTaskUpdated?.(updated.roomId, updated);
@@ -660,6 +662,7 @@ export class WorkspaceManager {
     readonly title: string;
     readonly status?: TaskPlanStepStatus;
     readonly evidence?: string;
+    readonly statusSummary?: string | null;
     readonly addedDynamically?: boolean;
     readonly actorPeerId?: PeerId;
   }): TaskRecord {
@@ -676,6 +679,7 @@ export class WorkspaceManager {
       title: input.title,
       ...(input.status !== undefined ? { status: input.status } : {}),
       ...(input.evidence !== undefined ? { evidence: input.evidence } : {}),
+      ...(input.statusSummary !== undefined ? { statusSummary: input.statusSummary } : {}),
       addedDynamically: input.addedDynamically ?? true,
       nowMs: this.now(),
     });

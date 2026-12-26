@@ -78,6 +78,24 @@ export function createCordisDshHandExecutor(agentCtx: Context): DshHandExecutor 
       activeHandles.set(request.handSessionId, handle);
       let replyText = '';
       let aborted = false;
+      let toolStepIdx = 0;
+      const activeToolNames = new Map<string, string>();
+      const summarizeToolArgs = (rawArgs: unknown): string | undefined => {
+        if (typeof rawArgs === 'string') {
+          const clean = rawArgs.replace(/\s+/g, ' ').trim();
+          return clean ? (clean.length > 110 ? `${clean.slice(0, 109)}…` : clean) : undefined;
+        }
+        if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+          const rec = rawArgs as Record<string, unknown>;
+          for (const key of ['command', 'CommandLine', 'path', 'Path', 'file_path', 'query']) {
+            if (typeof rec[key] === 'string' && rec[key].trim()) {
+              const clean = rec[key].replace(/\s+/g, ' ').trim();
+              return clean.length > 110 ? `${clean.slice(0, 109)}…` : clean;
+            }
+          }
+        }
+        return undefined;
+      };
       const onAbort = () => {
         aborted = true;
         try {
@@ -122,6 +140,47 @@ export function createCordisDshHandExecutor(agentCtx: Context): DshHandExecutor 
                 : null;
             if (expectedTurn !== null && eventTurn !== null && eventTurn !== expectedTurn) return;
 
+            if (event.type === 'step/start') {
+              request.onEvent({ kind: 'thinking' });
+              return;
+            }
+            if (event.type === 'tool/call') {
+              toolStepIdx += 1;
+              const toolName = typeof event.data.name === 'string' ? event.data.name.trim() || 'tool' : 'tool';
+              const callId = typeof event.data.callId === 'string' ? event.data.callId : undefined;
+              if (callId) activeToolNames.set(callId, toolName);
+              const detail = summarizeToolArgs(event.data.arguments);
+              request.onEvent({
+                kind: 'tool_call',
+                stepIndex: toolStepIdx,
+                toolName,
+                ...(detail !== undefined ? { detail } : {}),
+              });
+              return;
+            }
+            if (event.type === 'tool/result') {
+              const rawToolCallId = event.data.message && typeof event.data.message === 'object' && 'toolCallId' in event.data.message
+                ? event.data.message.toolCallId
+                : undefined;
+              const toolCallId = typeof rawToolCallId === 'string' ? rawToolCallId : undefined;
+              const toolName = (toolCallId ? activeToolNames.get(toolCallId) : undefined) ?? 'tool';
+              if (toolCallId) activeToolNames.delete(toolCallId);
+              const rawIsError = event.data.message && typeof event.data.message === 'object' && 'isError' in event.data.message
+                ? event.data.message.isError
+                : false;
+              const isErr = Boolean(rawIsError) || Boolean(event.data.error);
+              const errMsg = event.data.error
+                ? (event.data.error instanceof Error ? event.data.error.message : String(event.data.error))
+                : undefined;
+              request.onEvent({
+                kind: 'tool_result',
+                stepIndex: Math.max(1, toolStepIdx),
+                toolName,
+                ok: !isErr,
+                ...(errMsg ? { errorMessage: errMsg } : {}),
+              });
+              return;
+            }
             if (event.type === 'assistant/message') {
               const txt = extractText(event.data.message.content).trim();
               if (txt) {

@@ -1334,6 +1334,7 @@ export class TailAgentNode {
     readonly title?: string;
     readonly evidence?: string | null;
     readonly durationMs?: number | null;
+    readonly statusSummary?: string | null;
     readonly actorPeerId?: PeerId;
   }): TaskRecord {
     return this.workspaceManager.updateTaskPlanStep(input);
@@ -1344,6 +1345,7 @@ export class TailAgentNode {
     readonly title: string;
     readonly status?: TaskPlanStepStatus;
     readonly evidence?: string;
+    readonly statusSummary?: string | null;
     readonly addedDynamically?: boolean;
     readonly actorPeerId?: PeerId;
   }): TaskRecord {

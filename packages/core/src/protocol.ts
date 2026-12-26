@@ -1,3 +1,4 @@
+import { sanitizeTaskPlanSteps } from './plan-progress.ts';
 import {
   containsAbsoluteFsPath,
   isAgentToolApprovalDecision,
@@ -53,6 +54,7 @@ import {
   type StealthHelloInvitePreview,
   type TaskId,
   type TaskMode,
+  type TaskPlanStep,
   type TaskReviewVerdict,
   type TaskStatus,
   type WorkspaceKind,
@@ -847,6 +849,9 @@ export type WsFrame =
       readonly phase?: string;
       readonly trace?: AgentExecutionTrace;
       readonly summary?: string;
+      readonly statusSummary?: string;
+      readonly planSteps?: readonly TaskPlanStep[];
+      readonly lastActivityAt?: number;
       readonly error?: string;
       readonly headSha?: string;
       readonly patchId?: string;
@@ -1525,6 +1530,17 @@ export function parseWsFrame(raw: unknown): WsFrame | undefined {
         if (!trace) return undefined;
       }
       const summary = raw.summary !== undefined ? readString(raw, 'summary') : undefined;
+      const statusSummary = raw.statusSummary !== undefined ? readString(raw, 'statusSummary') : undefined;
+      let planSteps: TaskPlanStep[] | undefined;
+      if (raw.planSteps !== undefined) {
+        if (!Array.isArray(raw.planSteps)) return undefined;
+        planSteps = sanitizeTaskPlanSteps(raw.planSteps);
+      }
+      let lastActivityAt: number | undefined;
+      if (raw.lastActivityAt !== undefined) {
+        if (typeof raw.lastActivityAt !== 'number' || !Number.isFinite(raw.lastActivityAt)) return undefined;
+        lastActivityAt = Math.round(raw.lastActivityAt);
+      }
       const error = raw.error !== undefined ? readString(raw, 'error') : undefined;
       const headSha = raw.headSha !== undefined ? readString(raw, 'headSha') : undefined;
       const patchId = raw.patchId !== undefined ? readString(raw, 'patchId') : undefined;
@@ -1547,6 +1563,9 @@ export function parseWsFrame(raw: unknown): WsFrame | undefined {
         ...(phase !== undefined ? { phase } : {}),
         ...(trace !== undefined ? { trace } : {}),
         ...(summary !== undefined ? { summary } : {}),
+        ...(statusSummary !== undefined ? { statusSummary } : {}),
+        ...(planSteps !== undefined ? { planSteps } : {}),
+        ...(lastActivityAt !== undefined ? { lastActivityAt } : {}),
         ...(error !== undefined ? { error } : {}),
         ...(headSha !== undefined ? { headSha } : {}),
         ...(patchId !== undefined ? { patchId } : {}),

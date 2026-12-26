@@ -30,6 +30,15 @@ export interface ParsedMermaidGraph {
   readonly subgraphs: readonly ParsedMermaidSubgraph[];
 }
 
+export interface LayoutSkillPill {
+  readonly skillId: string;
+  readonly label: string;
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+}
+
 export interface LayoutMermaidNode extends ParsedMermaidNode {
   readonly x: number;
   readonly y: number;
@@ -41,6 +50,8 @@ export interface LayoutMermaidNode extends ParsedMermaidNode {
   readonly fontSize: number;
   readonly lineHeight: number;
   readonly targetPlaybookSlug?: string;
+  readonly textCenterY?: number;
+  readonly mountedPills?: readonly LayoutSkillPill[];
 }
 
 export interface LayoutEdgeLabel {
@@ -375,6 +386,7 @@ export function wrapMermaidText(text: string, maxPixelWidth: number, fontSize: n
       }
     }
 
+    const paraLines: string[] = [];
     let start = 0;
     while (start < s.length) {
       while (start < s.length && s[start] === ' ') start += 1;
@@ -395,15 +407,26 @@ export function wrapMermaidText(text: string, maxPixelWidth: number, fontSize: n
       if (end < s.length && lastBreak > start + 1) {
         const cand = s.slice(start, lastBreak).trim();
         if (cand) {
-          out.push(cand);
+          paraLines.push(cand);
           start = lastBreak;
           continue;
         }
       }
       const slice = s.slice(start, end).trim();
-      if (slice) out.push(slice);
+      if (slice) paraLines.push(slice);
       start = end;
     }
+    // Avoid ugly 1-character CJK orphan tails (e.g. "多方案并行竞选并盲评融" / "合").
+    if (paraLines.length >= 2) {
+      const last = paraLines[paraLines.length - 1]!;
+      const prev = paraLines[paraLines.length - 2]!;
+      if (last.length === 1 && prev.length >= 4 && !/[a-zA-Z0-9]/.test(last)) {
+        const shifted = prev.slice(-2);
+        paraLines[paraLines.length - 2] = prev.slice(0, -2).trimEnd();
+        paraLines[paraLines.length - 1] = `${shifted}${last}`;
+      }
+    }
+    out.push(...paraLines.filter(Boolean));
   }
 
   return out.length > 0 ? out : [text.trim() || 'step'];
@@ -441,6 +464,13 @@ export function roundedDiamondPath(cx: number, cy: number, w: number, h: number,
   );
 }
 
+interface SizedPill {
+  readonly skillId: string;
+  readonly label: string;
+  readonly w: number;
+  readonly h: number;
+}
+
 interface SizedNode {
   readonly node: ParsedMermaidNode;
   readonly w: number;
@@ -449,12 +479,60 @@ interface SizedNode {
   readonly fontSize: number;
   readonly lineHeight: number;
   readonly targetPlaybookSlug?: string;
+  readonly pillRows?: readonly (readonly SizedPill[])[];
+  readonly pillBlockHeight?: number;
+  readonly textTopPad?: number;
+  readonly textHeight?: number;
+}
+
+function packSkillPillRows(skills: readonly string[], maxRowWidth: number): {
+  readonly rows: readonly (readonly SizedPill[])[];
+  readonly maxUsedWidth: number;
+  readonly blockHeight: number;
+} {
+  const pillH = 19;
+  const gapX = 5;
+  const gapY = 4;
+  const seen = new Set<string>();
+  const pills: SizedPill[] = [];
+  for (const rawId of skills) {
+    const skillId = rawId.replace(/^\/+/, '').trim();
+    if (!skillId || seen.has(skillId)) continue;
+    seen.add(skillId);
+    const label = `/${skillId}`;
+    // Reserve space for the checked prefix ("✓ ") so toggling attached state never clips.
+    const w = Math.max(46, estimateMermaidTextWidth(`✓ ${label}`, 10) + 14);
+    pills.push({ skillId, label, w, h: pillH });
+  }
+  const rows: SizedPill[][] = [];
+  let currentRow: SizedPill[] = [];
+  let currentW = 0;
+  let maxUsedWidth = 0;
+  for (const pill of pills) {
+    const nextW = currentRow.length === 0 ? pill.w : currentW + gapX + pill.w;
+    if (currentRow.length > 0 && nextW > maxRowWidth) {
+      rows.push(currentRow);
+      maxUsedWidth = Math.max(maxUsedWidth, currentW);
+      currentRow = [pill];
+      currentW = pill.w;
+    } else {
+      currentRow.push(pill);
+      currentW = nextW;
+    }
+  }
+  if (currentRow.length > 0) {
+    rows.push(currentRow);
+    maxUsedWidth = Math.max(maxUsedWidth, currentW);
+  }
+  const blockHeight = rows.length > 0 ? rows.length * pillH + (rows.length - 1) * gapY : 0;
+  return { rows, maxUsedWidth, blockHeight };
 }
 
 function sizeNode(
   node: ParsedMermaidNode,
   multiInRank: boolean,
   availableSlugs?: readonly string[],
+  nodeSkills?: Readonly<Record<string, readonly string[]>>,
 ): SizedNode {
   if (node.kind === 'decision') {
     const fontSize = 11.5;
@@ -477,15 +555,42 @@ function sizeNode(
   const isSub = node.kind === 'subroutine';
   const fontSize = 12;
   const lineHeight = 17;
-  const maxTextW = isSub ? (multiInRank ? 148 : 210) : (multiInRank ? 140 : 216);
+  const maxTextW = isSub ? (multiInRank ? 156 : 210) : (multiInRank ? 162 : 216);
   const lines = wrapMermaidText(node.label, maxTextW, fontSize);
   const widestLine = lines.reduce((m, l) => Math.max(m, estimateMermaidTextWidth(l, fontSize)), 0);
   const padX = isSub ? 32 : 20;
   const padY = 12;
   const minW = isSub ? 176 : 128;
-  const w = Math.max(minW, Math.min(isSub ? 286 : 264, widestLine + padX * 2));
-  const h = Math.max(44, lines.length * lineHeight + padY * 2);
+  const textHeight = lines.length * lineHeight;
+  let w = Math.max(minW, Math.min(isSub ? 286 : 264, widestLine + padX * 2));
+  let h = Math.max(44, textHeight + padY * 2);
   const targetPlaybookSlug = isSub ? (resolveSubroutinePlaybookSlug(node.label, availableSlugs) ?? undefined) : undefined;
+
+  const mounted = nodeSkills?.[node.id];
+  if (mounted && mounted.length > 0) {
+    const packed = packSkillPillRows(mounted, 248);
+    if (packed.rows.length > 0) {
+      w = Math.max(w, Math.min(316, packed.maxUsedWidth + (isSub ? 32 : 20)));
+      const topPad = 10;
+      const textToPillsGap = 7;
+      const bottomPad = 9;
+      h = Math.max(h, topPad + textHeight + textToPillsGap + packed.blockHeight + bottomPad);
+      return {
+        node,
+        w,
+        h,
+        lines,
+        fontSize,
+        lineHeight,
+        ...(targetPlaybookSlug ? { targetPlaybookSlug } : {}),
+        pillRows: packed.rows,
+        pillBlockHeight: packed.blockHeight,
+        textTopPad: topPad,
+        textHeight,
+      };
+    }
+  }
+
   return {
     node,
     w,
@@ -561,7 +666,10 @@ function measureEdgeLabel(label: string): LayoutEdgeLabel {
 
 export function layoutMermaidFlowchart(
   graph: ParsedMermaidGraph,
-  options?: { readonly availableSlugs?: readonly string[] },
+  options?: {
+    readonly availableSlugs?: readonly string[];
+    readonly nodeSkills?: Readonly<Record<string, readonly string[]>>;
+  },
 ): LayoutMermaidGraph {
   if (graph.nodes.length === 0) {
     return {
@@ -598,7 +706,7 @@ export function layoutMermaidFlowchart(
   for (const group of rankGroups) {
     const multi = group.length > 1;
     for (const node of group) {
-      sizedById.set(node.id, sizeNode(node, multi, options?.availableSlugs));
+      sizedById.set(node.id, sizeNode(node, multi, options?.availableSlugs, options?.nodeSkills));
     }
   }
 
@@ -777,18 +885,52 @@ export function layoutMermaidFlowchart(
   for (const n of graph.nodes) {
     const sized = sizedById.get(n.id)!;
     const p = posMap.get(n.id)!;
+    const nx = +(p.x + shiftX).toFixed(1);
+    const ny = +(p.y + shiftY).toFixed(1);
+    const ncx = +(p.cx + shiftX).toFixed(1);
+    const ncy = +(p.cy + shiftY).toFixed(1);
+
+    let mountedPills: LayoutSkillPill[] | undefined;
+    let textCenterY: number | undefined;
+    if (sized.pillRows && sized.pillRows.length > 0 && sized.textTopPad !== undefined && sized.textHeight !== undefined) {
+      textCenterY = +(ny + sized.textTopPad + sized.textHeight / 2).toFixed(1);
+      const pillGapX = 5;
+      const pillGapY = 4;
+      const pillsStartY = ny + sized.textTopPad + sized.textHeight + 7;
+      mountedPills = [];
+      let rowY = pillsStartY;
+      for (const row of sized.pillRows) {
+        const rowW = row.reduce((sum, pill, idx) => sum + pill.w + (idx > 0 ? pillGapX : 0), 0);
+        let px = ncx - rowW / 2;
+        for (const pill of row) {
+          mountedPills.push({
+            skillId: pill.skillId,
+            label: pill.label,
+            x: +px.toFixed(1),
+            y: +rowY.toFixed(1),
+            w: pill.w,
+            h: pill.h,
+          });
+          px += pill.w + pillGapX;
+        }
+        rowY += (row[0]?.h ?? 19) + pillGapY;
+      }
+    }
+
     const laid: LayoutMermaidNode = {
       ...n,
-      x: +(p.x + shiftX).toFixed(1),
-      y: +(p.y + shiftY).toFixed(1),
+      x: nx,
+      y: ny,
       w: sized.w,
       h: sized.h,
-      cx: +(p.cx + shiftX).toFixed(1),
-      cy: +(p.cy + shiftY).toFixed(1),
+      cx: ncx,
+      cy: ncy,
       lines: sized.lines,
       fontSize: sized.fontSize,
       lineHeight: sized.lineHeight,
       ...(sized.targetPlaybookSlug ? { targetPlaybookSlug: sized.targetPlaybookSlug } : {}),
+      ...(textCenterY !== undefined ? { textCenterY } : {}),
+      ...(mountedPills ? { mountedPills } : {}),
     };
     nodes.push(laid);
     finalPosMap.set(n.id, laid);

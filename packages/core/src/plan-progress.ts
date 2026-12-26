@@ -9,6 +9,7 @@ import {
 const MAX_PLAN_STEPS = 80;
 const MAX_STEP_TITLE_CHARS = 240;
 const MAX_STEP_EVIDENCE_CHARS = 400;
+const MAX_STATUS_SUMMARY_CHARS = 240;
 
 const PLAN_HEADING_PATTERN = /^(?:plan|execution plan|checklist|steps|执行计划|计划|任务计划|检查清单)(?:\s*[:：(\uff08].*)?$/i;
 const CHECKLIST_ITEM_PATTERN = /^\s*(?:[-*+]|\d+[.)])\s+\[([ xX~-])\]\s+(.+?)\s*$/;
@@ -20,6 +21,7 @@ export type PlanMarkerDirective =
       readonly kind: 'step';
       readonly id: string;
       readonly status: TaskPlanStepStatus;
+      readonly summary?: string;
       readonly evidence?: string;
       readonly durationMs?: number;
     }
@@ -27,7 +29,12 @@ export type PlanMarkerDirective =
       readonly kind: 'add';
       readonly title: string;
       readonly status?: TaskPlanStepStatus;
+      readonly summary?: string;
       readonly evidence?: string;
+    }
+  | {
+      readonly kind: 'status';
+      readonly summary: string;
     };
 
 function clipText(raw: string, maxLen: number): string {
@@ -304,8 +311,8 @@ function parseMarkerAttributes(rawAttrs: string): Record<string, string> {
   return attrs;
 }
 
-const PLAN_MARKER_PATTERN = /\[(TAILAGENT_PLAN_STEP|TAILAGENT_PLAN_ADD)\s+([^\]]+)\]/g;
-const STANDALONE_PLAN_MARKER_LINE = /^\s*\[(?:TAILAGENT_PLAN_STEP|TAILAGENT_PLAN_ADD)\s+[^\]]+\]\s*$/;
+const PLAN_MARKER_PATTERN = /\[(TAILAGENT_PLAN_STEP|TAILAGENT_PLAN_ADD|TAILAGENT_STATUS)\s+([^\]]+)\]/g;
+const STANDALONE_PLAN_MARKER_LINE = /^\s*\[(?:TAILAGENT_PLAN_STEP|TAILAGENT_PLAN_ADD|TAILAGENT_STATUS)\s+[^\]]+\]\s*$/;
 
 export function parsePlanMarkersFromLine(line: string): PlanMarkerDirective[] {
   const out: PlanMarkerDirective[] = [];
@@ -319,6 +326,7 @@ export function parsePlanMarkersFromLine(line: string): PlanMarkerDirective[] {
       const id = (attrs.id ?? '').trim();
       const rawStatus = (attrs.status ?? '').trim().toLowerCase();
       if (!id || !isTaskPlanStepStatus(rawStatus)) continue;
+      const summary = attrs.summary?.trim() ? clipText(attrs.summary, MAX_STATUS_SUMMARY_CHARS) : undefined;
       const evidence = attrs.evidence?.trim() ? clipText(attrs.evidence, MAX_STEP_EVIDENCE_CHARS) : undefined;
       const rawDur = attrs.durationms ?? attrs.duration_ms;
       const parsedDur = rawDur !== undefined ? Number(rawDur) : Number.NaN;
@@ -327,6 +335,7 @@ export function parsePlanMarkersFromLine(line: string): PlanMarkerDirective[] {
         kind: 'step',
         id,
         status: rawStatus,
+        ...(summary !== undefined ? { summary } : {}),
         ...(evidence !== undefined ? { evidence } : {}),
         ...(durationMs !== undefined ? { durationMs } : {}),
       });
@@ -335,12 +344,21 @@ export function parsePlanMarkersFromLine(line: string): PlanMarkerDirective[] {
       if (!title) continue;
       const rawStatus = (attrs.status ?? '').trim().toLowerCase();
       const status = isTaskPlanStepStatus(rawStatus) ? rawStatus : undefined;
+      const summary = attrs.summary?.trim() ? clipText(attrs.summary, MAX_STATUS_SUMMARY_CHARS) : undefined;
       const evidence = attrs.evidence?.trim() ? clipText(attrs.evidence, MAX_STEP_EVIDENCE_CHARS) : undefined;
       out.push({
         kind: 'add',
         title,
         ...(status !== undefined ? { status } : {}),
+        ...(summary !== undefined ? { summary } : {}),
         ...(evidence !== undefined ? { evidence } : {}),
+      });
+    } else if (kind === 'TAILAGENT_STATUS') {
+      const summary = attrs.summary?.trim() ? clipText(attrs.summary, MAX_STATUS_SUMMARY_CHARS) : '';
+      if (!summary) continue;
+      out.push({
+        kind: 'status',
+        summary,
       });
     }
   }
@@ -367,16 +385,32 @@ export function applyPlanMarkerDirectives(
   existingSteps: readonly TaskPlanStep[],
   directives: readonly PlanMarkerDirective[],
   nowMs: number,
-): { readonly steps: TaskPlanStep[]; readonly changed: boolean } {
+): {
+  readonly steps: TaskPlanStep[];
+  readonly changed: boolean;
+  readonly statusSummary?: string;
+  readonly summaryChanged: boolean;
+} {
   if (directives.length === 0) {
-    return { steps: [...existingSteps], changed: false };
+    return { steps: [...existingSteps], changed: false, summaryChanged: false };
   }
   const steps = existingSteps.map((s) => ({ ...s }));
   const usedIds = new Set(steps.map((s) => s.id));
   let changed = false;
+  let statusSummary: string | undefined;
+  let summaryChanged = false;
 
   for (const directive of directives) {
+    if (directive.kind === 'status') {
+      statusSummary = directive.summary;
+      summaryChanged = true;
+      continue;
+    }
     if (directive.kind === 'step') {
+      if (directive.summary !== undefined) {
+        statusSummary = directive.summary;
+        summaryChanged = true;
+      }
       let idx = steps.findIndex((s) => s.id === directive.id);
       if (idx === -1 && /^\d+$/.test(directive.id)) {
         const numeric = Number(directive.id);
@@ -414,6 +448,10 @@ export function applyPlanMarkerDirectives(
       };
       changed = true;
     } else if (directive.kind === 'add') {
+      if (directive.summary !== undefined) {
+        statusSummary = directive.summary;
+        summaryChanged = true;
+      }
       if (steps.length >= MAX_PLAN_STEPS) continue;
       const norm = normalizePlanStepTitle(directive.title);
       if (!norm) continue;
@@ -450,7 +488,12 @@ export function applyPlanMarkerDirectives(
     }
   }
 
-  return { steps, changed };
+  return {
+    steps,
+    changed,
+    ...(statusSummary !== undefined ? { statusSummary } : {}),
+    summaryChanged,
+  };
 }
 
 export function mergeBrainRefinedPlanSteps(
@@ -509,9 +552,10 @@ export function mergeBrainRefinedPlanSteps(
 
 export function buildHandPlanInstructions(steps: readonly TaskPlanStep[]): string {
   const lines: string[] = [
-    '## Plan Progress Reporting (Optional Live Markers)',
-    'Emit single-line markers when starting, completing, blocking, skipping, or discovering extra plan items:',
-    '- Update: `[TAILAGENT_PLAN_STEP id=<id> status=<in_progress|done|blocked|skipped> evidence="concise proof"]`',
+    '## Plan Progress Reporting (Live Self-Update Markers)',
+    'Emit single-line markers directly into stdout when starting, completing, blocking, skipping, updating your 1-line status headline, or discovering extra plan items:',
+    '- Status headline: `[TAILAGENT_STATUS summary="concise 1-line progress headline"]`',
+    '- Update step: `[TAILAGENT_PLAN_STEP id=<id> status=<in_progress|done|blocked|skipped> summary="concise 1-line headline" evidence="concise proof"]`',
     '- Add new discovered step: `[TAILAGENT_PLAN_ADD title="concise step title" status=in_progress evidence="why added"]`',
   ];
   if (steps.length > 0) {

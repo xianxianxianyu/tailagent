@@ -563,6 +563,12 @@ async function dispatchRpc(node: TailAgentNode, action: TailAgentRpcAction, payl
           : typeof input.durationMs === 'number' && Number.isFinite(input.durationMs)
             ? input.durationMs
             : undefined;
+      const statusSummary =
+        input.statusSummary === null
+          ? null
+          : typeof input.statusSummary === 'string'
+            ? input.statusSummary
+            : undefined;
       return node.updateTaskPlanStep({
         taskId: input.taskId,
         stepId: input.stepId.trim(),
@@ -570,6 +576,7 @@ async function dispatchRpc(node: TailAgentNode, action: TailAgentRpcAction, payl
         ...(typeof input.title === 'string' ? { title: input.title } : {}),
         ...(evidence !== undefined ? { evidence } : {}),
         ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(statusSummary !== undefined ? { statusSummary } : {}),
       });
     }
 
@@ -589,6 +596,9 @@ async function dispatchRpc(node: TailAgentNode, action: TailAgentRpcAction, payl
         title: input.title,
         ...(input.status !== undefined ? { status: input.status } : {}),
         ...(typeof input.evidence === 'string' ? { evidence: input.evidence } : {}),
+        ...(input.statusSummary === null || typeof input.statusSummary === 'string'
+          ? { statusSummary: input.statusSummary }
+          : {}),
         ...(typeof input.addedDynamically === 'boolean' ? { addedDynamically: input.addedDynamically } : {}),
       });
     }

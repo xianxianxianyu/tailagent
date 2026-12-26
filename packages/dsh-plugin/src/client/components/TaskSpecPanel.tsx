@@ -2,9 +2,12 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   Button,
   IconCheckCircleFillRegular,
+  IconCheckOutlineRegular,
   IconChevronDownOutlineRegular,
+  IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular,
   IconClockOutlineRegular,
+  IconCloseOutlineRegular,
   IconEditOutlineRegular,
   IconPlayOutlineRegular,
   IconPlusOutlineRegular,
@@ -19,6 +22,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives/client';
 import type {
   AgentStatusEvent,
+  AgentToolApprovalDecision,
   HandSessionRecord,
   PlaybookListResult,
   Room,
@@ -31,6 +35,13 @@ import type {
   TaskStatus,
 } from '../../shared/api.ts';
 import { computeTaskPlanProgress, parsePlanStepsFromMarkdown } from '../../shared/plan-progress.ts';
+import {
+  bucketTasksForBoard,
+  formatCompactRelativeAge,
+  formatTaskFreshness,
+  isTaskActivelyWorking,
+  type TaskBoardEntry,
+} from '../../shared/task-board.ts';
 import type { TailAgentLocaleKey } from '../locales.ts';
 import { TailAgentClientError } from '../transport.ts';
 import { computeSimpleLineDiff, formatDurationMMSS, formatTemplate } from '../utils.ts';
@@ -84,6 +95,13 @@ interface TaskSpecPanelProps {
     readonly addedDynamically?: boolean;
   }) => Promise<TaskRecord>;
   readonly onTriggerBlindReview?: (parentTaskId: string, targetPeerId?: string) => Promise<void>;
+  readonly onDecideToolApproval?: (
+    roomId: string,
+    agentMemberId: string,
+    approvalId: string,
+    decision: AgentToolApprovalDecision,
+  ) => Promise<void>;
+  readonly onExecuteTaskMerge?: (taskId: string) => Promise<void>;
 }
 
 interface ConflictBannerState {
@@ -113,6 +131,73 @@ function taskStatusMeta(
     return { label: t('task.statusDone'), tone: 'success' };
   }
   return { label: t('task.statusCancelled'), tone: 'danger' };
+}
+
+function cardStatusDescriptor(
+  entry: TaskBoardEntry,
+  t: (key: TailAgentLocaleKey) => string,
+): { readonly label: string; readonly toneClass: string } {
+  if (entry.needsYouReason === 'approval') {
+    return { label: t('task.cardStatusNeedsYou'), toneClass: 'ta-status-amber' };
+  }
+  if (entry.needsYouReason === 'blocked') {
+    return { label: t('task.cardStatusBlocked'), toneClass: 'ta-status-amber' };
+  }
+  if (entry.needsYouReason === 'ready_to_merge') {
+    return { label: t('task.cardStatusReady'), toneClass: 'ta-status-green' };
+  }
+  if (entry.needsYouReason === 'draft') {
+    return { label: t('task.cardStatusDraft'), toneClass: 'ta-status-muted' };
+  }
+  const status = entry.task.status;
+  if (isTaskActivelyWorking(status)) {
+    return { label: t('task.cardStatusWorking'), toneClass: 'ta-status-blue' };
+  }
+  if (status === 'queued') {
+    return { label: t('task.cardStatusQueued'), toneClass: 'ta-status-blue' };
+  }
+  if (status === 'completed' || status === 'merged') {
+    return { label: t('task.cardStatusDone'), toneClass: 'ta-status-green' };
+  }
+  if (status === 'failed') {
+    return { label: t('task.cardStatusFailed'), toneClass: 'ta-status-red' };
+  }
+  if (status === 'stopped') {
+    return { label: t('task.cardStatusStopped'), toneClass: 'ta-status-amber' };
+  }
+  return { label: t('task.cardStatusCancelled'), toneClass: 'ta-status-muted' };
+}
+
+function cardLiveHeadline(
+  entry: TaskBoardEntry,
+  t: (key: TailAgentLocaleKey, vars?: Readonly<Record<string, string | number>>) => string,
+): string {
+  const { task, needsYouReason, pendingApproval } = entry;
+  if (needsYouReason === 'approval' && pendingApproval) {
+    const toolLabel = pendingApproval.command
+      ? `${pendingApproval.toolName}: ${pendingApproval.command}`
+      : pendingApproval.toolName;
+    return formatTemplate(t('task.approvalWaitingHeadline'), { tool: toolLabel });
+  }
+  if (task.statusSummary && task.statusSummary.trim()) {
+    return task.statusSummary.trim();
+  }
+  if (needsYouReason === 'ready_to_merge') {
+    return t('task.readyToMergeHeadline');
+  }
+  if (needsYouReason === 'draft') {
+    return formatTemplate(t('task.draftHeadline'), { rev: task.currentRev });
+  }
+  if (task.status === 'queued') {
+    return t('task.queuedHeadline');
+  }
+  if (task.summary && task.summary.trim()) {
+    return task.summary.trim();
+  }
+  if (task.errorMessage && task.errorMessage.trim()) {
+    return task.errorMessage.trim();
+  }
+  return '';
 }
 
 function formatStepDuration(durationMs: number): string {
@@ -172,6 +257,48 @@ function PlanStatusIcon({ status }: { readonly status: TaskPlanStepStatus }) {
   return <span className="ta-plan-icon ta-plan-icon-pending" aria-hidden="true" />;
 }
 
+function CardStepGlyph({ status }: { readonly status: TaskPlanStepStatus }) {
+  if (status === 'done') {
+    return (
+      <span className="ta-card-step-glyph ta-card-step-glyph-done" aria-hidden="true">
+        <IconCheckOutlineRegular size={12} />
+      </span>
+    );
+  }
+  if (status === 'in_progress') {
+    return <span className="ta-card-step-dot-active" aria-hidden="true" />;
+  }
+  if (status === 'blocked') {
+    return (
+      <span className="ta-card-step-glyph ta-card-step-glyph-blocked" aria-hidden="true">
+        <IconWarningOutlineRegular size={12} />
+      </span>
+    );
+  }
+  if (status === 'skipped') {
+    return <span className="ta-card-step-glyph ta-card-step-glyph-skipped" aria-hidden="true">—</span>;
+  }
+  return <span className="ta-card-step-ring-pending" aria-hidden="true" />;
+}
+
+function CompletedStatusGlyph({ status }: { readonly status: TaskStatus }) {
+  if (status === 'completed' || status === 'merged') {
+    return (
+      <span className="ta-card-step-glyph ta-card-step-glyph-done" aria-hidden="true">
+        <IconCheckOutlineRegular size={12} />
+      </span>
+    );
+  }
+  if (status === 'failed' || status === 'stopped') {
+    return (
+      <span className="ta-card-step-glyph ta-card-step-glyph-blocked" aria-hidden="true">
+        <IconWarningOutlineRegular size={12} />
+      </span>
+    );
+  }
+  return <span className="ta-card-step-glyph ta-card-step-glyph-skipped" aria-hidden="true">—</span>;
+}
+
 export function TaskSpecPanel({
   room,
   tasks,
@@ -194,16 +321,21 @@ export function TaskSpecPanel({
   onUpdatePlanStep,
   onAddPlanStep,
   onTriggerBlindReview,
+  onDecideToolApproval,
+  onExecuteTaskMerge,
 }: TaskSpecPanelProps) {
+  // Default mode is the calm multi-card overview (`effectiveSelectedId === null`).
   const effectiveSelectedId =
     selectedTaskId && tasks.some((item) => item.taskId === selectedTaskId)
       ? selectedTaskId
-      : (tasks[0]?.taskId ?? null);
+      : null;
 
   const selectedTask = effectiveSelectedId
     ? tasks.find((item) => item.taskId === effectiveSelectedId) ?? null
     : null;
   const detail = effectiveSelectedId ? taskDetailById[effectiveSelectedId] ?? null : null;
+
+  const uiLocale: 'en' | 'zh' = t('task.updatedJustNow') === '刚刚更新' ? 'zh' : 'en';
 
   const [creating, setCreating] = useState(false);
   const [newTitle, setNewTitle] = useState('');
@@ -213,6 +345,7 @@ export function TaskSpecPanel({
     defaultSpecTemplate('investigation', roomWorkspaces[0] ? `${roomWorkspaces[0].projectName} (${roomWorkspaces[0].workspace.kind})` : ''),
   );
   const [submitting, setSubmitting] = useState(false);
+  const [completedExpanded, setCompletedExpanded] = useState(false);
 
   const [mode, setMode] = useState<'plan' | 'preview' | 'edit' | 'diff'>(() =>
     selectedTask ? defaultModeForStatus(selectedTask.status) : 'preview',
@@ -229,6 +362,7 @@ export function TaskSpecPanel({
   const [expandedStepIds, setExpandedStepIds] = useState<ReadonlySet<string>>(() => new Set());
   const [newStepTitle, setNewStepTitle] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [boardNowMs, setBoardNowMs] = useState(() => Date.now());
 
   const markdownLabels = useMemo<MarkdownLabels>(
     () => ({
@@ -270,20 +404,26 @@ export function TaskSpecPanel({
     }
   }, [creating, newWorkspaceId, roomWorkspaces]);
 
-  const isRunning = Boolean(
-    selectedTask &&
-    (selectedTask.status === 'dispatching' ||
-      selectedTask.status === 'running' ||
-      selectedTask.status === 'awaiting_approval' ||
-      selectedTask.status === 'verifying'),
-  );
+  // Live 30s tick for freshness labels & amber stale detection on the overview board.
+  useEffect(() => {
+    setBoardNowMs(Date.now());
+    const timer = window.setInterval(() => setBoardNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, [room.roomId]);
+
+  const isRunning = Boolean(selectedTask && isTaskActivelyWorking(selectedTask.status));
 
   useEffect(() => {
     if (!isRunning) return;
     setNowMs(Date.now());
-    const timer = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(timer);
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
   }, [isRunning, selectedTask?.taskId]);
+
+  const board = useMemo(
+    () => bucketTasksForBoard(tasks, { workingAgents }),
+    [tasks, workingAgents],
+  );
 
   const playbookOptions = playbooks?.playbooks?.length
     ? playbooks.playbooks.map((p) => p.name)
@@ -420,6 +560,39 @@ export function TaskSpecPanel({
     }
   };
 
+  const handleQuickConfirmCard = async (task: TaskRecord) => {
+    setSubmitting(true);
+    try {
+      await onConfirmTask(task.taskId, task.currentRev);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleQuickApprovalCard = async (
+    entry: TaskBoardEntry,
+    decision: AgentToolApprovalDecision,
+  ) => {
+    const ap = entry.pendingApproval;
+    if (!ap || !onDecideToolApproval) return;
+    setSubmitting(true);
+    try {
+      await onDecideToolApproval(room.roomId, ap.agentMemberId, ap.approvalId, decision);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleQuickMergeCard = async (task: TaskRecord) => {
+    if (!onExecuteTaskMerge) return;
+    setSubmitting(true);
+    try {
+      await onExecuteTaskMerge(task.taskId);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const handleMouthIterate = async () => {
     if (!detail || !mouthPrompt.trim()) return;
     setSubmitting(true);
@@ -471,6 +644,154 @@ export function TaskSpecPanel({
     }
   };
 
+  const renderBoardCard = (entry: TaskBoardEntry, isNeedsYou: boolean) => {
+    const { task, needsYouReason, pendingApproval } = entry;
+    const statusDesc = cardStatusDescriptor(entry, t);
+    const headline = cardLiveHeadline(entry, t);
+    const prog = computeTaskPlanProgress(task.planSteps);
+    const freshness = formatTaskFreshness({
+      lastActivityAt: task.lastActivityAt || task.updatedAt,
+      nowMs: boardNowMs,
+      isWorking: isTaskActivelyWorking(task.status),
+      locale: uiLocale,
+    });
+    const hasWorkspace = Boolean(
+      task.workspaceId && roomWorkspaces.some((b) => b.workspaceId === task.workspaceId),
+    );
+    const donePct = prog.activeTotal > 0 ? Math.min(100, (prog.doneCount / prog.activeTotal) * 100) : 0;
+    const activePct =
+      prog.activeTotal > 0 && prog.inProgressCount > 0 && donePct < 100
+        ? Math.min(100 - donePct, Math.max(6, (prog.inProgressCount / prog.activeTotal) * 45))
+        : 0;
+
+    return (
+      <article
+        key={task.taskId}
+        className={`ta-inflight-card${isNeedsYou ? ' ta-inflight-card-needs-you' : ''}`}
+        data-testid={`ta-inflight-card-${task.taskId}`}
+      >
+        <button
+          type="button"
+          className="ta-inflight-card-head"
+          data-testid={`ta-task-card-open-${task.taskId}`}
+          onClick={() => {
+            setCreating(false);
+            onSelectTask(task.taskId);
+          }}
+        >
+          <div className="ta-inflight-card-title-row">
+            <span className="ta-inflight-card-title">{task.title}</span>
+            <span className={`ta-inflight-card-status ${statusDesc.toneClass}`}>
+              {statusDesc.label}
+            </span>
+          </div>
+          {headline && <div className="ta-inflight-card-summary">{headline}</div>}
+        </button>
+
+        {prog.activeTotal > 0 && (
+          <div className="ta-card-progress-track" aria-hidden="true">
+            <span className="ta-card-progress-done" style={{ width: `${donePct}%` }} />
+            {activePct > 0 && (
+              <span className="ta-card-progress-active" style={{ width: `${activePct}%` }} />
+            )}
+          </div>
+        )}
+
+        {task.planSteps.length > 0 && (
+          <div className="ta-card-steps">
+            {task.planSteps.map((step) => (
+              <div
+                key={step.id}
+                className={`ta-card-step-row ta-card-step-${step.status}`}
+              >
+                <CardStepGlyph status={step.status} />
+                <span className="ta-card-step-text">{step.title}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="ta-card-footer">
+          <span className="ta-card-freshness">{freshness.label}</span>
+          {freshness.isStale && freshness.staleLabel && (
+            <>
+              <span className="ta-card-footer-sep" aria-hidden="true">·</span>
+              <span
+                className="ta-card-stale-label"
+                data-testid={`ta-card-stale-${task.taskId}`}
+              >
+                {freshness.staleLabel}
+              </span>
+            </>
+          )}
+        </div>
+
+        {isNeedsYou && (
+          <div className="ta-card-actions">
+            {needsYouReason === 'approval' && pendingApproval && !isGuest && pendingApproval.canApprove && onDecideToolApproval && (
+              <>
+                <button
+                  type="button"
+                  className="ta-card-action-btn ta-card-action-btn-success"
+                  data-testid={`ta-card-allow-${task.taskId}`}
+                  disabled={submitting}
+                  onClick={() => void handleQuickApprovalCard(entry, 'allow').catch(() => {})}
+                >
+                  <IconCheckOutlineRegular size={11} />
+                  <span>{t('cot.allow')}</span>
+                </button>
+                <button
+                  type="button"
+                  className="ta-card-action-btn"
+                  data-testid={`ta-card-deny-${task.taskId}`}
+                  disabled={submitting}
+                  onClick={() => void handleQuickApprovalCard(entry, 'deny').catch(() => {})}
+                >
+                  <IconCloseOutlineRegular size={11} />
+                  <span>{t('cot.deny')}</span>
+                </button>
+              </>
+            )}
+            {needsYouReason === 'draft' && !isGuest && room.closedAt === null && (
+              <button
+                type="button"
+                className="ta-card-action-btn ta-card-action-btn-accent"
+                data-testid={`ta-card-confirm-${task.taskId}`}
+                disabled={submitting || !hasWorkspace}
+                onClick={() => void handleQuickConfirmCard(task).catch(() => {})}
+              >
+                <IconPlayOutlineRegular size={10} />
+                <span>{t('task.confirmDispatch')}</span>
+              </button>
+            )}
+            {needsYouReason === 'ready_to_merge' && !isGuest && onExecuteTaskMerge && (
+              <button
+                type="button"
+                className="ta-card-action-btn ta-card-action-btn-success"
+                data-testid={`ta-card-merge-${task.taskId}`}
+                disabled={submitting}
+                onClick={() => void handleQuickMergeCard(task).catch(() => {})}
+              >
+                <IconCheckOutlineRegular size={11} />
+                <span>{t('task.mergeBtn')}</span>
+              </button>
+            )}
+            {needsYouReason === 'blocked' && (
+              <button
+                type="button"
+                className="ta-card-action-btn"
+                data-testid={`ta-card-inspect-${task.taskId}`}
+                onClick={() => onSelectTask(task.taskId)}
+              >
+                <span>{t('task.inspectBtn')}</span>
+              </button>
+            )}
+          </div>
+        )}
+      </article>
+    );
+  };
+
   const workspaceBoundForTask = Boolean(
     selectedTask?.workspaceId && roomWorkspaces.some((b) => b.workspaceId === selectedTask.workspaceId),
   );
@@ -507,58 +828,18 @@ export function TaskSpecPanel({
         <div className="ta-inline-hint-banner">{t('room.guestReadOnlyHint')}</div>
       )}
 
-      <div className="ta-task-panel-top">
-        <div className="ta-task-list-strip">
-          {tasks.map((task) => {
-            const meta = taskStatusMeta(task.status, t);
-            const active = task.taskId === effectiveSelectedId && !creating;
-            const prog = computeTaskPlanProgress(task.planSteps);
-            return (
-              <button
-                key={task.taskId}
-                type="button"
-                data-testid={`ta-task-item-${task.taskId}`}
-                className={`ta-task-pill-item${active ? ' ta-active' : ''}`}
-                onClick={() => {
-                  setCreating(false);
-                  onSelectTask(task.taskId);
-                }}
-              >
-                <span className="ta-task-pill-title">{task.title}</span>
-                <span className="ta-task-pill-meta">
-                  {prog.activeTotal > 0 && prog.percent !== null ? (
-                    <span className="ta-plan-mini-wrap" data-testid={`ta-task-mini-progress-${task.taskId}`}>
-                      <span className="ta-plan-mini-bar">
-                        <span className="ta-plan-mini-fill" style={{ width: `${prog.percent}%` }} />
-                      </span>
-                      <span className="ta-mono-muted">{prog.doneCount}/{prog.activeTotal}</span>
-                    </span>
-                  ) : (
-                    <>
-                      <Tag tone={meta.tone}>{meta.label}</Tag>
-                      <span className="ta-mono-muted">rev {task.currentRev}</span>
-                    </>
-                  )}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-        {!isGuest && room.closedAt === null && (
-          <Button
-            variant="outline"
-            size="sm"
-            data-testid="ta-new-task-btn"
-            icon={<IconPlusOutlineRegular size={12} />}
-            onClick={() => setCreating((v) => !v)}
-          >
-            {t('task.newBtn')}
-          </Button>
-        )}
-      </div>
-
       {creating ? (
         <div className="ta-task-create-form" data-testid="ta-task-create-form">
+          <div className="ta-task-back-bar">
+            <button
+              type="button"
+              className="ta-task-back-btn"
+              onClick={() => setCreating(false)}
+            >
+              <IconChevronLeftOutlineRegular size={13} />
+              <span>{t('task.backToOverview')}</span>
+            </button>
+          </div>
           <div className="ta-field">
             <label className="ta-field-label" htmlFor="ta-new-task-title">{t('task.titleLabel')}</label>
             <Input
@@ -634,12 +915,117 @@ export function TaskSpecPanel({
           </div>
         </div>
       ) : !selectedTask ? (
-        <div className="ta-empty-hint">{t('room.noTasksYet')}</div>
+        <div className="ta-inflight-board" data-testid="ta-inflight-board">
+          {!isGuest && room.closedAt === null && (
+            <div className="ta-board-top">
+              <button
+                type="button"
+                className="ta-board-new-btn"
+                data-testid="ta-new-task-btn"
+                onClick={() => setCreating(true)}
+              >
+                <IconPlusOutlineRegular size={12} />
+                <span>{t('task.newBtn')}</span>
+              </button>
+            </div>
+          )}
+
+          {tasks.length === 0 ? (
+            <div className="ta-empty-hint">{t('room.noTasksYet')}</div>
+          ) : (
+            <>
+              {board.needsYou.length > 0 && (
+                <section className="ta-board-section ta-board-section-needs-you" data-testid="ta-bucket-needs-you">
+                  <div className="ta-board-section-head ta-board-section-head-warm">
+                    {formatTemplate(t('task.bucketNeedsYou'), { count: board.needsYou.length })}
+                  </div>
+                  <div className="ta-inflight-stack">
+                    {board.needsYou.map((entry) => renderBoardCard(entry, true))}
+                  </div>
+                </section>
+              )}
+
+              {board.inFlight.length > 0 && (
+                <section className="ta-board-section" data-testid="ta-bucket-in-flight">
+                  {board.needsYou.length > 0 && (
+                    <div className="ta-board-section-head">
+                      {formatTemplate(t('task.bucketInFlight'), { count: board.inFlight.length })}
+                    </div>
+                  )}
+                  <div className="ta-inflight-stack">
+                    {board.inFlight.map((entry) => renderBoardCard(entry, false))}
+                  </div>
+                </section>
+              )}
+
+              {board.completed.length > 0 && (
+                <section className="ta-completed-section" data-testid="ta-bucket-completed">
+                  <button
+                    type="button"
+                    className="ta-completed-toggle"
+                    data-testid="ta-completed-toggle"
+                    aria-expanded={completedExpanded}
+                    onClick={() => setCompletedExpanded((v) => !v)}
+                  >
+                    {completedExpanded ? (
+                      <IconChevronDownOutlineRegular size={12} />
+                    ) : (
+                      <IconChevronRightOutlineRegular size={12} />
+                    )}
+                    <span>{formatTemplate(t('task.bucketCompleted'), { count: board.completed.length })}</span>
+                  </button>
+                  {completedExpanded && (
+                    <div className="ta-completed-list">
+                      {board.completed.map(({ task }) => {
+                        const prog = computeTaskPlanProgress(task.planSteps);
+                        const age = formatCompactRelativeAge(task.updatedAt, boardNowMs, uiLocale);
+                        return (
+                          <button
+                            key={task.taskId}
+                            type="button"
+                            className="ta-completed-row"
+                            data-testid={`ta-completed-row-${task.taskId}`}
+                            onClick={() => onSelectTask(task.taskId)}
+                          >
+                            <CompletedStatusGlyph status={task.status} />
+                            <span className="ta-completed-row-title">{task.title}</span>
+                            <span className="ta-completed-row-meta">
+                              {prog.activeTotal > 0 ? `${prog.doneCount}/${prog.activeTotal}` : ''}
+                              {prog.activeTotal > 0 ? ' · ' : ''}
+                              {age}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+              )}
+            </>
+          )}
+        </div>
       ) : (
-        <div className="ta-task-detail">
+        <div className="ta-task-detail" data-testid="ta-task-detail">
+          <div className="ta-task-back-bar">
+            <button
+              type="button"
+              className="ta-task-back-btn"
+              data-testid="ta-task-back-btn"
+              onClick={() => onSelectTask(null)}
+            >
+              <IconChevronLeftOutlineRegular size={13} />
+              <span>{t('task.backToOverview')}</span>
+            </button>
+          </div>
+
           {/* Quantified Plan-First Progress Header */}
           <div className="ta-plan-progress-card" data-testid="ta-plan-progress-card">
             <div className="ta-task-detail-title">{selectedTask.title}</div>
+            {selectedTask.statusSummary && (
+              <div className="ta-inflight-card-summary" data-testid="ta-detail-status-summary">
+                {selectedTask.statusSummary}
+              </div>
+            )}
             <div className="ta-chip-row">
               {(() => {
                 const meta = taskStatusMeta(selectedTask.status, t);
@@ -1049,7 +1435,18 @@ export function TaskSpecPanel({
                 {t('cot.stop')}
               </Button>
             )}
-            {!isTerminal && !isRunning && (
+            {selectedTask.status === 'ready_to_merge' && !isGuest && onExecuteTaskMerge && (
+              <Button
+                variant="primary"
+                size="sm"
+                data-testid="ta-task-merge-btn"
+                disabled={submitting}
+                onClick={() => void handleQuickMergeCard(selectedTask).catch(() => {})}
+              >
+                {t('task.mergeBtn')}
+              </Button>
+            )}
+            {!isTerminal && !isRunning && selectedTask.status !== 'ready_to_merge' && (
               <Button
                 variant="primary"
                 size="sm"

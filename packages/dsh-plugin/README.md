@@ -4,12 +4,12 @@ In-process DeepSeek Harness (`dsh`) Cordis plugin for zero-daemon Tailnet and LA
 
 See the full repository documentation at [github.com/xianxianxianyu/tailagent](https://github.com/xianxianxianyu/tailagent).
 
-## Quick Install (v0.3.0)
+## Quick Install (v0.8.0)
 
 ### `dsh web` profile (Ubuntu Linux & macOS)
 
 ```sh
-dsh plugin --profile web add https://github.com/xianxianxianyu/tailagent/releases/download/v0.3.0/dsh-tailagent-0.3.0.tgz
+dsh plugin --profile web add https://github.com/xianxianxianyu/tailagent/releases/download/v0.8.0/dsh-tailagent-0.8.0.tgz
 dsh --profile web
 ```
 
@@ -18,7 +18,7 @@ dsh --profile web
 The `dsh` CLI reserves the `desktop` profile exclusively for the Electron application. Install inside **DeepSeek Harness Desktop**:
 
 1. Open **Plugins** in the left sidebar → **Add plugin**.
-2. Paste `https://github.com/xianxianxianyu/tailagent/releases/download/v0.3.0/dsh-tailagent-0.3.0.tgz` (or a local `.tgz` path).
+2. Paste `https://github.com/xianxianxianyu/tailagent/releases/download/v0.8.0/dsh-tailagent-0.8.0.tgz` (or a local `.tgz` path).
 3. Enable **TailAgent**.
 
 ## Open the UI

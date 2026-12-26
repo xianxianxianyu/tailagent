@@ -33,7 +33,7 @@ import {
   type WorkspaceId,
   type WorkspaceRecord,
 } from '../types.ts';
-import { HandRunnerRegistry, type HandRunner, type HandTurnResult } from '../hand/runner.ts';
+import { HandRunnerRegistry, type HandEvent, type HandRunner, type HandTurnResult } from '../hand/runner.ts';
 import { TaskTraceRecorder, type TaskTracePublisher } from '../hand/trace-adapter.ts';
 import { makeHandSessionId } from '../workspace-store.ts';
 import type { DeterministicControlShell, StaleRecoverySummary } from './control-shell.ts';
@@ -88,6 +88,60 @@ function summarizeText(raw: string, fallback: string, maxLen = 280): string {
   const clean = raw.replace(/\s+/g, ' ').trim();
   if (!clean) return fallback;
   return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
+}
+
+export function deriveFallbackStatusSummaryFromHandEvent(
+  event: HandEvent,
+): { readonly summary: string; readonly urgent: boolean } | null {
+  switch (event.kind) {
+    case 'tool_call': {
+      const detail = event.detail ? summarizeText(event.detail, '', 110) : '';
+      return {
+        summary: detail ? `Running ${event.toolName}: ${detail}` : `Running ${event.toolName}`,
+        urgent: false,
+      };
+    }
+    case 'tool_result': {
+      if (!event.ok && event.permissionDenied) {
+        const extra = event.errorMessage ? ` (${summarizeText(event.errorMessage, '', 90)})` : '';
+        return {
+          summary: `Waiting for host approval: ${event.toolName}${extra}`,
+          urgent: true,
+        };
+      }
+      if (!event.ok) {
+        const reason = summarizeText(event.errorMessage ?? 'error', 'error', 100);
+        return {
+          summary: `${event.toolName} failed: ${reason}`,
+          urgent: false,
+        };
+      }
+      return {
+        summary: `Finished ${event.toolName}`,
+        urgent: false,
+      };
+    }
+    case 'notice': {
+      const isApproval = /approval|permission/i.test(event.title);
+      if (isApproval) {
+        const target = summarizeText(event.detail ?? event.title, event.title, 110);
+        return {
+          summary: `Waiting for host approval: ${target}`,
+          urgent: true,
+        };
+      }
+      return {
+        summary: summarizeText(event.detail ? `${event.title}: ${event.detail}` : event.title, event.title, 140),
+        urgent: false,
+      };
+    }
+    case 'thinking':
+      return { summary: 'Thinking…', urgent: false };
+    case 'init':
+    case 'text_delta':
+    case 'result':
+      return null;
+  }
 }
 
 function formatExecutionSummaryMessage(input: {
@@ -412,6 +466,7 @@ export class BrainScheduler {
     let readHeldWorkspaceId: WorkspaceId | null = null;
     let writeLockHeldByUs = false;
     let activeSession: HandSessionRecord | null = null;
+    let hasExplicitBuilderSummary = false;
 
     const releaseLocks = () => {
       if (readHeldWorkspaceId) {
@@ -442,11 +497,14 @@ export class BrainScheduler {
       const nextStatus = latest?.status === 'cancelled'
         ? 'cancelled'
         : (stopped ? 'stopped' : 'failed');
+      const failNowMs = this.now();
       const finalTask = this.setTaskState(taskId, {
         status: nextStatus,
         writeLockHeld: false,
+        statusSummary: stopped ? 'Stopped by user' : summarizeText(errMsg, 'Task failed', 180),
         errorMessage: stopped ? 'Stopped by user' : summarizeText(errMsg, 'Task failed', 400),
-        updatedAt: this.now(),
+        lastActivityAt: failNowMs,
+        updatedAt: failNowMs,
       });
       const finalTraceFail = recorder?.complete(stopped ? 'stopped' : 'error');
       this.callbacks.onTaskRunEvent?.({
@@ -508,6 +566,17 @@ export class BrainScheduler {
       } catch {
         playbook = null;
       }
+
+      const preflightStartMs = this.now();
+      currentTask = this.setTaskState(taskId, {
+        statusSummary: `Brain preflight on ${boundWs.branch ?? boundWs.kind}`,
+        lastActivityAt: preflightStartMs,
+        updatedAt: preflightStartMs,
+      });
+      this.callbacks.onTaskRunEvent?.({
+        task: currentTask,
+        phase: `Brain 预检 (${brainModel})`,
+      });
 
       const thinkId = recorder?.openThinking(
         `Brain 预检 (${brainModel})`,
@@ -624,6 +693,10 @@ export class BrainScheduler {
           ...(opts.role === 'writer' || opts.role === 'maintenance'
             ? { authorHandSessionId: session.handSessionId }
             : {}),
+          ...(!hasExplicitBuilderSummary
+            ? { statusSummary: `Starting ${handRunner.kind} on ${opts.workspace.branch ?? opts.workspace.kind}` }
+            : {}),
+          lastActivityAt: this.now(),
           updatedAt: this.now(),
         });
 
@@ -634,20 +707,30 @@ export class BrainScheduler {
         });
 
         let planLineBuf = '';
+        let lastAutoHeartbeatAt = 0;
         const processedMarkerLines = new Set<string>();
         const ingestPlanLine = (rawLine: string) => {
           const lineKey = rawLine.trim();
-          if (!lineKey || !lineKey.includes('TAILAGENT_PLAN_')) return;
+          if (!lineKey || (!lineKey.includes('TAILAGENT_PLAN_') && !lineKey.includes('TAILAGENT_STATUS'))) return;
           if (processedMarkerLines.has(lineKey)) return;
           const directives = parsePlanMarkersFromLine(lineKey);
           if (directives.length === 0) return;
           processedMarkerLines.add(lineKey);
-          const applied = applyPlanMarkerDirectives(currentTask.planSteps, directives, this.now());
-          if (applied.changed) {
+          const nowMarkerMs = this.now();
+          const applied = applyPlanMarkerDirectives(currentTask.planSteps, directives, nowMarkerMs);
+          if (applied.changed || applied.summaryChanged) {
+            if (applied.summaryChanged && applied.statusSummary !== undefined) {
+              hasExplicitBuilderSummary = true;
+            }
             currentTask = this.setTaskState(taskId, {
-              planSteps: applied.steps,
-              updatedAt: this.now(),
+              ...(applied.changed ? { planSteps: applied.steps } : {}),
+              ...(applied.summaryChanged && applied.statusSummary !== undefined
+                ? { statusSummary: applied.statusSummary }
+                : {}),
+              lastActivityAt: nowMarkerMs,
+              updatedAt: nowMarkerMs,
             });
+            this.callbacks.onTaskRunEvent?.({ task: currentTask });
           }
         };
         const ingestPlanText = (chunk: string, flushRemainder: boolean) => {
@@ -681,23 +764,50 @@ export class BrainScheduler {
           (event) => {
             recorder?.recordHandEvent(event);
             if (event.kind === 'init') {
+              const initMs = this.now();
               session = this.updateSession(session.handSessionId, {
                 ...(event.externalConvId ? { externalConvId: event.externalConvId } : {}),
                 pid: event.pid,
-                lastHeartbeatAt: this.now(),
+                lastHeartbeatAt: initMs,
               });
               activeSession = session;
-              if (event.externalConvId && (opts.role === 'writer' || opts.role === 'maintenance')) {
-                currentTask = this.setTaskState(taskId, {
-                  authorExternalConvId: event.externalConvId,
-                  updatedAt: this.now(),
-                });
-              }
-            } else if (event.kind === 'tool_result' || event.kind === 'thinking') {
+              currentTask = this.setTaskState(taskId, {
+                ...(event.externalConvId && (opts.role === 'writer' || opts.role === 'maintenance')
+                  ? { authorExternalConvId: event.externalConvId }
+                  : {}),
+                lastActivityAt: initMs,
+                updatedAt: initMs,
+              });
+            } else if (event.kind === 'tool_call' || event.kind === 'tool_result' || event.kind === 'notice') {
+              const evMs = this.now();
               session = this.updateSession(session.handSessionId, {
-                lastHeartbeatAt: this.now(),
+                lastHeartbeatAt: evMs,
               });
               activeSession = session;
+              const fallback = deriveFallbackStatusSummaryFromHandEvent(event);
+              const shouldUpdateSummary = Boolean(fallback && (fallback.urgent || !hasExplicitBuilderSummary));
+              currentTask = this.setTaskState(taskId, {
+                ...(shouldUpdateSummary && fallback ? { statusSummary: fallback.summary } : {}),
+                lastActivityAt: evMs,
+                updatedAt: evMs,
+              });
+              this.callbacks.onTaskRunEvent?.({ task: currentTask });
+              lastAutoHeartbeatAt = evMs;
+            } else if (event.kind === 'thinking') {
+              const evMs = this.now();
+              session = this.updateSession(session.handSessionId, {
+                lastHeartbeatAt: evMs,
+              });
+              activeSession = session;
+              if (lastAutoHeartbeatAt === 0 || evMs - lastAutoHeartbeatAt >= 1000) {
+                const shouldSetThinking = !hasExplicitBuilderSummary && !currentTask.statusSummary;
+                currentTask = this.setTaskState(taskId, {
+                  ...(shouldSetThinking ? { statusSummary: 'Thinking…' } : {}),
+                  lastActivityAt: evMs,
+                  updatedAt: evMs,
+                });
+                lastAutoHeartbeatAt = evMs;
+              }
             } else if (event.kind === 'text_delta') {
               ingestPlanText(event.text, false);
             } else if (event.kind === 'result') {
@@ -872,9 +982,12 @@ export class BrainScheduler {
         );
       }
 
+      const verifyNowMs = this.now();
       currentTask = this.setTaskState(taskId, {
         status: 'verifying',
-        updatedAt: this.now(),
+        ...(!hasExplicitBuilderSummary ? { statusSummary: 'Verifying workspace changes' } : {}),
+        lastActivityAt: verifyNowMs,
+        updatedAt: verifyNowMs,
       });
 
       const refreshed = await this.controlShell.refreshWorkspaceState(execWorkspace.workspaceId);
@@ -988,6 +1101,7 @@ export class BrainScheduler {
         }
       }
 
+      const completedNowMs = this.now();
       const completedTask = this.setTaskState(taskId, {
         status: 'completed',
         writeLockHeld: false,
@@ -1005,8 +1119,10 @@ export class BrainScheduler {
             }
           : {}),
         summary: summarizeText(cleanedReply, 'Completed', 500),
+        ...(!hasExplicitBuilderSummary ? { statusSummary: summarizeText(cleanedReply, 'Completed', 180) } : {}),
         errorMessage: isolationError,
-        updatedAt: this.now(),
+        lastActivityAt: completedNowMs,
+        updatedAt: completedNowMs,
       });
 
       const finalTrace = recorder?.complete(isolationError ? 'error' : 'completed');

@@ -516,6 +516,8 @@ export interface TaskRecord {
   readonly summary: string | null;
   readonly errorMessage: string | null;
   readonly planSteps: readonly TaskPlanStep[];
+  readonly statusSummary: string | null;
+  readonly lastActivityAt: number;
   readonly createdAt: number;
   readonly updatedAt: number;
 }

@@ -719,6 +719,8 @@ export class TailAgentStorage {
         summary TEXT,
         error_message TEXT,
         plan_steps_json TEXT,
+        status_summary TEXT,
+        last_activity_at INTEGER,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE,
@@ -808,6 +810,8 @@ export class TailAgentStorage {
     this.ensureColumn('tasks', 'merge_conflict_files_json', 'TEXT');
     this.ensureColumn('tasks', 'merge_retry_count', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('tasks', 'plan_steps_json', 'TEXT');
+    this.ensureColumn('tasks', 'status_summary', 'TEXT');
+    this.ensureColumn('tasks', 'last_activity_at', 'INTEGER');
     this.ensureColumn('hand_sessions', 'pid', 'INTEGER');
   }
 

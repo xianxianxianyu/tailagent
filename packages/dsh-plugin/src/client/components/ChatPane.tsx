@@ -8,7 +8,6 @@ import {
 } from 'react';
 import {
   Button,
-  IconBranchOutlineRegular,
   IconChecklistOutlineRegular,
   IconCopyOutlineRegular,
   IconPanelLeftOutlineRegular,
@@ -22,12 +21,13 @@ import {
   type MarkdownLabels,
 } from '@deepseek-ai/dsh-client-ui-primitives/client';
 import {
-  extractMentionHandles,
   type AgentExecutionTrace,
   type AgentStatusEvent,
   type AgentToolApprovalDecision,
   type AgentWakeApprovalRecord,
   type GuestAgentPolicy,
+  type PlaybookDetail,
+  type PlaybookListResult,
   type Room,
   type RoomInviteRecord,
   type RoomKnockRecord,
@@ -35,8 +35,14 @@ import {
   type RoomMessage,
   type TailAgentStateSnapshot,
 } from '../../shared/api.ts';
+import type { ParsedMermaidGraph, ParsedMermaidNode } from '../../shared/playbook-mermaid.ts';
+import {
+  applySlashCommandToDraft,
+  detectSlashTrigger,
+  mergeLivePlaybooksWithCatalog,
+  type SlashPlaybookEntry,
+} from '../../shared/slash-catalog.ts';
 import type { TailAgentLocaleKey } from '../locales.ts';
-import type { TailAgentRightTab } from '../store.ts';
 import {
   avatarBackground,
   avatarInitials,
@@ -54,6 +60,7 @@ import {
 import { ChainOfThoughtCard } from './ChainOfThoughtCard.tsx';
 import { MembersPopover } from './MembersPopover.tsx';
 import { MessageBody } from './MessageBody.tsx';
+import { SlashCommandPalette, type SlashPaletteHandle } from './SlashCommandPalette.tsx';
 
 interface ChatPaneProps {
   readonly snapshot: TailAgentStateSnapshot | null;
@@ -62,13 +69,26 @@ interface ChatPaneProps {
   readonly workingAgents: readonly AgentStatusEvent[];
   readonly loadingMessages: boolean;
   readonly memberDrawerOpen: boolean;
-  readonly rightDrawerTab: TailAgentRightTab;
+  readonly sidebarCollapsed: boolean;
   readonly taskCount: number;
+  readonly playbooks: PlaybookListResult | null;
+  readonly playbookDetailByName: Readonly<Record<string, PlaybookDetail>>;
+  readonly playbookUsage: Readonly<Record<string, number>>;
+  readonly isGuest: boolean;
   readonly insertMentionRequest: { readonly handle: string; readonly seq: number } | null;
-  readonly insertTextRequest: { readonly text: string; readonly seq: number } | null;
   readonly t: (key: TailAgentLocaleKey, vars?: Readonly<Record<string, string | number>>) => string;
+  readonly onLoadPlaybookDetail: (name: string) => Promise<PlaybookDetail>;
+  readonly onRecordPlaybookUsage: (name: string) => void;
+  readonly onDraftTaskFromSlash: (input: {
+    readonly playbook: SlashPlaybookEntry;
+    readonly attachedSkills: readonly string[];
+    readonly focusedNode: ParsedMermaidNode | null;
+    readonly graph: ParsedMermaidGraph | null;
+    readonly goalText: string;
+  }) => Promise<void>;
   readonly onOpenMobileSidebar: () => void;
-  readonly onOpenDrawerTab: (tab: TailAgentRightTab) => void;
+  readonly onToggleSidebar: () => void;
+  readonly onToggleDrawer: () => void;
   readonly onOpenCreateRoom: () => void;
   readonly onOpenInvite: (tab?: 'tailnet' | 'lan') => void;
   readonly onOpenCloseRoom: () => void;
@@ -117,13 +137,20 @@ export function ChatPane({
   workingAgents,
   loadingMessages,
   memberDrawerOpen,
-  rightDrawerTab,
+  sidebarCollapsed,
   taskCount,
+  playbooks,
+  playbookDetailByName,
+  playbookUsage,
+  isGuest,
   insertMentionRequest,
-  insertTextRequest,
   t,
+  onLoadPlaybookDetail,
+  onRecordPlaybookUsage,
+  onDraftTaskFromSlash,
   onOpenMobileSidebar,
-  onOpenDrawerTab,
+  onToggleSidebar,
+  onToggleDrawer,
   onOpenCreateRoom,
   onOpenInvite,
   onOpenCloseRoom,
@@ -145,12 +172,18 @@ export function ChatPane({
   const [sending, setSending] = useState(false);
   const [cursorPos, setCursorPos] = useState(0);
   const [mentionIdx, setMentionIdx] = useState(0);
+  const [slashForceOpen, setSlashForceOpen] = useState(false);
+  const [slashDismissedKey, setSlashDismissedKey] = useState<string | null>(null);
   const [showJumpLatest, setShowJumpLatest] = useState(false);
   const [membersOpen, setMembersOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const uiLocale: 'zh' | 'en' = t('pb.badgeReadOnly') === 'main 只读' ? 'zh' : 'en';
 
   const feedRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const composerWrapRef = useRef<HTMLDivElement>(null);
+  const composerCardRef = useRef<HTMLDivElement>(null);
+  const slashPaletteRef = useRef<SlashPaletteHandle>(null);
   const membersAnchorRef = useRef<HTMLDivElement>(null);
   const stickBottomRef = useRef(true);
   const lastRoomIdRef = useRef<string | null>(null);
@@ -247,24 +280,9 @@ export function ChatPane({
   }, [insertMentionRequest?.seq, insertMentionRequest?.handle, insertMentionToken]);
 
   useEffect(() => {
-    if (!insertTextRequest) return;
-    const incoming = insertTextRequest.text;
-    setDraft((prev) => {
-      const next = prev.trim().length === 0 ? incoming : `${prev.trimEnd()}\n\n${incoming}`;
-      requestAnimationFrame(() => {
-        const ta = textareaRef.current;
-        if (ta) {
-          ta.focus();
-          ta.setSelectionRange(next.length, next.length);
-          setCursorPos(next.length);
-        }
-      });
-      return next;
-    });
-  }, [insertTextRequest?.seq, insertTextRequest?.text]);
-
-  useEffect(() => {
     setMembersOpen(false);
+    setSlashForceOpen(false);
+    setSlashDismissedKey(null);
   }, [room?.roomId]);
 
   const mentionQuery = useMemo(
@@ -281,6 +299,73 @@ export function ChatPane({
     const humans = room.members.filter((m) => m.kind === 'human' && matchFn(m));
     return { agents, humans, flat: [...agents, ...humans] };
   }, [room, mentionQuery]);
+
+  const isClosed = Boolean(room && room.closedAt !== null);
+
+  const slashTrigger = useMemo(
+    () => (room && !isClosed ? detectSlashTrigger(draft, cursorPos) : null),
+    [room, isClosed, draft, cursorPos],
+  );
+
+  const slashDismissKey = slashTrigger
+    ? `${slashTrigger.start}:${slashTrigger.end}:${draft}`
+    : null;
+
+  useEffect(() => {
+    if (slashDismissedKey && slashDismissedKey !== slashDismissKey) {
+      setSlashDismissedKey(null);
+    }
+  }, [slashDismissedKey, slashDismissKey]);
+
+  const slashOpen = Boolean(
+    room &&
+      !isClosed &&
+      mentionOptions.flat.length === 0 &&
+      (slashForceOpen || (slashTrigger !== null && slashDismissKey !== slashDismissedKey)),
+  );
+
+  const catalogPlaybooks = useMemo(
+    () => mergeLivePlaybooksWithCatalog(playbooks?.playbooks),
+    [playbooks?.playbooks],
+  );
+
+  const closeSlashPalette = useCallback(() => {
+    setSlashForceOpen(false);
+    if (slashDismissKey) setSlashDismissedKey(slashDismissKey);
+  }, [slashDismissKey]);
+
+  const handleInsertSlashCommand = useCallback(
+    (command: string) => {
+      const { nextDraft, nextCursor } = applySlashCommandToDraft({
+        draft,
+        trigger: slashTrigger,
+        command,
+      });
+      setDraft(nextDraft);
+      setCursorPos(nextCursor);
+      setSlashForceOpen(false);
+      setSlashDismissedKey(null);
+      requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(nextCursor, nextCursor);
+        }
+      });
+    },
+    [draft, slashTrigger],
+  );
+
+  const toggleSlashFromButton = useCallback(() => {
+    if (isClosed) return;
+    if (slashOpen) {
+      closeSlashPalette();
+    } else {
+      setSlashDismissedKey(null);
+      setSlashForceOpen(true);
+      requestAnimationFrame(() => textareaRef.current?.focus());
+    }
+  }, [isClosed, slashOpen, closeSlashPalette]);
 
   useEffect(() => {
     setMentionIdx(0);
@@ -307,29 +392,10 @@ export function ChatPane({
     [draft, mentionQuery],
   );
 
-  // Live pre-send guardrail matching server router.
-  const willWakeHandles = useMemo(() => {
-    if (!room) return [];
-    const handles = extractMentionHandles(draft);
-    if (handles.length === 0) return [];
-    const agents = new Map(
-      room.members
-        .filter((m) => m.kind === 'agent')
-        .map((m) => [m.handle.toLowerCase(), m.handle]),
-    );
-    const woken: string[] = [];
-    for (const h of handles) {
-      const actual = agents.get(h);
-      if (actual) woken.push(`@${actual}`);
-    }
-    return woken;
-  }, [room, draft]);
-
   const latestMessage = messages.at(-1);
   const currentHop = latestMessage?.senderKind === 'agent' ? latestMessage.hop : 0;
   const maxHops = room?.maxHops ?? 6;
   const isOwner = Boolean(room && snapshot && room.ownerPeerId === snapshot.self.peerId);
-  const isClosed = Boolean(room && room.closedAt !== null);
   const isSelfGuestInRoom = Boolean(
     room && snapshot && room.members.some((m) => m.peerId === snapshot.self.peerId && m.isGuest),
   );
@@ -385,6 +451,8 @@ export function ChatPane({
     setSending(true);
     setDraft('');
     setCursorPos(0);
+    setSlashForceOpen(false);
+    setSlashDismissedKey(null);
     try {
       await onSendMessage(room.roomId, content);
       stickBottomRef.current = true;
@@ -423,6 +491,32 @@ export function ChatPane({
         setCursorPos(0);
         return;
       }
+    } else if (slashOpen) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        slashPaletteRef.current?.stepSelection(1);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        slashPaletteRef.current?.stepSelection(-1);
+        return;
+      }
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        slashPaletteRef.current?.toggleMode();
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        slashPaletteRef.current?.confirmInsert();
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeSlashPalette();
+        return;
+      }
     }
 
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -444,6 +538,18 @@ export function ChatPane({
             >
               <IconPanelLeftOutlineRegular size={16} />
             </button>
+            <Tooltip label={sidebarCollapsed ? t('room.expandSidebar') : t('room.collapseSidebar')} side="bottom">
+              <button
+                type="button"
+                className={`ta-icon-btn ta-desktop-sidebar-toggle${sidebarCollapsed ? ' ta-active' : ''}`}
+                data-testid="ta-toggle-sidebar-btn"
+                aria-label={sidebarCollapsed ? t('room.expandSidebar') : t('room.collapseSidebar')}
+                aria-pressed={sidebarCollapsed}
+                onClick={onToggleSidebar}
+              >
+                <IconPanelLeftOutlineRegular size={15} />
+              </button>
+            </Tooltip>
             <div className="ta-header-title-wrap">
               <div className="ta-header-title">{t('nav.title')}</div>
             </div>
@@ -480,6 +586,18 @@ export function ChatPane({
           >
             <IconPanelLeftOutlineRegular size={16} />
           </button>
+          <Tooltip label={sidebarCollapsed ? t('room.expandSidebar') : t('room.collapseSidebar')} side="bottom">
+            <button
+              type="button"
+              className={`ta-icon-btn ta-desktop-sidebar-toggle${sidebarCollapsed ? ' ta-active' : ''}`}
+              data-testid="ta-toggle-sidebar-btn"
+              aria-label={sidebarCollapsed ? t('room.expandSidebar') : t('room.collapseSidebar')}
+              aria-pressed={sidebarCollapsed}
+              onClick={onToggleSidebar}
+            >
+              <IconPanelLeftOutlineRegular size={15} />
+            </button>
+          </Tooltip>
           <div className="ta-header-title-wrap">
             <div className="ta-header-title">
               <span className="ta-hash">#</span>
@@ -560,26 +678,14 @@ export function ChatPane({
           <Tooltip label={t('room.drawerTasks')} side="bottom">
             <button
               type="button"
-              className={`ta-drawer-toggle-btn${memberDrawerOpen && rightDrawerTab === 'tasks' ? ' ta-active' : ''}`}
+              className={`ta-drawer-toggle-btn${memberDrawerOpen ? ' ta-active' : ''}`}
               data-testid="ta-open-tasks-tab"
               aria-label={t('room.drawerTasks')}
-              aria-pressed={memberDrawerOpen && rightDrawerTab === 'tasks'}
-              onClick={() => onOpenDrawerTab('tasks')}
+              aria-pressed={memberDrawerOpen}
+              onClick={onToggleDrawer}
             >
               <IconChecklistOutlineRegular size={14} />
               <span>{taskCount}</span>
-            </button>
-          </Tooltip>
-          <Tooltip label={t('room.drawerPlaybooks')} side="bottom">
-            <button
-              type="button"
-              className={`ta-drawer-toggle-btn${memberDrawerOpen && rightDrawerTab === 'playbooks' ? ' ta-active' : ''}`}
-              data-testid="ta-open-playbooks-tab"
-              aria-label={t('room.drawerPlaybooks')}
-              aria-pressed={memberDrawerOpen && rightDrawerTab === 'playbooks'}
-              onClick={() => onOpenDrawerTab('playbooks')}
-            >
-              <IconBranchOutlineRegular size={14} />
             </button>
           </Tooltip>
         </div>
@@ -870,7 +976,7 @@ export function ChatPane({
         )}
       </div>
 
-      <div className="ta-composer-wrap">
+      <div className="ta-composer-wrap" ref={composerWrapRef}>
         {mentionOptions.flat.length > 0 && (
           <div className="ta-mention-menu" role="listbox" data-testid="ta-mention-menu">
             {mentionOptions.agents.length > 0 && (
@@ -937,8 +1043,43 @@ export function ChatPane({
           </div>
         )}
 
-        <div className="ta-composer-card">
+        <SlashCommandPalette
+          ref={slashPaletteRef}
+          open={slashOpen}
+          anchorRef={composerCardRef}
+          containerRef={composerWrapRef}
+          preSlashText={slashTrigger?.preSlashText ?? draft.replace(/@[a-zA-Z0-9_-]+/g, ' ').trim()}
+          postSlashQuery={slashTrigger?.postSlashQuery ?? ''}
+          playbooks={catalogPlaybooks}
+          playbookDetailByName={playbookDetailByName}
+          playbookUsage={playbookUsage}
+          isGuest={isGuest}
+          roomClosed={isClosed}
+          locale={uiLocale}
+          t={t}
+          onLoadPlaybookDetail={onLoadPlaybookDetail}
+          onRecordPlaybookUsage={onRecordPlaybookUsage}
+          onInsertCommand={handleInsertSlashCommand}
+          onDraftTask={onDraftTaskFromSlash}
+          onClose={closeSlashPalette}
+        />
+
+        <div className="ta-composer-card" ref={composerCardRef}>
           <div className="ta-composer-input-row">
+            <Tooltip label={t('slash.triggerTooltip')} side="top">
+              <button
+                type="button"
+                className={`ta-slash-trigger-btn${slashOpen ? ' ta-active' : ''}`}
+                data-testid="ta-slash-trigger-btn"
+                aria-label={t('slash.triggerAria')}
+                aria-expanded={slashOpen}
+                disabled={isClosed}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={toggleSlashFromButton}
+              >
+                /
+              </button>
+            </Tooltip>
             <textarea
               ref={textareaRef}
               className="ta-composer-textarea"
@@ -970,21 +1111,6 @@ export function ChatPane({
             >
               {t('composer.send')}
             </Button>
-          </div>
-          <div className="ta-composer-footer">
-            <span
-              className={`ta-guardrail-hint${willWakeHandles.length > 0 ? ' ta-wake' : ''}`}
-              data-testid="ta-guardrail-hint"
-            >
-              <span className="ta-guardrail-dot" aria-hidden="true" />
-              {willWakeHandles.length > 0
-                ? formatTemplate(t('composer.guardWake'), { handles: willWakeHandles.join(', ') })
-                : t('composer.guardH2h')}
-              {room.circuitBrokenChainId && (
-                <span className="ta-guardrail-reset">· {t('composer.guardReset')}</span>
-              )}
-            </span>
-            <span className="ta-composer-kbd-hint">{t('composer.shortcutHint')}</span>
           </div>
         </div>
       </div>

@@ -407,6 +407,7 @@ export interface TailAgentRpcMap {
       readonly title?: string;
       readonly evidence?: string | null;
       readonly durationMs?: number | null;
+      readonly statusSummary?: string | null;
     };
     output: TaskRecord;
   };
@@ -418,6 +419,7 @@ export interface TailAgentRpcMap {
       readonly title?: string;
       readonly evidence?: string | null;
       readonly durationMs?: number | null;
+      readonly statusSummary?: string | null;
     };
     output: TaskRecord;
   };
@@ -427,6 +429,7 @@ export interface TailAgentRpcMap {
       readonly title: string;
       readonly status?: TaskPlanStepStatus;
       readonly evidence?: string;
+      readonly statusSummary?: string | null;
       readonly addedDynamically?: boolean;
     };
     output: TaskRecord;
@@ -437,6 +440,7 @@ export interface TailAgentRpcMap {
       readonly title: string;
       readonly status?: TaskPlanStepStatus;
       readonly evidence?: string;
+      readonly statusSummary?: string | null;
       readonly addedDynamically?: boolean;
     };
     output: TaskRecord;
