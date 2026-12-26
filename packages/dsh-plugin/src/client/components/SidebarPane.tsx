@@ -26,7 +26,6 @@ interface SidebarPaneProps {
   readonly onOpenJoinLanRoom: () => void;
   readonly onOpenBindWorkspace: () => void;
   readonly onUnbindWorkspace: (roomId: string, workspaceId: string) => void;
-  readonly onOpenWorkspacesTab: () => void;
   readonly onOpenFleet: () => void;
   readonly onOpenSettings: () => void;
 }
@@ -45,7 +44,6 @@ export function SidebarPane({
   onOpenJoinLanRoom,
   onOpenBindWorkspace,
   onUnbindWorkspace,
-  onOpenWorkspacesTab,
   onOpenFleet,
   onOpenSettings,
 }: SidebarPaneProps) {
@@ -184,7 +182,9 @@ export function SidebarPane({
                     className="ta-ws-sidebar-main"
                     title={binding.workspace.path}
                     onClick={() => {
-                      onOpenWorkspacesTab();
+                      if (!isGuestInActiveRoom && activeRoom.closedAt === null) {
+                        onOpenBindWorkspace();
+                      }
                       onCloseMobile();
                     }}
                   >

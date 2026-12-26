@@ -15,6 +15,7 @@ import {
   type TaskDetail,
   type TaskId,
   type TaskMode,
+  type TaskPlanStepStatus,
   type TaskRecord,
   type TaskRevisionAuthorKind,
   type TaskRevisionRecord,
@@ -620,6 +621,64 @@ export class WorkspaceManager {
     }
     this.assertRoomMutationAllowed(existing.roomId);
     const updated = this.storage.assets.releaseWriteLock(taskId, this.now());
+    this.callbacks.onTaskUpdated?.(updated.roomId, updated);
+    return updated;
+  }
+
+  updateTaskPlanStep(input: {
+    readonly taskId: TaskId;
+    readonly stepId: string;
+    readonly status?: TaskPlanStepStatus;
+    readonly title?: string;
+    readonly evidence?: string | null;
+    readonly durationMs?: number | null;
+    readonly actorPeerId?: PeerId;
+  }): TaskRecord {
+    const existing = this.storage.assets.getTask(input.taskId);
+    if (!existing) {
+      throw new TailAgentError('TASK_NOT_FOUND', `Task not found: ${input.taskId}`, 404);
+    }
+    this.assertRoomMutationAllowed(existing.roomId, input.actorPeerId);
+    if (existing.status === 'merged' || existing.status === 'cancelled' || existing.status === 'archived') {
+      throw new TailAgentError('TASK_TERMINAL', `Task ${existing.taskId} is ${existing.status} and cannot be updated`, 409);
+    }
+    const updated = this.storage.assets.updateTaskPlanStep({
+      taskId: input.taskId,
+      stepId: input.stepId,
+      ...(input.status !== undefined ? { status: input.status } : {}),
+      ...(input.title !== undefined ? { title: input.title } : {}),
+      ...(input.evidence !== undefined ? { evidence: input.evidence } : {}),
+      ...(input.durationMs !== undefined ? { durationMs: input.durationMs } : {}),
+      nowMs: this.now(),
+    });
+    this.callbacks.onTaskUpdated?.(updated.roomId, updated);
+    return updated;
+  }
+
+  addTaskPlanStep(input: {
+    readonly taskId: TaskId;
+    readonly title: string;
+    readonly status?: TaskPlanStepStatus;
+    readonly evidence?: string;
+    readonly addedDynamically?: boolean;
+    readonly actorPeerId?: PeerId;
+  }): TaskRecord {
+    const existing = this.storage.assets.getTask(input.taskId);
+    if (!existing) {
+      throw new TailAgentError('TASK_NOT_FOUND', `Task not found: ${input.taskId}`, 404);
+    }
+    this.assertRoomMutationAllowed(existing.roomId, input.actorPeerId);
+    if (existing.status === 'merged' || existing.status === 'cancelled' || existing.status === 'archived') {
+      throw new TailAgentError('TASK_TERMINAL', `Task ${existing.taskId} is ${existing.status} and cannot be updated`, 409);
+    }
+    const updated = this.storage.assets.addTaskPlanStep({
+      taskId: input.taskId,
+      title: input.title,
+      ...(input.status !== undefined ? { status: input.status } : {}),
+      ...(input.evidence !== undefined ? { evidence: input.evidence } : {}),
+      addedDynamically: input.addedDynamically ?? true,
+      nowMs: this.now(),
+    });
     this.callbacks.onTaskUpdated?.(updated.roomId, updated);
     return updated;
   }

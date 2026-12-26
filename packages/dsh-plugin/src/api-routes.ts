@@ -16,6 +16,7 @@ import {
   isRoomId,
   isTaskId,
   isTaskMode,
+  isTaskPlanStepStatus,
   isWorkspaceId,
   TailAgentError,
   type NodeAgentSettings,
@@ -327,7 +328,8 @@ async function dispatchRpc(node: TailAgentNode, action: TailAgentRpcAction, payl
       return { ok: true as const, resolved: res.resolved, decision: res.decision };
     }
 
-    case 'playbookList': {
+    case 'playbookList':
+    case 'playbook.list': {
       const query = typeof input.query === 'string' ? input.query : undefined;
       const refresh = input.refresh === true;
       return node.listPlaybooks({
@@ -336,7 +338,8 @@ async function dispatchRpc(node: TailAgentNode, action: TailAgentRpcAction, payl
       });
     }
 
-    case 'playbookGet': {
+    case 'playbookGet':
+    case 'playbook.get': {
       if (typeof input.name !== 'string' || !input.name.trim()) {
         throw new TailAgentError('INVALID_PLAYBOOK_NAME', 'Playbook name is required', 400);
       }
@@ -537,6 +540,59 @@ async function dispatchRpc(node: TailAgentNode, action: TailAgentRpcAction, payl
       return node.stopTask(input.taskId);
     }
 
+    case 'taskPlanUpdateStep':
+    case 'task.planUpdateStep': {
+      if (!isTaskId(input.taskId)) {
+        throw new TailAgentError('INVALID_TASK_ID', `Invalid taskId: ${String(input.taskId)}`, 400);
+      }
+      if (typeof input.stepId !== 'string' || !input.stepId.trim()) {
+        throw new TailAgentError('INVALID_PLAN_STEP', 'stepId is required', 400);
+      }
+      if (input.status !== undefined && !isTaskPlanStepStatus(input.status)) {
+        throw new TailAgentError('INVALID_PLAN_STEP_STATUS', `Invalid plan step status: ${String(input.status)}`, 400);
+      }
+      const evidence =
+        input.evidence === null
+          ? null
+          : typeof input.evidence === 'string'
+            ? input.evidence
+            : undefined;
+      const durationMs =
+        input.durationMs === null
+          ? null
+          : typeof input.durationMs === 'number' && Number.isFinite(input.durationMs)
+            ? input.durationMs
+            : undefined;
+      return node.updateTaskPlanStep({
+        taskId: input.taskId,
+        stepId: input.stepId.trim(),
+        ...(input.status !== undefined ? { status: input.status } : {}),
+        ...(typeof input.title === 'string' ? { title: input.title } : {}),
+        ...(evidence !== undefined ? { evidence } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+      });
+    }
+
+    case 'taskPlanAddStep':
+    case 'task.planAddStep': {
+      if (!isTaskId(input.taskId)) {
+        throw new TailAgentError('INVALID_TASK_ID', `Invalid taskId: ${String(input.taskId)}`, 400);
+      }
+      if (typeof input.title !== 'string' || !input.title.trim()) {
+        throw new TailAgentError('INVALID_PLAN_STEP', 'title is required', 400);
+      }
+      if (input.status !== undefined && !isTaskPlanStepStatus(input.status)) {
+        throw new TailAgentError('INVALID_PLAN_STEP_STATUS', `Invalid plan step status: ${String(input.status)}`, 400);
+      }
+      return node.addTaskPlanStep({
+        taskId: input.taskId,
+        title: input.title,
+        ...(input.status !== undefined ? { status: input.status } : {}),
+        ...(typeof input.evidence === 'string' ? { evidence: input.evidence } : {}),
+        ...(typeof input.addedDynamically === 'boolean' ? { addedDynamically: input.addedDynamically } : {}),
+      });
+    }
+
     case 'nodeSettingsGet':
       return node.getNodeSettings();
 
@@ -726,7 +782,9 @@ const VALID_ACTIONS = new Set<string>([
   'stopAgentTurn',
   'decideAgentToolApproval',
   'playbookList',
+  'playbook.list',
   'playbookGet',
+  'playbook.get',
   'workspaceList',
   'workspaceDiscover',
   'workspaceRefresh',
@@ -740,6 +798,10 @@ const VALID_ACTIONS = new Set<string>([
   'taskConfirm',
   'taskCancel',
   'taskStop',
+  'taskPlanUpdateStep',
+  'task.planUpdateStep',
+  'taskPlanAddStep',
+  'task.planAddStep',
   'nodeSettingsGet',
   'nodeSettingsUpdate',
   'fleetSnapshot',

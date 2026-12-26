@@ -38,6 +38,7 @@ export interface ProposedBrainPlan {
   readonly branchSlug?: string | null;
   readonly executionBrief: string;
   readonly reasoning: string;
+  readonly planSteps?: readonly { readonly id?: string; readonly title: string; readonly status?: string }[];
 }
 
 export type SessionAction =

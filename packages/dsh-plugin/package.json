@@ -1,6 +1,6 @@
 {
   "name": "dsh-tailagent",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "In-process DeepSeek Harness plugin for zero-daemon Tailnet and LAN peer pairing, unified human+agent rooms, and mention-only wake routing.",
   "license": "MIT",
   "type": "module",

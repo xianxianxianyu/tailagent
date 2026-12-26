@@ -3,7 +3,12 @@ import { IconInfoOutlineRegular, IconWarningOutlineRegular, Toast } from '@deeps
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client';
 import type { SnapshotSelectorHook } from '@deepseek-ai/dsh-client-store';
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client';
-import type { AgentToolApprovalDecision, GuestAgentPolicy, NodeAgentSettings } from '../../shared/api.ts';
+import type {
+  AgentToolApprovalDecision,
+  GuestAgentPolicy,
+  NodeAgentSettings,
+  TaskPlanStepStatus,
+} from '../../shared/api.ts';
 import type { TailAgentClientState, TailAgentClientStore } from '../store.ts';
 import type { TailAgentLocaleKey } from '../locales.ts';
 import { formatTemplate, resolveActiveRoom } from '../utils.ts';
@@ -81,9 +86,14 @@ export function TailAgentApp({
   });
   const [dismatchTarget, setDismatchTarget] = useState<{ peerId: string; name: string } | null>(null);
   const [mentionReq, setMentionReq] = useState<{ handle: string; seq: number } | null>(null);
+  const [insertTextReq, setInsertTextReq] = useState<{ text: string; seq: number } | null>(null);
 
   const requestMention = useCallback((handle: string) => {
     setMentionReq((prev) => ({ handle, seq: (prev?.seq ?? 0) + 1 }));
+  }, []);
+
+  const requestInsertText = useCallback((text: string) => {
+    setInsertTextReq((prev) => ({ text, seq: (prev?.seq ?? 0) + 1 }));
   }, []);
 
   const handleQuickGenerateCode = useCallback(async () => {
@@ -335,6 +345,37 @@ export function TailAgentApp({
     }
   }, [store, t]);
 
+  const handleUpdatePlanStep = useCallback(async (input: {
+    readonly taskId: string;
+    readonly stepId: string;
+    readonly status?: TaskPlanStepStatus;
+    readonly title?: string;
+    readonly evidence?: string | null;
+    readonly durationMs?: number | null;
+  }) => {
+    try {
+      return await store.updateTaskPlanStep(input);
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+      throw err;
+    }
+  }, [store]);
+
+  const handleAddPlanStep = useCallback(async (input: {
+    readonly taskId: string;
+    readonly title: string;
+    readonly status?: TaskPlanStepStatus;
+    readonly evidence?: string;
+    readonly addedDynamically?: boolean;
+  }) => {
+    try {
+      return await store.addTaskPlanStep(input);
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+      throw err;
+    }
+  }, [store]);
+
   const handleTriggerBlindReview = useCallback(async (parentTaskId: string, targetPeerId?: string) => {
     try {
       await store.triggerBlindReview({
@@ -572,7 +613,6 @@ export function TailAgentApp({
             onOpenJoinLanRoom={() => setJoinLanOpen(true)}
             onOpenBindWorkspace={() => setBindWsOpen(true)}
             onUnbindWorkspace={(roomId, workspaceId) => void handleUnbindWorkspace(roomId, workspaceId)}
-            onOpenWorkspacesTab={() => store.setRightDrawerTab('workspaces')}
             onOpenFleet={() => store.setActiveView('fleet')}
             onOpenSettings={() => store.setActiveView('settings')}
           />
@@ -586,14 +626,17 @@ export function TailAgentApp({
             memberDrawerOpen={showDrawer}
             rightDrawerTab={state.rightDrawerTab}
             taskCount={roomTasks.length}
-            workspaceCount={roomWorkspaces.length}
             insertMentionRequest={mentionReq}
+            insertTextRequest={insertTextReq}
             t={t}
             onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
             onOpenDrawerTab={store.openRightDrawerTab}
             onOpenCreateRoom={() => setCreateRoomOpen(true)}
             onOpenInvite={(tab = 'tailnet') => setInviteModal({ open: true, tab })}
             onOpenCloseRoom={() => setCloseRoomOpen(true)}
+            onRequestDismatch={(peerId, name) => setDismatchTarget({ peerId, name })}
+            onKickGuest={(roomId, peerId) => void handleKickGuest(roomId, peerId)}
+            onPromoteGuest={(roomId, peerId) => void handlePromoteGuest(roomId, peerId)}
             onChangeGuestPolicy={handleChangeGuestPolicy}
             onRevokeInvite={handleRevokeLanInvite}
             onApproveKnock={handleApproveKnock}
@@ -614,30 +657,30 @@ export function TailAgentApp({
               room={activeRoom}
               snapshot={state.snapshot}
               roomWorkspaces={roomWorkspaces}
-              localWorkspaces={state.snapshot?.workspaces ?? []}
               handSessions={state.snapshot?.handSessions ?? []}
+              workingAgents={state.agentStatusesByRoom[activeRoom.roomId] ?? []}
               tasks={roomTasks}
               selectedTaskId={selectedTaskId}
               taskDetailById={state.taskDetailById}
               playbooks={state.playbooks}
+              playbookDetailByName={state.playbookDetailByName}
               t={t}
               onSelectTab={store.setRightDrawerTab}
               onToggleExpand={store.toggleRightDrawerExpanded}
               onClose={store.toggleMemberDrawer}
-              onMention={requestMention}
-              onRequestDismatch={(peerId, name) => setDismatchTarget({ peerId, name })}
-              onKickGuest={(roomId, peerId) => void handleKickGuest(roomId, peerId)}
-              onPromoteGuest={(roomId, peerId) => void handlePromoteGuest(roomId, peerId)}
-              onBindWorkspace={(input) => handleBindWorkspace({ ...input, roomId: activeRoom.roomId })}
-              onUnbindWorkspace={(workspaceId) => handleUnbindWorkspace(activeRoom.roomId, workspaceId)}
               onSelectTask={(taskId) => store.selectTask(activeRoom.roomId, taskId)}
               onLoadTaskDetail={store.loadTaskDetail}
+              onLoadPlaybookDetail={(name) => store.loadPlaybookDetail(name)}
               onCreateTask={handleCreateTask}
               onReviseTask={handleReviseTask}
               onRequestMouthIterate={handleRequestMouthIterate}
               onConfirmTask={handleConfirmTask}
               onCancelTask={handleCancelTask}
               onStopTask={handleStopTask}
+              onUpdatePlanStep={handleUpdatePlanStep}
+              onAddPlanStep={handleAddPlanStep}
+              onInsertIntoChat={requestInsertText}
+              onNotify={(text, tone = 'info') => store.showToast(text, tone)}
               onTriggerBlindReview={handleTriggerBlindReview}
             />
           )}

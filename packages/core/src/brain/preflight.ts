@@ -34,6 +34,19 @@ export const BRAIN_EXECUTION_PLAN_JSON_SCHEMA = JSON.stringify({
     reasoning: {
       type: 'string',
     },
+    planSteps: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          title: { type: 'string' },
+          status: { type: 'string', enum: ['pending', 'in_progress', 'done', 'blocked', 'skipped'] },
+        },
+        required: ['title'],
+        additionalProperties: false,
+      },
+    },
   },
   required: ['workspaceDecision', 'sessionDecision', 'executionBrief', 'reasoning'],
   additionalProperties: false,
@@ -83,6 +96,19 @@ export function parseProposedBrainPlan(raw: unknown): ProposedBrainPlan | null {
   const branchSlug = typeof raw.branchSlug === 'string' && raw.branchSlug.trim()
     ? raw.branchSlug.trim()
     : null;
+  let planSteps: { id?: string; title: string; status?: string }[] | undefined;
+  if (Array.isArray(raw.planSteps)) {
+    const parsedSteps: { id?: string; title: string; status?: string }[] = [];
+    for (const item of raw.planSteps) {
+      if (!isRecord(item) || typeof item.title !== 'string' || !item.title.trim()) continue;
+      parsedSteps.push({
+        ...(typeof item.id === 'string' && item.id.trim() ? { id: item.id.trim() } : {}),
+        title: item.title.trim(),
+        ...(typeof item.status === 'string' && item.status.trim() ? { status: item.status.trim() } : {}),
+      });
+    }
+    if (parsedSteps.length > 0) planSteps = parsedSteps;
+  }
   return {
     workspaceDecision: wsDec,
     sessionDecision: sessDec,
@@ -90,6 +116,7 @@ export function parseProposedBrainPlan(raw: unknown): ProposedBrainPlan | null {
     branchSlug,
     executionBrief: brief,
     reasoning: reasoning || 'Brain preflight plan',
+    ...(planSteps !== undefined ? { planSteps } : {}),
   };
 }
 
@@ -217,6 +244,7 @@ function buildPreflightPrompt(input: BrainPreflightInput): string {
     '- branchSlug: short lowercase ASCII slug when creating a worktree, or null',
     '- executionBrief: concrete, grounded instructions referencing real files/commands you verified in this repo',
     '- reasoning: concise justification',
+    '- planSteps (optional): refined ordered Plan checklist preserving existing step ids/titles when grounded',
   );
 
   return parts.join('\n');

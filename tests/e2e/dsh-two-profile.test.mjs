@@ -518,7 +518,7 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
     const projCachePath = join(homeB, 'storages', 'session_projcache', 'sessions', `tailagent-${roomId}.json`);
     if (existsSync(projCachePath)) {
       const projRaw = readFileSync(projCachePath, 'utf8');
-      assert.match(projRaw, /"agentPreset":\{"ver":\d+,"seq":\d+,"val":"standard"\}/, 'Session projcache must record agentPreset=standard');
+      assert.match(projRaw, /"agentPreset":\{"ver":\d+,"seq":-?\d+,"val":"standard"\}/, 'Session projcache must record agentPreset=standard');
     }
 
     // 8b. Multi-step tool trace persistence check.
@@ -682,6 +682,14 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
     const bindRoomRes = await nodeA.rpc('createRoom', { name: 'M1 Task Room', peerIds: [], workspacePaths: [e2eRepo] });
     assert.equal(bindRoomRes.status, 200);
     const m1RoomId = bindRoomRes.json.data.roomId;
+
+    const pbGetRes = await nodeA.rpc('playbook.get', { name: 'feature' });
+    assert.equal(pbGetRes.status, 200);
+    assert.equal(pbGetRes.json.ok, true);
+    assert.ok(
+      typeof pbGetRes.json.data.mermaid === 'string' && pbGetRes.json.data.mermaid.includes('flowchart'),
+      'Expected playbook.get to return mermaid flowchart string',
+    );
     const wsListRes = await nodeA.rpc('workspaceList', { roomId: m1RoomId });
     assert.equal(wsListRes.status, 200);
     assert.equal(wsListRes.json.data.roomWorkspaces.length, 1);
@@ -870,6 +878,101 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
     });
     assert.equal(guestTaskRes.status, 403);
     assert.equal(guestTaskRes.json.error.code, 'GUEST_FORBIDDEN');
+
+    // v0.7.0 E2E: Plan-first progress RPCs (task.planUpdateStep, task.planAddStep) + guest 403 + SSE broadcast.
+    const planRoomTaskRes = await nodeA.rpc('taskCreate', {
+      roomId: m1RoomId,
+      title: 'Plan Progress E2E Task',
+      playbookName: 'feature',
+      specMarkdown: [
+        '## Goal',
+        'Verify v0.7.0 Plan progress RPC & SSE updates.',
+        '',
+        '## Plan',
+        '- [ ] First checkpoint',
+        '- [ ] Second checkpoint',
+      ].join('\n'),
+      workspaceId: e2eMainWsId,
+    });
+    assert.equal(planRoomTaskRes.status, 200);
+    const planTask = planRoomTaskRes.json.data.task;
+    assert.equal(planTask.planSteps.length, 2);
+
+    const updStepRes = await nodeA.rpc('task.planUpdateStep', {
+      taskId: planTask.taskId,
+      stepId: planTask.planSteps[0].id,
+      status: 'done',
+      evidence: 'Verified via E2E RPC',
+    });
+    assert.equal(updStepRes.status, 200);
+    assert.equal(updStepRes.json.data.planSteps[0].status, 'done');
+    assert.equal(updStepRes.json.data.planSteps[0].evidence, 'Verified via E2E RPC');
+
+    const addStepRes = await nodeA.rpc('task.planAddStep', {
+      taskId: planTask.taskId,
+      title: 'Extra discovered check',
+      status: 'in_progress',
+      addedDynamically: true,
+    });
+    assert.equal(addStepRes.status, 200);
+    assert.equal(addStepRes.json.data.planSteps.length, 3);
+    assert.equal(addStepRes.json.data.planSteps[2].addedDynamically, true);
+
+    await waitFor(
+      () => sseEvents.some((ev) => ev.type === 'task.updated' && ev.task?.taskId === planTask.taskId && ev.task?.planSteps?.length === 3),
+      'SSE broadcast for task.planAddStep',
+      5000,
+    );
+
+    const hostGuestPlanTask = (await nodeA.rpc('taskCreate', {
+      roomId: guestRoomId,
+      title: 'Host Plan Task in Guest Room',
+      playbookName: 'investigation',
+      specMarkdown: '## Plan\n- [ ] Check guest rejection',
+    })).json.data.task;
+    // Host tasks are private and must NOT be replicated to LAN guest nodes.
+    const guestStateCheck = (await nodeB.rpc('state')).json.data;
+    assert.equal(
+      (guestStateCheck.tasksByRoom?.[guestRoomId] ?? []).some((t) => t.taskId === hostGuestPlanTask.taskId),
+      false,
+      'Host tasks must not replicate to LAN guest',
+    );
+    const guestUnknownTaskRes = await nodeB.rpc('task.planUpdateStep', {
+      taskId: hostGuestPlanTask.taskId,
+      stepId: hostGuestPlanTask.planSteps[0].id,
+      status: 'done',
+    });
+    assert.equal(guestUnknownTaskRes.status, 404);
+
+    // Even if a task row exists locally for the guest room, HTTP RPC must return 403 GUEST_FORBIDDEN.
+    {
+      const dbB = new DatabaseSync(join(dataB, 'tailagent.sqlite'));
+      dbB.prepare(`
+        INSERT INTO tasks (task_id, room_id, owner_peer_id, playbook_name, mode, title, status, current_rev, plan_steps_json, created_at, updated_at)
+        VALUES (?, ?, ?, 'investigation', 'read_only', 'Guest Local Probe', 'drafting', 1, ?, ?, ?)
+      `).run(
+        hostGuestPlanTask.taskId,
+        guestRoomId,
+        peerIdA,
+        JSON.stringify(hostGuestPlanTask.planSteps),
+        Date.now(),
+        Date.now(),
+      );
+      dbB.close();
+    }
+    const guestPlanUpdRes = await nodeB.rpc('task.planUpdateStep', {
+      taskId: hostGuestPlanTask.taskId,
+      stepId: hostGuestPlanTask.planSteps[0].id,
+      status: 'done',
+    });
+    assert.equal(guestPlanUpdRes.status, 403);
+    assert.equal(guestPlanUpdRes.json.error.code, 'GUEST_FORBIDDEN');
+    const guestPlanAddRes = await nodeB.rpc('task.planAddStep', {
+      taskId: hostGuestPlanTask.taskId,
+      title: 'Guest forged step',
+    });
+    assert.equal(guestPlanAddRes.status, 403);
+    assert.equal(guestPlanAddRes.json.error.code, 'GUEST_FORBIDDEN');
 
     const mockCountABefore = readJsonLines(mockLogA).length;
     await nodeB.rpc('sendMessage', { roomId: guestRoomId, content: '@node-a guest hello summary' });

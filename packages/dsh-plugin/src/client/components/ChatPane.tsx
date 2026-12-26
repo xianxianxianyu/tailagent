@@ -8,10 +8,10 @@ import {
 } from 'react';
 import {
   Button,
+  IconBranchOutlineRegular,
+  IconChecklistOutlineRegular,
   IconCopyOutlineRegular,
-  IconFolderOpenOutlineRegular,
   IconPanelLeftOutlineRegular,
-  IconPlanOutlineRegular,
   IconPlusOutlineRegular,
   IconUsersOutlineRegular,
   IconWarningOutlineRegular,
@@ -52,6 +52,7 @@ import {
   shouldGroupMessage,
 } from '../utils.ts';
 import { ChainOfThoughtCard } from './ChainOfThoughtCard.tsx';
+import { MembersPopover } from './MembersPopover.tsx';
 import { MessageBody } from './MessageBody.tsx';
 
 interface ChatPaneProps {
@@ -63,14 +64,17 @@ interface ChatPaneProps {
   readonly memberDrawerOpen: boolean;
   readonly rightDrawerTab: TailAgentRightTab;
   readonly taskCount: number;
-  readonly workspaceCount: number;
   readonly insertMentionRequest: { readonly handle: string; readonly seq: number } | null;
+  readonly insertTextRequest: { readonly text: string; readonly seq: number } | null;
   readonly t: (key: TailAgentLocaleKey, vars?: Readonly<Record<string, string | number>>) => string;
   readonly onOpenMobileSidebar: () => void;
   readonly onOpenDrawerTab: (tab: TailAgentRightTab) => void;
   readonly onOpenCreateRoom: () => void;
   readonly onOpenInvite: (tab?: 'tailnet' | 'lan') => void;
   readonly onOpenCloseRoom: () => void;
+  readonly onRequestDismatch: (peerId: string, name: string) => void;
+  readonly onKickGuest: (roomId: string, peerId: string) => void;
+  readonly onPromoteGuest: (roomId: string, peerId: string) => void;
   readonly onChangeGuestPolicy: (roomId: string, policy: GuestAgentPolicy) => Promise<void>;
   readonly onRevokeInvite: (inviteId: string) => Promise<void>;
   readonly onApproveKnock: (knockId: string) => Promise<void>;
@@ -115,14 +119,17 @@ export function ChatPane({
   memberDrawerOpen,
   rightDrawerTab,
   taskCount,
-  workspaceCount,
   insertMentionRequest,
+  insertTextRequest,
   t,
   onOpenMobileSidebar,
   onOpenDrawerTab,
   onOpenCreateRoom,
   onOpenInvite,
   onOpenCloseRoom,
+  onRequestDismatch,
+  onKickGuest,
+  onPromoteGuest,
   onChangeGuestPolicy,
   onRevokeInvite,
   onApproveKnock,
@@ -139,10 +146,12 @@ export function ChatPane({
   const [cursorPos, setCursorPos] = useState(0);
   const [mentionIdx, setMentionIdx] = useState(0);
   const [showJumpLatest, setShowJumpLatest] = useState(false);
+  const [membersOpen, setMembersOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const feedRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const membersAnchorRef = useRef<HTMLDivElement>(null);
   const stickBottomRef = useRef(true);
   const lastRoomIdRef = useRef<string | null>(null);
 
@@ -236,6 +245,27 @@ export function ChatPane({
     if (!insertMentionRequest) return;
     insertMentionToken(insertMentionRequest.handle);
   }, [insertMentionRequest?.seq, insertMentionRequest?.handle, insertMentionToken]);
+
+  useEffect(() => {
+    if (!insertTextRequest) return;
+    const incoming = insertTextRequest.text;
+    setDraft((prev) => {
+      const next = prev.trim().length === 0 ? incoming : `${prev.trimEnd()}\n\n${incoming}`;
+      requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(next.length, next.length);
+          setCursorPos(next.length);
+        }
+      });
+      return next;
+    });
+  }, [insertTextRequest?.seq, insertTextRequest?.text]);
+
+  useEffect(() => {
+    setMembersOpen(false);
+  }, [room?.roomId]);
 
   const mentionQuery = useMemo(
     () => (room ? detectMentionQuery(draft, cursorPos) : null),
@@ -499,6 +529,34 @@ export function ChatPane({
               {t('room.closeRoom')}
             </Button>
           )}
+          <div className="ta-members-popover-anchor" ref={membersAnchorRef}>
+            <Tooltip label={t('room.membersToggle')} side="bottom">
+              <button
+                type="button"
+                className={`ta-drawer-toggle-btn${membersOpen ? ' ta-active' : ''}`}
+                data-testid="ta-toggle-members-btn"
+                aria-label={t('room.membersToggle')}
+                aria-expanded={membersOpen}
+                aria-haspopup="dialog"
+                onClick={() => setMembersOpen((v) => !v)}
+              >
+                <IconUsersOutlineRegular size={14} />
+                <span>{room.members.length}</span>
+              </button>
+            </Tooltip>
+            <MembersPopover
+              open={membersOpen}
+              room={room}
+              snapshot={snapshot}
+              anchorRef={membersAnchorRef}
+              t={t}
+              onClose={() => setMembersOpen(false)}
+              onMention={insertMentionToken}
+              onRequestDismatch={onRequestDismatch}
+              onKickGuest={onKickGuest}
+              onPromoteGuest={onPromoteGuest}
+            />
+          </div>
           <Tooltip label={t('room.drawerTasks')} side="bottom">
             <button
               type="button"
@@ -508,33 +566,20 @@ export function ChatPane({
               aria-pressed={memberDrawerOpen && rightDrawerTab === 'tasks'}
               onClick={() => onOpenDrawerTab('tasks')}
             >
-              <IconPlanOutlineRegular size={14} />
+              <IconChecklistOutlineRegular size={14} />
               <span>{taskCount}</span>
             </button>
           </Tooltip>
-          <Tooltip label={t('room.drawerWorkspaces')} side="bottom">
+          <Tooltip label={t('room.drawerPlaybooks')} side="bottom">
             <button
               type="button"
-              className={`ta-drawer-toggle-btn${memberDrawerOpen && rightDrawerTab === 'workspaces' ? ' ta-active' : ''}`}
-              data-testid="ta-open-workspaces-tab"
-              aria-label={t('room.drawerWorkspaces')}
-              aria-pressed={memberDrawerOpen && rightDrawerTab === 'workspaces'}
-              onClick={() => onOpenDrawerTab('workspaces')}
+              className={`ta-drawer-toggle-btn${memberDrawerOpen && rightDrawerTab === 'playbooks' ? ' ta-active' : ''}`}
+              data-testid="ta-open-playbooks-tab"
+              aria-label={t('room.drawerPlaybooks')}
+              aria-pressed={memberDrawerOpen && rightDrawerTab === 'playbooks'}
+              onClick={() => onOpenDrawerTab('playbooks')}
             >
-              <IconFolderOpenOutlineRegular size={14} />
-              <span>{workspaceCount}</span>
-            </button>
-          </Tooltip>
-          <Tooltip label={t('room.membersToggle')} side="bottom">
-            <button
-              type="button"
-              className={`ta-icon-btn${memberDrawerOpen && rightDrawerTab === 'members' ? ' ta-active' : ''}`}
-              data-testid="ta-toggle-members-btn"
-              aria-label={t('room.membersToggle')}
-              aria-pressed={memberDrawerOpen && rightDrawerTab === 'members'}
-              onClick={() => onOpenDrawerTab('members')}
-            >
-              <IconUsersOutlineRegular size={16} />
+              <IconBranchOutlineRegular size={14} />
             </button>
           </Tooltip>
         </div>

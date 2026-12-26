@@ -107,6 +107,7 @@ import {
   type TaskDetail,
   type TaskId,
   type TaskMode,
+  type TaskPlanStepStatus,
   type TaskRecord,
   type TaskRevisionAuthorKind,
   type TaskRevisionRecord,
@@ -1324,6 +1325,29 @@ export class TailAgentNode {
 
   releaseTaskWriteLock(taskId: TaskId): TaskRecord {
     return this.workspaceManager.releaseTaskWriteLock(taskId);
+  }
+
+  updateTaskPlanStep(input: {
+    readonly taskId: TaskId;
+    readonly stepId: string;
+    readonly status?: TaskPlanStepStatus;
+    readonly title?: string;
+    readonly evidence?: string | null;
+    readonly durationMs?: number | null;
+    readonly actorPeerId?: PeerId;
+  }): TaskRecord {
+    return this.workspaceManager.updateTaskPlanStep(input);
+  }
+
+  addTaskPlanStep(input: {
+    readonly taskId: TaskId;
+    readonly title: string;
+    readonly status?: TaskPlanStepStatus;
+    readonly evidence?: string;
+    readonly addedDynamically?: boolean;
+    readonly actorPeerId?: PeerId;
+  }): TaskRecord {
+    return this.workspaceManager.addTaskPlanStep(input);
   }
 
   getFleetSnapshot(): FleetSnapshot {

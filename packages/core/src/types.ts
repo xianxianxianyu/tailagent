@@ -347,6 +347,39 @@ export type TaskRevisionAuthorKind = 'mouth' | 'human' | 'brain';
 export type TaskVerdict = 'PASS' | 'PASS+NOTES' | 'FAIL';
 export type TaskReviewVerdict = 'approved' | 'changes_requested' | 'blocked';
 
+export type TaskPlanStepStatus = 'pending' | 'in_progress' | 'done' | 'blocked' | 'skipped';
+
+export function isTaskPlanStepStatus(value: unknown): value is TaskPlanStepStatus {
+  return (
+    value === 'pending' ||
+    value === 'in_progress' ||
+    value === 'done' ||
+    value === 'blocked' ||
+    value === 'skipped'
+  );
+}
+
+export interface TaskPlanStep {
+  readonly id: string;
+  readonly title: string;
+  readonly status: TaskPlanStepStatus;
+  readonly evidence?: string;
+  readonly durationMs?: number;
+  readonly addedDynamically?: boolean;
+  readonly updatedAt: number;
+}
+
+export interface TaskPlanProgress {
+  readonly total: number;
+  readonly activeTotal: number;
+  readonly doneCount: number;
+  readonly inProgressCount: number;
+  readonly blockedCount: number;
+  readonly skippedCount: number;
+  readonly addedCount: number;
+  readonly percent: number | null;
+}
+
 export function isTaskReviewVerdict(value: unknown): value is TaskReviewVerdict {
   return value === 'approved' || value === 'changes_requested' || value === 'blocked';
 }
@@ -482,6 +515,7 @@ export interface TaskRecord {
   readonly mergeRetryCount: number;
   readonly summary: string | null;
   readonly errorMessage: string | null;
+  readonly planSteps: readonly TaskPlanStep[];
   readonly createdAt: number;
   readonly updatedAt: number;
 }

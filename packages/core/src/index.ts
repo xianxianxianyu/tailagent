@@ -9,6 +9,7 @@ export * from './rooms.ts';
 export * from './discovery/mdns.ts';
 export * from './discovery/tailscale.ts';
 export * from './workspace-store.ts';
+export * from './plan-progress.ts';
 export * from './playbooks.ts';
 export * from './workspaces.ts';
 export * from './hand/agy-protocol.ts';

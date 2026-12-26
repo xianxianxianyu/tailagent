@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { parsePlanStepsFromMarkdown, parseTaskPlanStepsJson } from './plan-progress.ts';
 import {
   isAuditId,
   isHandSessionId,
@@ -37,6 +38,8 @@ import {
   type TaskDetail,
   type TaskId,
   type TaskMode,
+  type TaskPlanStep,
+  type TaskPlanStepStatus,
   type TaskRecord,
   type TaskReviewVerdict,
   type TaskRevisionAuthorKind,
@@ -214,6 +217,7 @@ function rowToTask(row: unknown): TaskRecord {
     mergeRetryCount: asNumber(row.merge_retry_count, 0),
     summary: asNullableString(row.summary),
     errorMessage: asNullableString(row.error_message),
+    planSteps: parseTaskPlanStepsJson(row.plan_steps_json),
     createdAt: asNumber(row.created_at),
     updatedAt: asNumber(row.updated_at),
   };
@@ -354,6 +358,7 @@ export interface CreateTaskDraftInput {
   readonly specMarkdown: string;
   readonly briefMarkdown?: string | null;
   readonly changeNote?: string | null;
+  readonly planSteps?: readonly TaskPlanStep[];
   readonly nowMs: number;
 }
 
@@ -370,6 +375,7 @@ export interface ReviseTaskCasInput {
   readonly baseBranch?: string | null;
   readonly mode?: TaskMode;
   readonly changeNote?: string | null;
+  readonly planSteps?: readonly TaskPlanStep[];
   readonly nowMs: number;
 }
 
@@ -664,6 +670,7 @@ export class WorkspaceTaskStore {
   createTaskWithInitialRevision(input: CreateTaskDraftInput): TaskDetail {
     return this.withTransaction(() => {
       const taskId = input.taskId ?? makeTaskId();
+      const planSteps = input.planSteps ?? parsePlanStepsFromMarkdown(input.specMarkdown, { nowMs: input.nowMs });
       try {
         this.db.prepare(`
           INSERT INTO tasks (
@@ -671,8 +678,8 @@ export class WorkspaceTaskStore {
             owner_peer_id, target_peer_id, remote_task_id,
             playbook_name, mode, title, status, current_rev, confirmed_rev,
             workspace_id, write_lock_held, author_hand_session_id, author_external_conv_id,
-            head_sha, patch_id, base_branch, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            head_sha, patch_id, base_branch, plan_steps_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           taskId,
           input.roomId,
@@ -694,6 +701,7 @@ export class WorkspaceTaskStore {
           input.headSha ?? null,
           input.patchId ?? null,
           input.baseBranch ?? null,
+          JSON.stringify(planSteps),
           input.nowMs,
           input.nowMs,
         );
@@ -790,12 +798,17 @@ export class WorkspaceTaskStore {
         input.nowMs,
       );
 
+      const nextPlanSteps = input.planSteps ?? parsePlanStepsFromMarkdown(input.specMarkdown, {
+        priorSteps: existing.planSteps,
+        nowMs: input.nowMs,
+      });
+
       try {
         this.db.prepare(`
           UPDATE tasks
           SET title = ?, playbook_name = ?, mode = ?, workspace_id = ?,
               depends_on_task_id = ?, base_branch = ?,
-              status = ?, current_rev = ?, confirmed_rev = ?, updated_at = ?
+              status = ?, current_rev = ?, confirmed_rev = ?, plan_steps_json = ?, updated_at = ?
           WHERE task_id = ?
         `).run(
           nextTitle,
@@ -807,6 +820,7 @@ export class WorkspaceTaskStore {
           nextStatus,
           nextRev,
           nextConfirmedRev,
+          JSON.stringify(nextPlanSteps),
           input.nowMs,
           existing.taskId,
         );
@@ -1031,6 +1045,7 @@ export class WorkspaceTaskStore {
       readonly mergeRetryCount?: number;
       readonly summary?: string | null;
       readonly errorMessage?: string | null;
+      readonly planSteps?: readonly TaskPlanStep[];
       readonly updatedAt: number;
     },
   ): TaskRecord {
@@ -1072,6 +1087,7 @@ export class WorkspaceTaskStore {
         : existing.mergeRetryCount;
       const nextSummary = patch.summary !== undefined ? patch.summary : existing.summary;
       const nextError = patch.errorMessage !== undefined ? patch.errorMessage : existing.errorMessage;
+      const nextPlanStepsJson = JSON.stringify(patch.planSteps !== undefined ? patch.planSteps : existing.planSteps);
       try {
         this.db.prepare(`
           UPDATE tasks
@@ -1082,7 +1098,7 @@ export class WorkspaceTaskStore {
               verdict = ?, review_verdict = ?, blind_review_verified = ?,
               verifier_peer_id = ?, verifier_hand_session_id = ?, verifier_external_conv_id = ?,
               needs_reverify = ?, merge_commit_sha = ?, merge_conflict_files_json = ?, merge_retry_count = ?,
-              summary = ?, error_message = ?, updated_at = ?
+              summary = ?, error_message = ?, plan_steps_json = ?, updated_at = ?
           WHERE task_id = ?
         `).run(
           nextStatus,
@@ -1110,6 +1126,7 @@ export class WorkspaceTaskStore {
           nextRetryCount,
           nextSummary,
           nextError,
+          nextPlanStepsJson,
           patch.updatedAt,
           taskId,
         );
@@ -1124,6 +1141,99 @@ export class WorkspaceTaskStore {
         throw err;
       }
       return this.getTask(taskId)!;
+    });
+  }
+
+  updateTaskPlanStep(input: {
+    readonly taskId: TaskId;
+    readonly stepId: string;
+    readonly status?: TaskPlanStepStatus;
+    readonly title?: string;
+    readonly evidence?: string | null;
+    readonly durationMs?: number | null;
+    readonly nowMs: number;
+  }): TaskRecord {
+    return this.withTransaction(() => {
+      const existing = this.getTask(input.taskId);
+      if (!existing) {
+        throw new TailAgentError('TASK_NOT_FOUND', `Task not found: ${input.taskId}`, 404);
+      }
+      const idx = existing.planSteps.findIndex((s) => s.id === input.stepId);
+      if (idx === -1) {
+        throw new TailAgentError('PLAN_STEP_NOT_FOUND', `Plan step not found: ${input.stepId}`, 404);
+      }
+      const prev = existing.planSteps[idx]!;
+      const nextStatus = input.status ?? prev.status;
+      const nextTitle = input.title !== undefined ? input.title.trim().slice(0, 240) : prev.title;
+      if (!nextTitle) {
+        throw new TailAgentError('INVALID_PLAN_STEP', 'Plan step title cannot be empty', 400);
+      }
+      const nextEvidence =
+        input.evidence === null
+          ? undefined
+          : input.evidence !== undefined
+            ? (input.evidence.trim() ? input.evidence.trim().slice(0, 400) : undefined)
+            : prev.evidence;
+      const nextDurationMs =
+        input.durationMs === null
+          ? undefined
+          : input.durationMs !== undefined && Number.isFinite(input.durationMs) && input.durationMs >= 0
+            ? Math.round(input.durationMs)
+            : (prev.status === 'in_progress' && (nextStatus === 'done' || nextStatus === 'blocked') && prev.updatedAt > 0
+                ? Math.max(0, input.nowMs - prev.updatedAt)
+                : prev.durationMs);
+
+      const nextSteps = existing.planSteps.map((step, i) =>
+        i === idx
+          ? {
+              id: prev.id,
+              title: nextTitle,
+              status: nextStatus,
+              ...(nextEvidence !== undefined ? { evidence: nextEvidence } : {}),
+              ...(nextDurationMs !== undefined ? { durationMs: nextDurationMs } : {}),
+              ...(prev.addedDynamically ? { addedDynamically: true } : {}),
+              updatedAt: input.nowMs,
+            }
+          : step,
+      );
+      this.db.prepare('UPDATE tasks SET plan_steps_json = ?, updated_at = ? WHERE task_id = ?')
+        .run(JSON.stringify(nextSteps), input.nowMs, input.taskId);
+      return this.getTask(input.taskId)!;
+    });
+  }
+
+  addTaskPlanStep(input: {
+    readonly taskId: TaskId;
+    readonly title: string;
+    readonly status?: TaskPlanStepStatus;
+    readonly evidence?: string;
+    readonly addedDynamically: boolean;
+    readonly nowMs: number;
+  }): TaskRecord {
+    return this.withTransaction(() => {
+      const existing = this.getTask(input.taskId);
+      if (!existing) {
+        throw new TailAgentError('TASK_NOT_FOUND', `Task not found: ${input.taskId}`, 404);
+      }
+      const cleanTitle = input.title.replace(/\s+/g, ' ').trim();
+      if (!cleanTitle || cleanTitle.length > 240) {
+        throw new TailAgentError('INVALID_PLAN_STEP', 'Plan step title must be 1–240 characters', 400);
+      }
+      const usedIds = new Set(existing.planSteps.map((s) => s.id));
+      let n = 1;
+      while (usedIds.has(`step_${n}`)) n += 1;
+      const newStep: TaskPlanStep = {
+        id: `step_${n}`,
+        title: cleanTitle,
+        status: input.status ?? 'pending',
+        ...(input.evidence?.trim() ? { evidence: input.evidence.trim().slice(0, 400) } : {}),
+        ...(input.addedDynamically ? { addedDynamically: true } : {}),
+        updatedAt: input.nowMs,
+      };
+      const nextSteps = [...existing.planSteps, newStep];
+      this.db.prepare('UPDATE tasks SET plan_steps_json = ?, updated_at = ? WHERE task_id = ?')
+        .run(JSON.stringify(nextSteps), input.nowMs, input.taskId);
+      return this.getTask(input.taskId)!;
     });
   }
 

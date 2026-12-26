@@ -62,6 +62,9 @@ import type {
   TailAgentStateSnapshot,
   TaskDetail,
   TaskMode,
+  TaskPlanProgress,
+  TaskPlanStep,
+  TaskPlanStepStatus,
   TaskRecord,
   TaskReviewVerdict,
   TaskRevisionAuthorKind,
@@ -136,6 +139,9 @@ export type {
   TailAgentStateSnapshot,
   TaskDetail,
   TaskMode,
+  TaskPlanProgress,
+  TaskPlanStep,
+  TaskPlanStepStatus,
   TaskRecord,
   TaskReviewVerdict,
   TaskRevisionAuthorKind,
@@ -291,7 +297,15 @@ export interface TailAgentRpcMap {
     input: { readonly query?: string; readonly refresh?: boolean };
     output: PlaybookListResult;
   };
+  'playbook.list': {
+    input: { readonly query?: string; readonly refresh?: boolean };
+    output: PlaybookListResult;
+  };
   playbookGet: {
+    input: { readonly name: string; readonly refresh?: boolean };
+    output: PlaybookDetail;
+  };
+  'playbook.get': {
     input: { readonly name: string; readonly refresh?: boolean };
     output: PlaybookDetail;
   };
@@ -383,6 +397,48 @@ export interface TailAgentRpcMap {
   };
   taskStop: {
     input: { readonly taskId: string };
+    output: TaskRecord;
+  };
+  taskPlanUpdateStep: {
+    input: {
+      readonly taskId: string;
+      readonly stepId: string;
+      readonly status?: TaskPlanStepStatus;
+      readonly title?: string;
+      readonly evidence?: string | null;
+      readonly durationMs?: number | null;
+    };
+    output: TaskRecord;
+  };
+  'task.planUpdateStep': {
+    input: {
+      readonly taskId: string;
+      readonly stepId: string;
+      readonly status?: TaskPlanStepStatus;
+      readonly title?: string;
+      readonly evidence?: string | null;
+      readonly durationMs?: number | null;
+    };
+    output: TaskRecord;
+  };
+  taskPlanAddStep: {
+    input: {
+      readonly taskId: string;
+      readonly title: string;
+      readonly status?: TaskPlanStepStatus;
+      readonly evidence?: string;
+      readonly addedDynamically?: boolean;
+    };
+    output: TaskRecord;
+  };
+  'task.planAddStep': {
+    input: {
+      readonly taskId: string;
+      readonly title: string;
+      readonly status?: TaskPlanStepStatus;
+      readonly evidence?: string;
+      readonly addedDynamically?: boolean;
+    };
     output: TaskRecord;
   };
   nodeSettingsGet: {

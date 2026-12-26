@@ -1,6 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Button,
+  IconCheckCircleFillRegular,
+  IconChevronDownOutlineRegular,
+  IconChevronRightOutlineRegular,
+  IconClockOutlineRegular,
   IconEditOutlineRegular,
   IconPlayOutlineRegular,
   IconPlusOutlineRegular,
@@ -14,18 +18,22 @@ import {
   type MarkdownLabels,
 } from '@deepseek-ai/dsh-client-ui-primitives/client';
 import type {
+  AgentStatusEvent,
   HandSessionRecord,
   PlaybookListResult,
   Room,
   RoomWorkspaceBindingView,
   TaskDetail,
+  TaskPlanStep,
+  TaskPlanStepStatus,
   TaskRecord,
   TaskRevisionRecord,
   TaskStatus,
 } from '../../shared/api.ts';
+import { computeTaskPlanProgress, parsePlanStepsFromMarkdown } from '../../shared/plan-progress.ts';
 import type { TailAgentLocaleKey } from '../locales.ts';
 import { TailAgentClientError } from '../transport.ts';
-import { computeSimpleLineDiff, formatTemplate } from '../utils.ts';
+import { computeSimpleLineDiff, formatDurationMMSS, formatTemplate } from '../utils.ts';
 
 interface TaskSpecPanelProps {
   readonly room: Room;
@@ -34,6 +42,7 @@ interface TaskSpecPanelProps {
   readonly taskDetailById: Readonly<Record<string, TaskDetail>>;
   readonly roomWorkspaces: readonly RoomWorkspaceBindingView[];
   readonly handSessions: readonly HandSessionRecord[];
+  readonly workingAgents?: readonly AgentStatusEvent[];
   readonly playbooks: PlaybookListResult | null;
   readonly isGuest: boolean;
   readonly t: (key: TailAgentLocaleKey, vars?: Readonly<Record<string, string | number>>) => string;
@@ -59,6 +68,21 @@ interface TaskSpecPanelProps {
   readonly onConfirmTask: (taskId: string, expectedRev: number) => Promise<TaskRecord>;
   readonly onCancelTask: (taskId: string) => Promise<TaskRecord>;
   readonly onStopTask: (taskId: string) => Promise<TaskRecord>;
+  readonly onUpdatePlanStep?: (input: {
+    readonly taskId: string;
+    readonly stepId: string;
+    readonly status?: TaskPlanStepStatus;
+    readonly title?: string;
+    readonly evidence?: string | null;
+    readonly durationMs?: number | null;
+  }) => Promise<TaskRecord>;
+  readonly onAddPlanStep?: (input: {
+    readonly taskId: string;
+    readonly title: string;
+    readonly status?: TaskPlanStepStatus;
+    readonly evidence?: string;
+    readonly addedDynamically?: boolean;
+  }) => Promise<TaskRecord>;
   readonly onTriggerBlindReview?: (parentTaskId: string, targetPeerId?: string) => Promise<void>;
 }
 
@@ -91,6 +115,17 @@ function taskStatusMeta(
   return { label: t('task.statusCancelled'), tone: 'danger' };
 }
 
+function formatStepDuration(durationMs: number): string {
+  if (durationMs < 1000) return `${Math.max(1, Math.round(durationMs))}ms`;
+  const totalSecs = durationMs / 1000;
+  if (totalSecs < 60) {
+    return totalSecs < 10 ? `${totalSecs.toFixed(1)}s` : `${Math.round(totalSecs)}s`;
+  }
+  const mins = Math.floor(totalSecs / 60);
+  const secs = Math.round(totalSecs % 60);
+  return `${mins}m ${secs}s`;
+}
+
 function defaultSpecTemplate(playbookName: string, workspaceLabel: string): string {
   return [
     '## Goal',
@@ -102,13 +137,39 @@ function defaultSpecTemplate(playbookName: string, workspaceLabel: string): stri
     '## Target Workspace',
     `- ${workspaceLabel || '(bind a workspace to this room)'}`,
     '',
-    '## Acceptance Criteria',
-    '- Concrete observable verification step 1',
-    '- Concrete observable verification step 2',
-    '',
-    '## Constraints',
-    '- Keep changes scoped and reversible',
+    '## Plan',
+    '- [ ] Inspect relevant subsystem and confirm constraints',
+    '- [ ] Implement minimal scoped change',
+    '- [ ] Verify behavior on the real surface',
   ].join('\n');
+}
+
+function defaultModeForStatus(status: TaskStatus): 'plan' | 'preview' {
+  return status === 'drafting' || status === 'ready' ? 'preview' : 'plan';
+}
+
+function PlanStatusIcon({ status }: { readonly status: TaskPlanStepStatus }) {
+  if (status === 'done') {
+    return (
+      <span className="ta-plan-icon ta-plan-icon-done" aria-hidden="true">
+        <IconCheckCircleFillRegular size={14} />
+      </span>
+    );
+  }
+  if (status === 'in_progress') {
+    return <span className="ta-plan-icon ta-plan-icon-running" aria-hidden="true" />;
+  }
+  if (status === 'blocked') {
+    return (
+      <span className="ta-plan-icon ta-plan-icon-blocked" aria-hidden="true">
+        <IconWarningOutlineRegular size={13} />
+      </span>
+    );
+  }
+  if (status === 'skipped') {
+    return <span className="ta-plan-icon ta-plan-icon-skipped" aria-hidden="true">—</span>;
+  }
+  return <span className="ta-plan-icon ta-plan-icon-pending" aria-hidden="true" />;
 }
 
 export function TaskSpecPanel({
@@ -118,6 +179,7 @@ export function TaskSpecPanel({
   taskDetailById,
   roomWorkspaces,
   handSessions,
+  workingAgents = [],
   playbooks,
   isGuest,
   t,
@@ -129,6 +191,8 @@ export function TaskSpecPanel({
   onConfirmTask,
   onCancelTask,
   onStopTask,
+  onUpdatePlanStep,
+  onAddPlanStep,
   onTriggerBlindReview,
 }: TaskSpecPanelProps) {
   const effectiveSelectedId =
@@ -150,7 +214,9 @@ export function TaskSpecPanel({
   );
   const [submitting, setSubmitting] = useState(false);
 
-  const [mode, setMode] = useState<'preview' | 'edit' | 'diff'>('preview');
+  const [mode, setMode] = useState<'plan' | 'preview' | 'edit' | 'diff'>(() =>
+    selectedTask ? defaultModeForStatus(selectedTask.status) : 'preview',
+  );
   const [viewedRev, setViewedRev] = useState<number | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [editPlaybook, setEditPlaybook] = useState('');
@@ -160,6 +226,9 @@ export function TaskSpecPanel({
   const [editBaseRev, setEditBaseRev] = useState<number>(1);
   const [conflict, setConflict] = useState<ConflictBannerState | null>(null);
   const [mouthPrompt, setMouthPrompt] = useState('');
+  const [expandedStepIds, setExpandedStepIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [newStepTitle, setNewStepTitle] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const markdownLabels = useMemo<MarkdownLabels>(
     () => ({
@@ -184,6 +253,12 @@ export function TaskSpecPanel({
   }, [effectiveSelectedId, taskDetailById, onLoadDetail]);
 
   useEffect(() => {
+    if (!selectedTask) return;
+    setMode(defaultModeForStatus(selectedTask.status));
+    setExpandedStepIds(new Set());
+  }, [selectedTask?.taskId]);
+
+  useEffect(() => {
     if (!detail) return;
     setViewedRev(detail.task.currentRev);
     setConflict(null);
@@ -194,6 +269,21 @@ export function TaskSpecPanel({
       setNewWorkspaceId(roomWorkspaces[0].workspaceId);
     }
   }, [creating, newWorkspaceId, roomWorkspaces]);
+
+  const isRunning = Boolean(
+    selectedTask &&
+    (selectedTask.status === 'dispatching' ||
+      selectedTask.status === 'running' ||
+      selectedTask.status === 'awaiting_approval' ||
+      selectedTask.status === 'verifying'),
+  );
+
+  useEffect(() => {
+    if (!isRunning) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [isRunning, selectedTask?.taskId]);
 
   const playbookOptions = playbooks?.playbooks?.length
     ? playbooks.playbooks.map((p) => p.name)
@@ -211,6 +301,23 @@ export function TaskSpecPanel({
     if (!activeRevision || !prevRevision) return [];
     return computeSimpleLineDiff(prevRevision.specMarkdown, activeRevision.specMarkdown);
   }, [activeRevision?.specMarkdown, prevRevision?.specMarkdown]);
+
+  const planSteps: readonly TaskPlanStep[] = selectedTask?.planSteps ?? [];
+  const planProgress = useMemo(() => computeTaskPlanProgress(planSteps), [planSteps]);
+  const draftDetectedCount = useMemo(() => {
+    if (mode === 'edit') return parsePlanStepsFromMarkdown(editMarkdown).length;
+    if (creating) return parsePlanStepsFromMarkdown(newSpec).length;
+    return planSteps.length;
+  }, [mode, editMarkdown, creating, newSpec, planSteps.length]);
+
+  const liveStepCount = useMemo(
+    () => workingAgents.reduce((sum, a) => sum + (a.trace?.steps.length ?? 0), 0),
+    [workingAgents],
+  );
+
+  const elapsedSecs = selectedTask
+    ? Math.max(0, Math.floor(((isRunning ? nowMs : selectedTask.updatedAt) - selectedTask.createdAt) / 1000))
+    : 0;
 
   const startEdit = () => {
     if (!detail || !latestRevision) return;
@@ -305,6 +412,7 @@ export function TaskSpecPanel({
     setSubmitting(true);
     try {
       await onConfirmTask(detail.task.taskId, detail.task.currentRev);
+      setMode('plan');
     } catch (err) {
       handleConflictError(err);
     } finally {
@@ -323,6 +431,46 @@ export function TaskSpecPanel({
     }
   };
 
+  const toggleExpandStep = (stepId: string) => {
+    setExpandedStepIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(stepId)) next.delete(stepId);
+      else next.add(stepId);
+      return next;
+    });
+  };
+
+  const handleToggleStepDone = async (step: TaskPlanStep) => {
+    if (!selectedTask || !onUpdatePlanStep || isGuest || isTerminal) return;
+    const nextStatus: TaskPlanStepStatus = step.status === 'done' ? 'pending' : 'done';
+    setSubmitting(true);
+    try {
+      await onUpdatePlanStep({
+        taskId: selectedTask.taskId,
+        stepId: step.id,
+        status: nextStatus,
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleAddStep = async () => {
+    if (!selectedTask || !onAddPlanStep || !newStepTitle.trim() || isGuest || isTerminal) return;
+    setSubmitting(true);
+    try {
+      await onAddPlanStep({
+        taskId: selectedTask.taskId,
+        title: newStepTitle.trim(),
+        status: 'pending',
+        addedDynamically: true,
+      });
+      setNewStepTitle('');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const workspaceBoundForTask = Boolean(
     selectedTask?.workspaceId && roomWorkspaces.some((b) => b.workspaceId === selectedTask.workspaceId),
   );
@@ -332,13 +480,7 @@ export function TaskSpecPanel({
       selectedTask.status === 'cancelled' ||
       selectedTask.status === 'archived'),
   );
-  const isRunning = Boolean(
-    selectedTask &&
-    (selectedTask.status === 'dispatching' ||
-      selectedTask.status === 'running' ||
-      selectedTask.status === 'awaiting_approval' ||
-      selectedTask.status === 'verifying'),
-  );
+  const isDraftState = Boolean(selectedTask && (selectedTask.status === 'drafting' || selectedTask.status === 'ready'));
   const canConfirm = Boolean(
     !isGuest &&
     selectedTask &&
@@ -370,6 +512,7 @@ export function TaskSpecPanel({
           {tasks.map((task) => {
             const meta = taskStatusMeta(task.status, t);
             const active = task.taskId === effectiveSelectedId && !creating;
+            const prog = computeTaskPlanProgress(task.planSteps);
             return (
               <button
                 key={task.taskId}
@@ -383,8 +526,19 @@ export function TaskSpecPanel({
               >
                 <span className="ta-task-pill-title">{task.title}</span>
                 <span className="ta-task-pill-meta">
-                  <Tag tone={meta.tone}>{meta.label}</Tag>
-                  <span className="ta-mono-muted">rev {task.currentRev}</span>
+                  {prog.activeTotal > 0 && prog.percent !== null ? (
+                    <span className="ta-plan-mini-wrap" data-testid={`ta-task-mini-progress-${task.taskId}`}>
+                      <span className="ta-plan-mini-bar">
+                        <span className="ta-plan-mini-fill" style={{ width: `${prog.percent}%` }} />
+                      </span>
+                      <span className="ta-mono-muted">{prog.doneCount}/{prog.activeTotal}</span>
+                    </span>
+                  ) : (
+                    <>
+                      <Tag tone={meta.tone}>{meta.label}</Tag>
+                      <span className="ta-mono-muted">rev {task.currentRev}</span>
+                    </>
+                  )}
                 </span>
               </button>
             );
@@ -447,7 +601,14 @@ export function TaskSpecPanel({
             </div>
           </div>
           <div className="ta-field">
-            <label className="ta-field-label" htmlFor="ta-new-task-spec">{t('task.specLabel')}</label>
+            <div className="ta-field-label-row">
+              <label className="ta-field-label" htmlFor="ta-new-task-spec">{t('task.specLabel')}</label>
+              {draftDetectedCount > 0 && (
+                <span className="ta-plan-detected-chip">
+                  {formatTemplate(t('task.planDetectedChip'), { count: draftDetectedCount })}
+                </span>
+              )}
+            </div>
             <textarea
               id="ta-new-task-spec"
               data-testid="ta-new-task-spec"
@@ -476,7 +637,8 @@ export function TaskSpecPanel({
         <div className="ta-empty-hint">{t('room.noTasksYet')}</div>
       ) : (
         <div className="ta-task-detail">
-          <div className="ta-task-detail-head">
+          {/* Quantified Plan-First Progress Header */}
+          <div className="ta-plan-progress-card" data-testid="ta-plan-progress-card">
             <div className="ta-task-detail-title">{selectedTask.title}</div>
             <div className="ta-chip-row">
               {(() => {
@@ -484,57 +646,94 @@ export function TaskSpecPanel({
                 return <Tag tone={meta.tone}>{meta.label}</Tag>;
               })()}
               <Tag tone="info">{selectedTask.playbookName}</Tag>
-              <Tag tone={selectedTask.mode === 'read_only' ? 'neutral' : 'warning'}>{selectedTask.mode}</Tag>
-              {selectedTask.workspaceId && (() => {
-                const ws = roomWorkspaces.find((b) => b.workspaceId === selectedTask.workspaceId);
-                return ws ? (
-                  <Tag tone="neutral">{ws.projectName} · {ws.workspace.kind}</Tag>
-                ) : null;
-              })()}
+              {boundWorkspace && (
+                <Tag tone={boundWorkspace.workspace.kind === 'main' ? 'neutral' : 'warning'}>
+                  {boundWorkspace.workspace.kind} · {boundWorkspace.workspace.branch ?? 'detached'}
+                </Tag>
+              )}
+              {selectedTask.headSha && <Tag tone="neutral">{selectedTask.headSha.slice(0, 7)}</Tag>}
+              {selectedTask.reviewVerdict && (
+                <Tag tone={selectedTask.reviewVerdict === 'approved' ? 'success' : 'danger'}>
+                  {selectedTask.blindReviewVerified ? `${selectedTask.reviewVerdict} (blind)` : selectedTask.reviewVerdict}
+                </Tag>
+              )}
+              {selectedTask.mergeCommitSha && (
+                <Tag tone="success">
+                  {formatTemplate(t('task.mergedBadge'), { sha: selectedTask.mergeCommitSha.slice(0, 7) })}
+                </Tag>
+              )}
             </div>
+
+            {planProgress.activeTotal > 0 && planProgress.percent !== null ? (
+              <div className="ta-plan-meter">
+                <div className="ta-plan-meter-row">
+                  <strong className="ta-plan-meter-label" data-testid="ta-plan-progress-summary">
+                    {formatTemplate(t('task.planHeader'), {
+                      done: planProgress.doneCount,
+                      total: planProgress.activeTotal,
+                      percent: planProgress.percent,
+                    })}
+                  </strong>
+                  <div className="ta-chip-row">
+                    {planProgress.addedCount > 0 && (
+                      <Tag tone="info" data-testid="ta-plan-added-count">
+                        {formatTemplate(t('task.planAddedBadge'), { count: planProgress.addedCount })}
+                      </Tag>
+                    )}
+                    {planProgress.blockedCount > 0 && (
+                      <Tag tone="danger">
+                        {formatTemplate(t('task.planBlockedCount'), { count: planProgress.blockedCount })}
+                      </Tag>
+                    )}
+                    {planProgress.skippedCount > 0 && (
+                      <Tag tone="neutral">
+                        {formatTemplate(t('task.planSkippedCount'), { count: planProgress.skippedCount })}
+                      </Tag>
+                    )}
+                    <span className="ta-plan-elapsed">
+                      <IconClockOutlineRegular size={11} />
+                      {formatDurationMMSS(elapsedSecs)}
+                    </span>
+                  </div>
+                </div>
+                <div className="ta-plan-progress-track" role="progressbar" aria-valuenow={planProgress.percent} aria-valuemin={0} aria-valuemax={100}>
+                  <div
+                    className={`ta-plan-progress-fill${planProgress.blockedCount > 0 ? ' ta-has-blocked' : planProgress.percent === 100 ? ' ta-complete' : ''}`}
+                    style={{ width: `${planProgress.percent}%` }}
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="ta-plan-no-plan-row" data-testid="ta-plan-no-percent">
+                <Tag tone="neutral">{t('task.planNoPlanStatus')}</Tag>
+                <span className="ta-plan-elapsed">
+                  <IconClockOutlineRegular size={11} />
+                  {formatTemplate(t('task.planElapsed'), { time: formatDurationMMSS(elapsedSecs) })}
+                </span>
+                {isRunning && liveStepCount > 0 && (
+                  <span className="ta-mono-muted">
+                    {formatTemplate(t('task.planLiveSteps'), { count: liveStepCount })}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {activeHandSession && (
+              <div className="ta-task-session-line">
+                <span className="ta-mono-muted">
+                  {activeHandSession.handSessionId.slice(0, 12)}
+                  {activeHandSession.externalConvId ? ` · conv:${activeHandSession.externalConvId.slice(0, 8)}` : ''}
+                </span>
+              </div>
+            )}
+            {selectedTask.errorMessage && (
+              <div className="ta-form-error">{selectedTask.errorMessage}</div>
+            )}
           </div>
 
           {selectedTask.status === 'queued' && (
             <div className="ta-info-banner" data-testid="ta-task-queued-banner">
               <span>{t('task.queuedBanner')}</span>
-            </div>
-          )}
-
-          {(activeHandSession || selectedTask.headSha || selectedTask.reviewVerdict || selectedTask.needsReverify || selectedTask.mergeCommitSha || selectedTask.summary || selectedTask.errorMessage) && (
-            <div className="ta-task-exec-meta" data-testid="ta-task-exec-meta">
-              <div className="ta-chip-row">
-                {boundWorkspace && (
-                  <Tag tone={boundWorkspace.workspace.kind === 'main' ? 'neutral' : 'info'}>
-                    {boundWorkspace.workspace.kind} · {boundWorkspace.workspace.branch ?? 'detached'}
-                  </Tag>
-                )}
-                {selectedTask.headSha && <Tag tone="neutral">{selectedTask.headSha.slice(0, 7)}</Tag>}
-                {selectedTask.reviewVerdict && (
-                  <Tag tone={selectedTask.reviewVerdict === 'approved' ? 'success' : 'danger'}>
-                    {selectedTask.blindReviewVerified ? `${selectedTask.reviewVerdict} (blind)` : selectedTask.reviewVerdict}
-                  </Tag>
-                )}
-                {selectedTask.needsReverify && (
-                  <Tag tone="warning">{t('fleet.needsReverify')}</Tag>
-                )}
-                {selectedTask.mergeCommitSha && (
-                  <Tag tone="success">
-                    {formatTemplate(t('task.mergedBadge'), { sha: selectedTask.mergeCommitSha.slice(0, 7) })}
-                  </Tag>
-                )}
-                {activeHandSession && (
-                  <Tag tone={activeHandSession.status === 'running' ? 'warning' : 'success'}>
-                    {activeHandSession.handSessionId.slice(0, 10)}
-                    {activeHandSession.externalConvId ? ` · conv:${activeHandSession.externalConvId.slice(0, 8)}` : ''}
-                  </Tag>
-                )}
-              </div>
-              {selectedTask.summary && (
-                <div className="ta-task-exec-summary">{selectedTask.summary}</div>
-              )}
-              {selectedTask.errorMessage && (
-                <div className="ta-form-error">{selectedTask.errorMessage}</div>
-              )}
             </div>
           )}
 
@@ -567,13 +766,23 @@ export function TaskSpecPanel({
 
           <div className="ta-task-toolbar">
             <div className="ta-seg-row" style={{ flex: '1 1 auto' }}>
+              {!isDraftState && (
+                <button
+                  type="button"
+                  data-testid="ta-task-mode-plan"
+                  className={`ta-seg-btn${mode === 'plan' ? ' ta-active' : ''}`}
+                  onClick={() => setMode('plan')}
+                >
+                  {t('task.modePlan')}
+                </button>
+              )}
               <button
                 type="button"
                 data-testid="ta-task-mode-preview"
                 className={`ta-seg-btn${mode === 'preview' ? ' ta-active' : ''}`}
                 onClick={() => setMode('preview')}
               >
-                {t('task.modePreview')}
+                {isDraftState ? t('task.modePreview') : t('task.modeSpec')}
               </button>
               <button
                 type="button"
@@ -594,7 +803,7 @@ export function TaskSpecPanel({
               </button>
             </div>
 
-            {detail && detail.revisions.length > 0 && (
+            {detail && detail.revisions.length > 0 && mode !== 'plan' && (
               <select
                 className="ta-select ta-rev-select"
                 data-testid="ta-task-rev-select"
@@ -610,7 +819,114 @@ export function TaskSpecPanel({
             )}
           </div>
 
+          {isDraftState && draftDetectedCount > 0 && (
+            <button
+              type="button"
+              className="ta-plan-detected-banner"
+              data-testid="ta-plan-detected-chip"
+              onClick={() => setMode(mode === 'plan' ? 'preview' : 'plan')}
+            >
+              <span>{formatTemplate(t('task.planDetectedChip'), { count: draftDetectedCount })}</span>
+              <span className="ta-mono-muted">{mode === 'plan' ? t('task.modeSpec') : t('task.modePlan')}</span>
+            </button>
+          )}
+
           <div className="ta-task-body">
+            {mode === 'plan' && (
+              <div className="ta-plan-step-view" data-testid="ta-plan-step-view">
+                {planSteps.length === 0 ? (
+                  <div className="ta-plan-empty">
+                    <div className="ta-plan-empty-title">{t('task.planNoItems')}</div>
+                    <div className="ta-empty-hint" style={{ padding: 0 }}>{t('task.planNoItemsHint')}</div>
+                  </div>
+                ) : (
+                  <div className="ta-plan-step-list">
+                    {planSteps.map((step) => {
+                      const hasEvidence = Boolean(step.evidence);
+                      const isExpanded = expandedStepIds.has(step.id);
+                      return (
+                        <div
+                          key={step.id}
+                          data-testid={`ta-plan-step-${step.id}`}
+                          className={`ta-plan-step-row ta-plan-status-${step.status}`}
+                        >
+                          <div className="ta-plan-step-main">
+                            <button
+                              type="button"
+                              className="ta-plan-step-status-btn"
+                              data-testid={`ta-plan-step-check-${step.id}`}
+                              disabled={isGuest || isTerminal || !onUpdatePlanStep || submitting}
+                              aria-label={step.status === 'done' ? t('task.planMarkPending') : t('task.planMarkDone')}
+                              onClick={() => void handleToggleStepDone(step).catch(() => {})}
+                            >
+                              <PlanStatusIcon status={step.status} />
+                            </button>
+
+                            <button
+                              type="button"
+                              className="ta-plan-step-content-btn"
+                              data-testid={`ta-plan-step-toggle-${step.id}`}
+                              aria-expanded={isExpanded}
+                              onClick={() => {
+                                if (hasEvidence) toggleExpandStep(step.id);
+                              }}
+                            >
+                              <span className={`ta-plan-step-title${step.status === 'skipped' ? ' ta-skipped' : ''}`}>
+                                {step.title}
+                              </span>
+                              <span className="ta-plan-step-meta">
+                                {step.addedDynamically && (
+                                  <span className="ta-plan-added-badge">{t('task.planStepAdded')}</span>
+                                )}
+                                {step.durationMs !== undefined && (
+                                  <span className="ta-plan-dur-pill">{formatStepDuration(step.durationMs)}</span>
+                                )}
+                                {hasEvidence && (
+                                  <span className="ta-plan-chevron">
+                                    {isExpanded ? <IconChevronDownOutlineRegular size={11} /> : <IconChevronRightOutlineRegular size={11} />}
+                                  </span>
+                                )}
+                              </span>
+                            </button>
+                          </div>
+                          {hasEvidence && isExpanded && (
+                            <div className="ta-plan-step-evidence" data-testid={`ta-plan-step-evidence-${step.id}`}>
+                              <span className="ta-plan-evidence-label">{t('task.planEvidence')}:</span> {step.evidence}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {!isGuest && !isTerminal && onAddPlanStep && room.closedAt === null && (
+                  <div className="ta-plan-add-row">
+                    <Input
+                      data-testid="ta-plan-add-input"
+                      value={newStepTitle}
+                      placeholder={t('task.planAddPlaceholder')}
+                      onChange={(e) => setNewStepTitle(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && newStepTitle.trim()) {
+                          void handleAddStep().catch(() => {});
+                        }
+                      }}
+                    />
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      data-testid="ta-plan-add-btn"
+                      disabled={submitting || !newStepTitle.trim()}
+                      onClick={() => void handleAddStep().catch(() => {})}
+                    >
+                      {t('task.planAddBtn')}
+                    </Button>
+                  </div>
+                )}
+              </div>
+            )}
+
             {mode === 'preview' && activeRevision && (
               <div className="ta-task-markdown" data-testid="ta-task-preview">
                 {activeRevision.changeNote && (
@@ -653,7 +969,7 @@ export function TaskSpecPanel({
                   onChange={(e) => setEditChangeNote(e.target.value)}
                 />
                 <div className="ta-card-footer-row">
-                  <Button variant="ghost" size="sm" onClick={() => setMode('preview')}>
+                  <Button variant="ghost" size="sm" onClick={() => setMode(isDraftState ? 'preview' : 'plan')}>
                     {t('common.cancel')}
                   </Button>
                   <Button

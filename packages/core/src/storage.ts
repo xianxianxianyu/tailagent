@@ -718,6 +718,7 @@ export class TailAgentStorage {
         merge_retry_count INTEGER NOT NULL DEFAULT 0,
         summary TEXT,
         error_message TEXT,
+        plan_steps_json TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE,
@@ -806,6 +807,7 @@ export class TailAgentStorage {
     this.ensureColumn('tasks', 'merge_commit_sha', 'TEXT');
     this.ensureColumn('tasks', 'merge_conflict_files_json', 'TEXT');
     this.ensureColumn('tasks', 'merge_retry_count', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('tasks', 'plan_steps_json', 'TEXT');
     this.ensureColumn('hand_sessions', 'pid', 'INTEGER');
   }
 

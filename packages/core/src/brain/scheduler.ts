@@ -1,5 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import { computeGitPatchId } from '../maintenance/merge-stack.ts';
+import {
+  applyPlanMarkerDirectives,
+  buildHandPlanInstructions,
+  mergeBrainRefinedPlanSteps,
+  parsePlanMarkersFromLine,
+  stripPlanMarkerLines,
+} from '../plan-progress.ts';
 import type { PlaybookRegistry } from '../playbooks.ts';
 import type { TailAgentStorage } from '../storage.ts';
 import {
@@ -526,6 +533,18 @@ export class BrainScheduler {
 
       this.storage.assets.saveTaskRevisionBrief(taskId, revision.rev, preflightResult.plan.executionBrief);
 
+      if (preflightResult.plan.planSteps && preflightResult.plan.planSteps.length > 0) {
+        const mergedSteps = mergeBrainRefinedPlanSteps(
+          currentTask.planSteps,
+          preflightResult.plan.planSteps,
+          this.now(),
+        );
+        currentTask = this.setTaskState(taskId, {
+          planSteps: mergedSteps,
+          updatedAt: this.now(),
+        });
+      }
+
       const finalPlan = this.controlShell.finalizePlan({
         task: currentTask,
         workspace: boundWs,
@@ -548,7 +567,11 @@ export class BrainScheduler {
       }
 
       let execWorkspace = finalPlan.targetWorkspace;
-      let handPrompt = finalPlan.executionBrief;
+      let handPrompt = [
+        finalPlan.executionBrief,
+        '',
+        buildHandPlanInstructions(currentTask.planSteps),
+      ].join('\n');
       let reusedSession = false;
 
       const runSingleHandTurn = async (opts: {
@@ -610,6 +633,38 @@ export class BrainScheduler {
           phase: opts.phaseLabel,
         });
 
+        let planLineBuf = '';
+        const processedMarkerLines = new Set<string>();
+        const ingestPlanLine = (rawLine: string) => {
+          const lineKey = rawLine.trim();
+          if (!lineKey || !lineKey.includes('TAILAGENT_PLAN_')) return;
+          if (processedMarkerLines.has(lineKey)) return;
+          const directives = parsePlanMarkersFromLine(lineKey);
+          if (directives.length === 0) return;
+          processedMarkerLines.add(lineKey);
+          const applied = applyPlanMarkerDirectives(currentTask.planSteps, directives, this.now());
+          if (applied.changed) {
+            currentTask = this.setTaskState(taskId, {
+              planSteps: applied.steps,
+              updatedAt: this.now(),
+            });
+          }
+        };
+        const ingestPlanText = (chunk: string, flushRemainder: boolean) => {
+          if (!chunk) return;
+          planLineBuf += chunk;
+          const lines = planLineBuf.split(/\r?\n/);
+          planLineBuf = lines.pop() ?? '';
+          for (const line of lines) {
+            ingestPlanLine(line);
+          }
+          if (flushRemainder && planLineBuf) {
+            const tail = planLineBuf;
+            planLineBuf = '';
+            ingestPlanLine(tail);
+          }
+        };
+
         const result = await handRunner.runTurn(
           {
             handSessionId: session.handSessionId,
@@ -643,9 +698,28 @@ export class BrainScheduler {
                 lastHeartbeatAt: this.now(),
               });
               activeSession = session;
+            } else if (event.kind === 'text_delta') {
+              ingestPlanText(event.text, false);
+            } else if (event.kind === 'result') {
+              if (planLineBuf) {
+                ingestPlanLine(planLineBuf);
+                planLineBuf = '';
+              }
+              for (const line of event.response.split(/\r?\n/)) {
+                ingestPlanLine(line);
+              }
             }
           },
         );
+        if (planLineBuf) {
+          ingestPlanLine(planLineBuf);
+          planLineBuf = '';
+        }
+        if (result.replyText) {
+          for (const line of result.replyText.split(/\r?\n/)) {
+            ingestPlanLine(line);
+          }
+        }
 
         const doneMs = this.now();
         session = this.updateSession(session.handSessionId, {
@@ -810,13 +884,14 @@ export class BrainScheduler {
 
       releaseLocks();
 
+      const cleanedReply = stripPlanMarkerLines(finalResult.replyText) || finalResult.replyText;
       const summaryMessage = formatExecutionSummaryMessage({
         task: currentTask,
         workspace: latestWs,
         handSession: activeSession!,
         changedFiles,
         headSha,
-        replyText: finalResult.replyText,
+        replyText: cleanedReply,
         reusedSession,
         twoPhase: finalPlan.twoPhaseReproFirst,
         gateNotes: finalPlan.gateNotes,
@@ -929,7 +1004,7 @@ export class BrainScheduler {
               verdictSha: headSha,
             }
           : {}),
-        summary: summarizeText(finalResult.replyText, 'Completed', 500),
+        summary: summarizeText(cleanedReply, 'Completed', 500),
         errorMessage: isolationError,
         updatedAt: this.now(),
       });

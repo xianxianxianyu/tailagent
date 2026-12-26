@@ -15,6 +15,7 @@ import type {
   MergeTaskResult,
   NodeAgentSettings,
   PairingCodeRecord,
+  PlaybookDetail,
   PlaybookListResult,
   ProjectRecord,
   PublicNodeInfo,
@@ -28,6 +29,7 @@ import type {
   TailnetMatchResponse,
   TaskDetail,
   TaskMode,
+  TaskPlanStepStatus,
   TaskRecord,
   TaskRevisionRecord,
   WorkspaceRecord,
@@ -53,7 +55,7 @@ export interface PendingKnockClientState {
 }
 
 export type TailAgentMainView = 'rooms' | 'fleet' | 'settings';
-export type TailAgentRightTab = 'tasks' | 'members' | 'workspaces';
+export type TailAgentRightTab = 'tasks' | 'playbooks';
 
 export interface TailAgentClientState {
   readonly snapshot: TailAgentStateSnapshot | null;
@@ -67,6 +69,7 @@ export interface TailAgentClientState {
   readonly selectedTaskIdByRoom: Readonly<Record<string, string | null>>;
   readonly taskDetailById: Readonly<Record<string, TaskDetail>>;
   readonly playbooks: PlaybookListResult | null;
+  readonly playbookDetailByName: Readonly<Record<string, PlaybookDetail>>;
   readonly fleet: FleetSnapshot | null;
   readonly messagesByRoom: Readonly<Record<string, readonly RoomMessage[]>>;
   readonly agentStatusesByRoom: Readonly<Record<string, readonly AgentStatusEvent[]>>;
@@ -230,6 +233,7 @@ export class TailAgentClientStore {
     selectedTaskIdByRoom: {},
     taskDetailById: {},
     playbooks: null,
+    playbookDetailByName: {},
     fleet: null,
     messagesByRoom: {},
     agentStatusesByRoom: {},
@@ -357,7 +361,7 @@ export class TailAgentClientStore {
   setRightDrawerTab = (rightDrawerTab: TailAgentRightTab): void => {
     writeStorage(MEMBER_DRAWER_STORAGE_KEY, '1');
     this.patch({ rightDrawerTab, memberDrawerOpen: true });
-    if (rightDrawerTab === 'tasks' && !this.state.getSnapshot().playbooks) {
+    if (!this.state.getSnapshot().playbooks) {
       void this.loadPlaybooks().catch(() => {});
     }
   };
@@ -440,6 +444,9 @@ export class TailAgentClientStore {
 
         if (selectedRoomId && (options?.reloadActiveMessages || !this.loadedRooms.has(selectedRoomId))) {
           await this.loadMessages(selectedRoomId);
+        }
+        if (!this.state.getSnapshot().playbooks) {
+          void this.loadPlaybooks().catch(() => {});
         }
       } catch (err) {
         if (this.disposed || this.abort.signal.aborted) return;
@@ -1074,6 +1081,77 @@ export class TailAgentClientStore {
     });
     return result;
   };
+
+  loadPlaybookDetail = async (name: string, refresh = false): Promise<PlaybookDetail> => {
+    const clean = name.trim().toLowerCase();
+    if (!refresh) {
+      const cached = this.state.getSnapshot().playbookDetailByName[clean];
+      if (cached) return cached;
+    }
+    const detail = await rpcCall('playbookGet', { name: clean, ...(refresh ? { refresh: true } : {}) }, this.abort.signal);
+    const prev = this.state.getSnapshot();
+    this.patch({
+      playbookDetailByName: {
+        ...prev.playbookDetailByName,
+        [detail.name]: detail,
+      },
+    });
+    return detail;
+  };
+
+  updateTaskPlanStep = async (input: {
+    readonly taskId: string;
+    readonly stepId: string;
+    readonly status?: TaskPlanStepStatus;
+    readonly title?: string;
+    readonly evidence?: string | null;
+    readonly durationMs?: number | null;
+  }): Promise<TaskRecord> => {
+    const task = await rpcCall('task.planUpdateStep', input, this.abort.signal);
+    this.applyTaskRecordLocally(task);
+    return task;
+  };
+
+  addTaskPlanStep = async (input: {
+    readonly taskId: string;
+    readonly title: string;
+    readonly status?: TaskPlanStepStatus;
+    readonly evidence?: string;
+    readonly addedDynamically?: boolean;
+  }): Promise<TaskRecord> => {
+    const task = await rpcCall('task.planAddStep', input, this.abort.signal);
+    this.applyTaskRecordLocally(task);
+    return task;
+  };
+
+  private applyTaskRecordLocally(task: TaskRecord): void {
+    const prev = this.state.getSnapshot();
+    const snap = prev.snapshot;
+    const nextDetailById = { ...prev.taskDetailById };
+    const cached = nextDetailById[task.taskId];
+    if (cached) {
+      nextDetailById[task.taskId] = { ...cached, task };
+    }
+    if (!snap) {
+      this.patch({ taskDetailById: nextDetailById });
+      return;
+    }
+    const existingList = snap.tasksByRoom[task.roomId] ?? [];
+    const nextList = [
+      task,
+      ...existingList.filter((t) => t.taskId !== task.taskId),
+    ].sort((a, b) => b.updatedAt - a.updatedAt);
+    this.patch({
+      snapshot: {
+        ...snap,
+        tasksByRoom: {
+          ...snap.tasksByRoom,
+          [task.roomId]: nextList,
+        },
+      },
+      taskDetailById: nextDetailById,
+    });
+  }
 
   loadFleet = async (): Promise<FleetSnapshot> => {
     const fleet = await rpcCall('fleetSnapshot', {}, this.abort.signal);
