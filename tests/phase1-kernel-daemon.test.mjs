@@ -1759,7 +1759,7 @@ describe("Phase 1 — TailAgent Kernel, Local Truth, Rooms, Triggers & tailagent
     }
   });
 
-  it("B10: chat room_post blocks brain_to_brain & non-participant rooms and propagates hopCount to max_hops", async () => {
+  it("B10: chat message(to: room:...) blocks brain_to_brain & non-participant rooms and propagates hopCount to max_hops", async () => {
     const homeDir = path.join(rootTmp, "b10-home");
     const repoA = path.join(rootTmp, "b10-repo-a");
     const repoB = path.join(rootTmp, "b10-repo-b");
@@ -1771,12 +1771,12 @@ describe("Phase 1 — TailAgent Kernel, Local Truth, Rooms, Triggers & tailagent
 
     const { factory } = createMockClientFactory(async ({ session, message, client }) => {
       if (message.includes("PROBE_B10_ISOLATION")) {
-        const brainRes = await client.callHostTool("room_post", {
-          roomId: "room_brain_b10",
+        const brainRes = await client.callHostTool("message", {
+          to: "room:room_brain_b10",
           body: "sneaking into brain room",
         });
-        const nonPartRes = await client.callHostTool("room_post", {
-          roomId: "room_direct_b10-b",
+        const nonPartRes = await client.callHostTool("message", {
+          to: "room:room_direct_b10-b",
           body: "sneaking into repo B room",
         });
         hostToolOutcomes.push({ brainRes, nonPartRes });
@@ -1786,8 +1786,8 @@ describe("Phase 1 — TailAgent Kernel, Local Truth, Rooms, Triggers & tailagent
       if (message.includes("PING_VIA_TOOL")) {
         pingPongCount++;
         const otherMention = session.id === "sess_chat_b10-a" ? "sess_chat_b10-b" : "sess_chat_b10-a";
-        const postRes = await client.callHostTool("room_post", {
-          roomId: "room_pingpong_b10",
+        const postRes = await client.callHostTool("message", {
+          to: "room:room_pingpong_b10",
           body: `PING_VIA_TOOL #${pingPongCount} @${otherMention}`,
           mentions: [otherMention],
         });
@@ -1813,14 +1813,14 @@ describe("Phase 1 — TailAgent Kernel, Local Truth, Rooms, Triggers & tailagent
         ],
       });
 
-      // 1) Isolation checks for chat calling room_post.
+      // 1) Isolation checks for chat calling message(to: room:...).
       await kernel.processPool.prompt(wsA.workdir.chatSessionId, "PROBE_B10_ISOLATION");
       assert.equal(hostToolOutcomes[0].brainRes.isError, true);
       assert.match(hostToolOutcomes[0].brainRes.text, /INV-7/);
       assert.equal(hostToolOutcomes[0].nonPartRes.isError, true);
       assert.match(hostToolOutcomes[0].nonPartRes.text, /INV-7/);
 
-      // 2) Hop count propagation through room_post enforces max_hops (no infinite loop!).
+      // 2) Hop count propagation through message() enforces max_hops (no infinite loop!).
       kernel.roomBus.createRoom({
         id: "room_pingpong_b10",
         name: "Ping Pong Tool",
@@ -1846,9 +1846,9 @@ describe("Phase 1 — TailAgent Kernel, Local Truth, Rooms, Triggers & tailagent
       await delay(100);
 
       // With maxHops=2:
-      // human posts hop 0 -> wakes A (activeHopCount=1) -> A room_post at hop 1 -> wakes B (activeHopCount=2)
-      // -> B room_post at hop 2 -> blockedByMaxHops=true! Total pingPongCount must stop at 2!
-      assert.equal(pingPongCount, 2, `Expected maxHops=2 to cap room_post loop at 2, got ${pingPongCount}`);
+      // human posts hop 0 -> wakes A (activeHopCount=1) -> A message() at hop 1 -> wakes B (activeHopCount=2)
+      // -> B message() at hop 2 -> blockedByMaxHops=true! Total pingPongCount must stop at 2!
+      assert.equal(pingPongCount, 2, `Expected maxHops=2 to cap message loop at 2, got ${pingPongCount}`);
       const msgs = kernel.roomBus.getMessages("room_pingpong_b10");
       assert.equal(msgs.at(-1)?.hopCount, 2);
       assert.equal(

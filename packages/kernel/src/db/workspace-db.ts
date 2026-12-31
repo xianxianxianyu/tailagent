@@ -1,12 +1,17 @@
+import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import type {
   AgentRole,
   ArchiveEntryRecord,
   ArtifactKind,
   ArtifactRecord,
+  AutonomyPolicy,
   CaseLawRecord,
+  DecisionKind,
+  DecisionStatus,
   HumanInterventionKind,
   HumanInterventionRecord,
+  PendingDecisionRecord,
   PhysicalSessionState,
   PlanRecord,
   PlanSpec,
@@ -73,6 +78,38 @@ export class WorkspaceDb {
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec(WORKSPACE_DB_SCHEMA_SQL);
+    this.runMigrations();
+  }
+
+  private hasColumn(table: string, column: string): boolean {
+    const rows = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{
+      name?: string;
+    }>;
+    return rows.some((r) => r.name === column);
+  }
+
+  private runMigrations(): void {
+    // Idempotent schema migrations for pre-v1.2 databases.
+    if (!this.hasColumn("case_law", "playbook_id")) {
+      this.db.exec("ALTER TABLE case_law ADD COLUMN playbook_id TEXT;");
+    }
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_case_law_playbook ON case_law(playbook_id);");
+
+    if (!this.hasColumn("runs", "playbook_id")) {
+      this.db.exec("ALTER TABLE runs ADD COLUMN playbook_id TEXT;");
+    }
+    if (!this.hasColumn("runs", "autonomy_policy_json")) {
+      this.db.exec("ALTER TABLE runs ADD COLUMN autonomy_policy_json TEXT;");
+    }
+    if (!this.hasColumn("runs", "fix_rounds")) {
+      this.db.exec("ALTER TABLE runs ADD COLUMN fix_rounds INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!this.hasColumn("automations", "playbook_id")) {
+      this.db.exec("ALTER TABLE automations ADD COLUMN playbook_id TEXT;");
+    }
+    if (!this.hasColumn("room_messages", "reply_to")) {
+      this.db.exec("ALTER TABLE room_messages ADD COLUMN reply_to TEXT;");
+    }
   }
 
   isClosed(): boolean {
@@ -159,15 +196,19 @@ export class WorkspaceDb {
       .prepare(`
         INSERT INTO runs (
           id, workspace_id, title, intent, status, chat_room_id,
+          playbook_id, autonomy_policy_json, fix_rounds,
           active_plan_id, active_plan_hash, worktree_id,
           coder_session_id, reviewer_session_id, verifier_session_id,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title,
           intent = excluded.intent,
           status = excluded.status,
           chat_room_id = excluded.chat_room_id,
+          playbook_id = excluded.playbook_id,
+          autonomy_policy_json = excluded.autonomy_policy_json,
+          fix_rounds = excluded.fix_rounds,
           active_plan_id = excluded.active_plan_id,
           active_plan_hash = excluded.active_plan_hash,
           worktree_id = excluded.worktree_id,
@@ -183,6 +224,9 @@ export class WorkspaceDb {
         run.intent,
         run.status,
         run.chatRoomId,
+        run.playbookId ?? null,
+        run.autonomyPolicy ? JSON.stringify(run.autonomyPolicy) : null,
+        run.fixRounds ?? 0,
         run.activePlanId,
         run.activePlanHash,
         run.worktreeId,
@@ -199,6 +243,9 @@ export class WorkspaceDb {
     patch: Partial<{
       title: string;
       status: RunStatus;
+      playbookId: string | null;
+      autonomyPolicy: AutonomyPolicy | null;
+      fixRounds: number;
       activePlanId: string | null;
       activePlanHash: string | null;
       worktreeId: string | null;
@@ -216,6 +263,18 @@ export class WorkspaceDb {
     if (patch.status !== undefined) {
       sets.push("status = ?");
       params.push(patch.status);
+    }
+    if (patch.playbookId !== undefined) {
+      sets.push("playbook_id = ?");
+      params.push(patch.playbookId);
+    }
+    if (patch.autonomyPolicy !== undefined) {
+      sets.push("autonomy_policy_json = ?");
+      params.push(patch.autonomyPolicy ? JSON.stringify(patch.autonomyPolicy) : null);
+    }
+    if (patch.fixRounds !== undefined) {
+      sets.push("fix_rounds = ?");
+      params.push(patch.fixRounds);
     }
     if (patch.activePlanId !== undefined) {
       sets.push("active_plan_id = ?");
@@ -267,7 +326,23 @@ export class WorkspaceDb {
     return rows.map((r) => this.mapRun(r));
   }
 
+  listRunsSince(sinceIsoOrMs: string | number): RunRecord[] {
+    const sinceMs =
+      typeof sinceIsoOrMs === "number" ? sinceIsoOrMs : Date.parse(sinceIsoOrMs);
+    if (!Number.isFinite(sinceMs)) {
+      throw new Error(`Invalid since timestamp: ${String(sinceIsoOrMs)}`);
+    }
+    const rows = this.db
+      .prepare("SELECT * FROM runs WHERE updated_at >= ? OR created_at >= ? ORDER BY updated_at DESC")
+      .all(sinceMs, sinceMs) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapRun(r));
+  }
+
   private mapRun(r: Record<string, unknown>): RunRecord {
+    const autonomyPolicy =
+      r.autonomy_policy_json === null || r.autonomy_policy_json === undefined
+        ? null
+        : parseJson<AutonomyPolicy | null>(r.autonomy_policy_json, null);
     return {
       id: String(r.id),
       workdirId: String(r.workspace_id),
@@ -275,6 +350,9 @@ export class WorkspaceDb {
       intent: String(r.intent),
       status: r.status as RunStatus,
       chatRoomId: r.chat_room_id === null ? null : String(r.chat_room_id),
+      playbookId: r.playbook_id === null || r.playbook_id === undefined ? null : String(r.playbook_id),
+      autonomyPolicy,
+      fixRounds: Number(r.fix_rounds ?? 0),
       activePlanId: r.active_plan_id === null ? null : String(r.active_plan_id),
       activePlanHash: r.active_plan_hash === null ? null : String(r.active_plan_hash),
       worktreeId: r.worktree_id === null ? null : String(r.worktree_id),
@@ -679,6 +757,26 @@ export class WorkspaceDb {
     return rows.map((r) => this.mapArtifact(r));
   }
 
+  listArtifactsForRuns(runIds: string[]): ArtifactRecord[] {
+    if (runIds.length === 0) return [];
+    const placeholders = runIds.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(`SELECT * FROM artifacts WHERE run_id IN (${placeholders}) ORDER BY created_at ASC`)
+      .all(...runIds) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapArtifact(r));
+  }
+
+  listReviewsForRuns(runIds: string[]): ArtifactRecord[] {
+    if (runIds.length === 0) return [];
+    const placeholders = runIds.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM artifacts WHERE kind = 'review' AND run_id IN (${placeholders}) ORDER BY created_at ASC`,
+      )
+      .all(...runIds) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapArtifact(r));
+  }
+
   private mapArtifact(r: Record<string, unknown>): ArtifactRecord {
     return {
       id: String(r.id),
@@ -873,6 +971,7 @@ export class WorkspaceDb {
     id: string;
     workdirId: string;
     runId: string;
+    playbookId?: string | null;
     patternTitle: string;
     symptom: string;
     ruleMd: string;
@@ -886,10 +985,18 @@ export class WorkspaceDb {
       this.db
         .prepare(`
           INSERT INTO case_law (
-            id, workspace_id, pattern_title, symptom, rule_md, hits, ttsr_exported, updated_at
-          ) VALUES (?, ?, ?, ?, ?, 1, 0, ?)
+            id, workspace_id, playbook_id, pattern_title, symptom, rule_md, hits, ttsr_exported, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?)
         `)
-        .run(input.id, input.workdirId, input.patternTitle, input.symptom, input.ruleMd, now);
+        .run(
+          input.id,
+          input.workdirId,
+          input.playbookId ?? null,
+          input.patternTitle,
+          input.symptom,
+          input.ruleMd,
+          now,
+        );
       this.db
         .prepare("INSERT OR IGNORE INTO case_law_hits (case_id, run_id, hit_at) VALUES (?, ?, ?)")
         .run(input.id, input.runId, now);
@@ -905,15 +1012,35 @@ export class WorkspaceDb {
         .prepare(`
           UPDATE case_law
           SET hits = hits + 1,
+              playbook_id = COALESCE(?, playbook_id),
               pattern_title = ?,
               symptom = ?,
               rule_md = ?,
               updated_at = ?
           WHERE id = ?
         `)
-        .run(input.patternTitle, input.symptom, input.ruleMd, now, input.id);
+        .run(
+          input.playbookId ?? null,
+          input.patternTitle,
+          input.symptom,
+          input.ruleMd,
+          now,
+          input.id,
+        );
     }
     return { record: this.getCaseLaw(input.id)!, deduplicated: !inserted };
+  }
+
+  recordCaseLaw(input: {
+    id: string;
+    workdirId: string;
+    runId: string;
+    playbookId?: string | null;
+    patternTitle: string;
+    symptom: string;
+    ruleMd: string;
+  }): { record: CaseLawRecord; deduplicated: boolean } {
+    return this.recordCaseLawHit(input);
   }
 
   getCaseLaw(id: string): CaseLawRecord | null {
@@ -923,23 +1050,47 @@ export class WorkspaceDb {
     return r ? this.mapCaseLaw(r) : null;
   }
 
-  queryCaseLaw(query: string, limit = 20): CaseLawRecord[] {
-    const trimmed = query.trim();
-    if (!trimmed) {
-      const rows = this.db
-        .prepare("SELECT * FROM case_law ORDER BY hits DESC, updated_at DESC LIMIT ?")
-        .all(limit) as Array<Record<string, unknown>>;
-      return rows.map((r) => this.mapCaseLaw(r));
+  queryCaseLaw(
+    query: string,
+    limit = 20,
+    options?: { playbookId?: string },
+  ): CaseLawRecord[] {
+    return this.searchCaseLaw({
+      query,
+      limit,
+      ...(options?.playbookId ? { playbookId: options.playbookId } : {}),
+    });
+  }
+
+  searchCaseLaw(options: {
+    query?: string;
+    playbookId?: string;
+    limit?: number;
+  } = {}): CaseLawRecord[] {
+    const trimmed = (options.query ?? "").trim();
+    const limit = options.limit ?? 20;
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (options.playbookId) {
+      clauses.push("playbook_id = ?");
+      params.push(options.playbookId);
     }
-    const like = `%${trimmed}%`;
+    if (trimmed) {
+      const like = `%${trimmed}%`;
+      clauses.push("(pattern_title LIKE ? OR symptom LIKE ? OR rule_md LIKE ?)");
+      params.push(like, like, like);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = this.db
       .prepare(`
         SELECT * FROM case_law
-        WHERE pattern_title LIKE ? OR symptom LIKE ? OR rule_md LIKE ?
+        ${where}
         ORDER BY hits DESC, updated_at DESC
         LIMIT ?
       `)
-      .all(like, like, like, limit) as Array<Record<string, unknown>>;
+      .all(...params, limit) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapCaseLaw(r));
   }
 
@@ -947,12 +1098,133 @@ export class WorkspaceDb {
     return {
       id: String(r.id),
       workdirId: String(r.workspace_id),
+      playbookId: r.playbook_id === null || r.playbook_id === undefined ? null : String(r.playbook_id),
       patternTitle: String(r.pattern_title),
       symptom: String(r.symptom),
       ruleMd: String(r.rule_md),
       hits: Number(r.hits ?? 0),
       ttsrExported: Boolean(r.ttsr_exported),
       updatedAt: Number(r.updated_at),
+    };
+  }
+
+  // --- Pending Decisions (Non-Stalling Autonomy Gate) ---
+
+  createDecision(input: {
+    id?: string;
+    workspaceSlug: string;
+    runId?: string | null;
+    roomId?: string | null;
+    playbookId?: string | null;
+    kind: DecisionKind;
+    title: string;
+    summary: string;
+    pick?: string | null;
+    evidence?: string[];
+    risk?: string | null;
+    options?: string[];
+    createdAt?: string;
+  }): PendingDecisionRecord {
+    const id = input.id ?? `dec_${randomUUID().slice(0, 10)}`;
+    const createdAt = input.createdAt ?? new Date().toISOString();
+    const evidence = input.evidence ?? [];
+    const options = input.options ?? [];
+    this.db
+      .prepare(`
+        INSERT INTO pending_decisions (
+          id, workspace_slug, run_id, room_id, playbook_id, kind,
+          title, summary, pick, evidence_json, risk, options_json,
+          status, chosen_option, resolution_note, created_at, resolved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL, NULL, ?, NULL)
+      `)
+      .run(
+        id,
+        input.workspaceSlug,
+        input.runId ?? null,
+        input.roomId ?? null,
+        input.playbookId ?? null,
+        input.kind,
+        input.title,
+        input.summary,
+        input.pick ?? null,
+        JSON.stringify(evidence),
+        input.risk ?? null,
+        JSON.stringify(options),
+        createdAt,
+      );
+    return this.getDecision(id)!;
+  }
+
+  getDecision(id: string): PendingDecisionRecord | null {
+    const r = this.db
+      .prepare("SELECT * FROM pending_decisions WHERE id = ?")
+      .get(id) as Record<string, unknown> | undefined;
+    return r ? this.mapDecision(r) : null;
+  }
+
+  listDecisions(filter?: {
+    status?: DecisionStatus | "all";
+    workspaceSlug?: string;
+    runId?: string;
+  }): PendingDecisionRecord[] {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (filter?.status && filter.status !== "all") {
+      clauses.push("status = ?");
+      params.push(filter.status);
+    }
+    if (filter?.workspaceSlug) {
+      clauses.push("workspace_slug = ?");
+      params.push(filter.workspaceSlug);
+    }
+    if (filter?.runId) {
+      clauses.push("run_id = ?");
+      params.push(filter.runId);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(`SELECT * FROM pending_decisions ${where} ORDER BY created_at DESC`)
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapDecision(r));
+  }
+
+  resolveDecision(
+    id: string,
+    input: { option: string; note?: string; status?: "resolved" | "dismissed" },
+  ): PendingDecisionRecord | null {
+    const existing = this.getDecision(id);
+    if (!existing) return null;
+    const status = input.status ?? "resolved";
+    const resolvedAt = new Date().toISOString();
+    this.db
+      .prepare(`
+        UPDATE pending_decisions
+        SET status = ?, chosen_option = ?, resolution_note = ?, resolved_at = ?
+        WHERE id = ?
+      `)
+      .run(status, input.option, input.note ?? null, resolvedAt, id);
+    return this.getDecision(id);
+  }
+
+  private mapDecision(r: Record<string, unknown>): PendingDecisionRecord {
+    return {
+      id: String(r.id),
+      workspaceSlug: String(r.workspace_slug),
+      runId: r.run_id === null ? null : String(r.run_id),
+      roomId: r.room_id === null ? null : String(r.room_id),
+      playbookId: r.playbook_id === null ? null : String(r.playbook_id),
+      kind: r.kind as DecisionKind,
+      title: String(r.title),
+      summary: String(r.summary),
+      pick: r.pick === null ? null : String(r.pick),
+      evidence: parseJson<string[]>(r.evidence_json, []),
+      risk: r.risk === null ? null : String(r.risk),
+      options: parseJson<string[]>(r.options_json, []),
+      status: r.status as DecisionStatus,
+      chosenOption: r.chosen_option === null ? null : String(r.chosen_option),
+      resolutionNote: r.resolution_note === null ? null : String(r.resolution_note),
+      createdAt: String(r.created_at),
+      resolvedAt: r.resolved_at === null ? null : String(r.resolved_at),
     };
   }
 
@@ -1027,6 +1299,7 @@ export class WorkspaceDb {
     messageType: RoomMessageType;
     mentions: string[];
     body: string;
+    replyTo?: string | null;
     structuredPayload?: Record<string, unknown>;
     hopCount: number;
     createdAt?: number;
@@ -1040,8 +1313,8 @@ export class WorkspaceDb {
       .prepare(`
         INSERT INTO room_messages (
           id, room_id, seq, sender_kind, sender_id, message_type,
-          mentions_json, body, structured_payload_json, hop_count, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          mentions_json, body, reply_to, structured_payload_json, hop_count, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         input.id,
@@ -1052,6 +1325,7 @@ export class WorkspaceDb {
         input.messageType,
         JSON.stringify(input.mentions),
         input.body,
+        input.replyTo ?? null,
         input.structuredPayload ? JSON.stringify(input.structuredPayload) : null,
         input.hopCount,
         createdAt,
@@ -1065,22 +1339,43 @@ export class WorkspaceDb {
       messageType: input.messageType,
       mentions: input.mentions,
       body: input.body,
+      ...(input.replyTo ? { replyTo: input.replyTo } : {}),
       ...(input.structuredPayload ? { structuredPayload: input.structuredPayload } : {}),
       hopCount: input.hopCount,
       createdAt,
     };
   }
 
-  listRoomMessages(roomId: string, options?: { limit?: number; afterSeq?: number }): RoomEnvelope[] {
+  listRoomMessages(
+    roomId: string,
+    options?: { limit?: number; afterSeq?: number; kind?: RoomMessageType },
+  ): RoomEnvelope[] {
     const limit = options?.limit ?? 100;
     const afterSeq = options?.afterSeq;
+    const kind = options?.kind;
     let rows: Array<Record<string, unknown>>;
     if (afterSeq !== undefined) {
+      if (kind) {
+        rows = this.db
+          .prepare(
+            "SELECT * FROM room_messages WHERE room_id = ? AND seq > ? AND message_type = ? ORDER BY seq ASC LIMIT ?",
+          )
+          .all(roomId, afterSeq, kind, limit) as Array<Record<string, unknown>>;
+      } else {
+        rows = this.db
+          .prepare(
+            "SELECT * FROM room_messages WHERE room_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+          )
+          .all(roomId, afterSeq, limit) as Array<Record<string, unknown>>;
+      }
+    } else if (kind) {
       rows = this.db
         .prepare(
-          "SELECT * FROM room_messages WHERE room_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+          `SELECT * FROM (
+             SELECT * FROM room_messages WHERE room_id = ? AND message_type = ? ORDER BY seq DESC LIMIT ?
+           ) ORDER BY seq ASC`,
         )
-        .all(roomId, afterSeq, limit) as Array<Record<string, unknown>>;
+        .all(roomId, kind, limit) as Array<Record<string, unknown>>;
     } else {
       rows = this.db
         .prepare(
@@ -1091,6 +1386,34 @@ export class WorkspaceDb {
         .all(roomId, limit) as Array<Record<string, unknown>>;
     }
     return rows.map((r) => this.mapRoomMessage(r));
+  }
+
+  readRoomMessagesPage(
+    roomId: string,
+    options?: { sinceSeq?: number; limit?: number; kind?: RoomMessageType },
+  ): { messages: RoomEnvelope[]; nextSeq: number; hasMore: boolean } {
+    const sinceSeq = Math.max(0, options?.sinceSeq ?? 0);
+    const limit = Math.max(1, Math.min(200, options?.limit ?? 50));
+    const kind = options?.kind;
+    const rows = (
+      kind
+        ? this.db
+            .prepare(
+              "SELECT * FROM room_messages WHERE room_id = ? AND seq > ? AND message_type = ? ORDER BY seq ASC LIMIT ?",
+            )
+            .all(roomId, sinceSeq, kind, limit + 1)
+        : this.db
+            .prepare(
+              "SELECT * FROM room_messages WHERE room_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+            )
+            .all(roomId, sinceSeq, limit + 1)
+    ) as Array<Record<string, unknown>>;
+
+    const hasMore = rows.length > limit;
+    const slice = hasMore ? rows.slice(0, limit) : rows;
+    const messages = slice.map((r) => this.mapRoomMessage(r));
+    const nextSeq = messages.length > 0 ? messages.at(-1)!.seq : sinceSeq;
+    return { messages, nextSeq, hasMore };
   }
 
   private mapRoomMessage(r: Record<string, unknown>): RoomEnvelope {
@@ -1107,6 +1430,7 @@ export class WorkspaceDb {
       messageType: (r.message_type as RoomMessageType) ?? "chat",
       mentions: parseJson<string[]>(r.mentions_json, []),
       body: String(r.body),
+      ...(r.reply_to ? { replyTo: String(r.reply_to) } : {}),
       ...(structured ? { structuredPayload: structured } : {}),
       hopCount: Number(r.hop_count ?? 0),
       createdAt: Number(r.created_at),
@@ -1120,8 +1444,8 @@ export class WorkspaceDb {
       .prepare(`
         INSERT INTO automations (
           id, workspace_id, name, kind, enabled, config_json,
-          target_room_mode, target_room_id, bound_role, max_hops, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          target_room_mode, target_room_id, bound_role, playbook_id, max_hops, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name = excluded.name,
           kind = excluded.kind,
@@ -1130,6 +1454,7 @@ export class WorkspaceDb {
           target_room_mode = excluded.target_room_mode,
           target_room_id = excluded.target_room_id,
           bound_role = excluded.bound_role,
+          playbook_id = excluded.playbook_id,
           max_hops = excluded.max_hops,
           updated_at = excluded.updated_at
       `)
@@ -1143,6 +1468,7 @@ export class WorkspaceDb {
         spec.targetRoomMode,
         spec.targetRoomId ?? null,
         spec.boundRole,
+        spec.playbookId ?? null,
         spec.maxHops,
         Date.now(),
       );
@@ -1173,6 +1499,9 @@ export class WorkspaceDb {
       targetRoomMode: r.target_room_mode as "existing" | "fresh",
       ...(r.target_room_id !== null ? { targetRoomId: String(r.target_room_id) } : {}),
       boundRole: r.bound_role as "chat" | "director",
+      ...(r.playbook_id !== null && r.playbook_id !== undefined
+        ? { playbookId: String(r.playbook_id) }
+        : {}),
       maxHops: Number(r.max_hops ?? 6),
     };
   }

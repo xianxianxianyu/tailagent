@@ -235,6 +235,8 @@ export class TriggerEngine {
     targetRoomMode?: "existing" | "fresh";
     targetRoomId?: string;
     boundRole?: "chat" | "director";
+    playbookId?: string;
+    playbook_id?: string;
     maxHops?: number;
   }): Promise<TriggerSpec> {
     const ws =
@@ -245,6 +247,12 @@ export class TriggerEngine {
 
     // B7: Strict allowlist on automation ID and containment within automationsDir.
     const specId = assertValidAutomationId(input.id ?? `trig_${randomUUID().slice(0, 10)}`);
+    const playbookId =
+      typeof input.playbookId === "string" && input.playbookId.trim()
+        ? input.playbookId.trim()
+        : typeof input.playbook_id === "string" && input.playbook_id.trim()
+          ? input.playbook_id.trim()
+          : undefined;
 
     const spec: TriggerSpec = {
       id: specId,
@@ -256,6 +264,7 @@ export class TriggerEngine {
       targetRoomMode: input.targetRoomMode ?? "fresh",
       ...(input.targetRoomId ? { targetRoomId: input.targetRoomId } : {}),
       boundRole: input.boundRole ?? "director",
+      ...(playbookId ? { playbookId } : {}),
       maxHops: input.maxHops ?? 6,
     };
 
@@ -329,6 +338,8 @@ export class TriggerEngine {
       triggerName: spec.name,
       triggerKind: spec.kind,
       workdirId: workspace.workdir.id,
+      workspaceSlug: workspace.workdir.slug,
+      ...(spec.playbookId ? { playbookId: spec.playbookId } : {}),
       correlationId,
       hopCount,
       firedAt,
@@ -362,6 +373,9 @@ export class TriggerEngine {
       };
     }
 
+    // Two-tier Brain Sovereignty (SPEC v1.2 §4.1):
+    // - Tier 1 (<home>/.tailagent/config/automations/): owns Automation Room in Home, wakes Home.director directly.
+    // - Tier 2 (<repo>/.tailagent/config/automations/): owns Automation Room locally, wakes <repo>.director directly (never bounces via Home).
     const boundSessionId =
       spec.boundRole === "chat"
         ? workspace.workdir.chatSessionId
@@ -379,6 +393,21 @@ export class TriggerEngine {
           role: spec.boundRole,
         },
       ];
+      // Tier 1 Home automations may optionally pre-invite target workspace directors into the Automation Room.
+      if (workspace.workdir.kind === "home" && Array.isArray(spec.config.targetWorkspaces)) {
+        for (const rawSlug of spec.config.targetWorkspaces) {
+          if (typeof rawSlug !== "string") continue;
+          const targetWs = this.workspaceManager.getWorkspaceBySlug(rawSlug.trim());
+          if (targetWs?.workdir.directorSessionId) {
+            participants.push({
+              kind: "session",
+              id: targetWs.workdir.directorSessionId,
+              workdirSlug: targetWs.workdir.slug,
+              role: "director",
+            });
+          }
+        }
+      }
       const room = this.roomBus.createRoom({
         name: `Automation: ${spec.name}`,
         kind: "automation",
@@ -415,15 +444,17 @@ export class TriggerEngine {
       };
     }
 
+    const playbookHint = spec.playbookId ? ` playbookId="${spec.playbookId}"` : "";
     const posted = await this.roomBus.postMessage({
       roomId,
       senderKind: "trigger",
       senderId: spec.id,
       messageType: "trigger_event",
       mentions: [boundSessionId],
-      body: `[TriggerEvent] ${spec.name} (${spec.kind}) fired for workspace "${workspace.workdir.slug}".`,
+      body: `[TriggerEvent] ${spec.name} (${spec.kind}) fired for workspace "${workspace.workdir.slug}"${playbookHint}.`,
       structuredPayload: {
         triggerEvent: event,
+        ...(spec.playbookId ? { playbookId: spec.playbookId } : {}),
       },
       hopCount,
       awaitWakeups: options?.awaitWakeups ?? false,
@@ -578,6 +609,11 @@ export class TriggerEngine {
     const targetRoomMode = raw.targetRoomMode === "existing" ? "existing" : "fresh";
     const targetRoomId = typeof raw.targetRoomId === "string" ? raw.targetRoomId : undefined;
     const boundRole = raw.boundRole === "chat" ? "chat" : "director";
+    const rawPlaybookId = raw.playbook_id ?? raw.playbookId;
+    const playbookId =
+      typeof rawPlaybookId === "string" && rawPlaybookId.trim()
+        ? rawPlaybookId.trim()
+        : undefined;
     const maxHops = Number(raw.maxHops ?? 6) || 6;
 
     return {
@@ -590,6 +626,7 @@ export class TriggerEngine {
       targetRoomMode,
       ...(targetRoomId ? { targetRoomId } : {}),
       boundRole,
+      ...(playbookId ? { playbookId } : {}),
       maxHops,
     };
   }

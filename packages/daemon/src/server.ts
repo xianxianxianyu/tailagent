@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import {
   assertPathContainedInDir,
   TailAgentKernel,
+  type DecisionStatus,
   type OmpClientFactory,
   type PlanStatus,
   type RoomKind,
@@ -113,9 +114,18 @@ function mapErrorStatus(err: unknown): number {
     e.code === "PLAN_HASH_MISMATCH" ||
     e.code === "PLAN_NOT_APPROVED" ||
     e.code === "WORKTREE_WRITE_LOCK_CONFLICT" ||
-    e.code === "BLIND_SESSION_REUSE_FORBIDDEN"
+    e.code === "BLIND_SESSION_REUSE_FORBIDDEN" ||
+    e.code === "PLAYBOOK_CYCLE_DETECTED" ||
+    e.code === "PLAYBOOK_MAX_DEPTH_EXCEEDED" ||
+    e.code === "DECISION_ALREADY_RESOLVED"
   ) {
     return 409;
+  }
+  if (e.code === "INV7_VIOLATION") {
+    return 403;
+  }
+  if (e.code === "INVALID_DECISION_OPTION" || e.code === "INVALID_PLAYBOOK_ID") {
+    return 400;
   }
   if (typeof e.message === "string" && /not found/i.test(e.message)) {
     return 404;
@@ -713,6 +723,88 @@ export class TailagentDaemon {
       return;
     }
 
+    // --- Playbooks (Statutory Law + Case Law injection) ---
+    if (method === "GET" && pathname === "/api/playbooks") {
+      const workspaceSlug = params.get("workspace") ?? undefined;
+      const playbooks = await this.kernel.listPlaybooks(workspaceSlug);
+      this.sendJson(req, res, 200, { playbooks });
+      return;
+    }
+
+    const playbookMatch = /^\/api\/playbooks\/([^/]+)$/.exec(pathname);
+    if (method === "GET" && playbookMatch?.[1]) {
+      const id = safeDecodeParam(playbookMatch[1]);
+      const workspaceSlug = params.get("workspace") ?? undefined;
+      const loaded = await this.kernel.loadPlaybook(id, workspaceSlug);
+      this.sendJson(req, res, 200, loaded);
+      return;
+    }
+
+    // --- Pending Decisions (Non-Stalling Autonomy Policy Gate) ---
+    if (method === "GET" && pathname === "/api/decisions") {
+      const rawStatus = params.get("status") ?? "open";
+      const status =
+        rawStatus === "all" ||
+        rawStatus === "open" ||
+        rawStatus === "resolved" ||
+        rawStatus === "dismissed"
+          ? (rawStatus as DecisionStatus | "all")
+          : "open";
+      const workspaceSlug = params.get("workspace") ?? undefined;
+      const runId = params.get("runId") ?? undefined;
+      const decisions = this.kernel.listDecisions({
+        status,
+        ...(workspaceSlug ? { workspaceSlug } : {}),
+        ...(runId ? { runId } : {}),
+      });
+      this.sendJson(req, res, 200, { decisions });
+      return;
+    }
+
+    const decisionResolveMatch = /^\/api\/decisions\/([^/]+)\/resolve$/.exec(pathname);
+    if (method === "POST" && decisionResolveMatch?.[1]) {
+      const decisionId = safeDecodeParam(decisionResolveMatch[1]);
+      const body = await readJsonBody(req);
+      const option = typeof body.option === "string" ? body.option.trim() : "";
+      if (!option) {
+        this.sendJson(req, res, 400, { error: "option is required" });
+        return;
+      }
+      const decision = this.kernel.resolveDecision(decisionId, {
+        option,
+        note: typeof body.note === "string" ? body.note : undefined,
+        actor: typeof body.actor === "string" ? body.actor : "human",
+        status: body.status === "dismissed" ? "dismissed" : "resolved",
+      });
+      this.sendJson(req, res, 200, { resolved: true, decision });
+      return;
+    }
+
+    // --- Deterministic Activity Ledger ---
+    if (method === "GET" && pathname === "/api/activity") {
+      const since = params.get("since") ?? "24h";
+      const rawScope = params.get("scope");
+      const scope =
+        rawScope === "fleet" || rawScope === "workspace" ? rawScope : undefined;
+      const workspaceParam = params.get("workspace");
+      const workspacesCsv = params.get("workspaces");
+      const workspaceSlugs = workspacesCsv
+        ? workspacesCsv
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : workspaceParam
+          ? [workspaceParam.trim()].filter(Boolean)
+          : undefined;
+      const digest = await this.kernel.queryActivity({
+        since,
+        scope,
+        workspaceSlugs,
+      });
+      this.sendJson(req, res, 200, digest);
+      return;
+    }
+
     // --- Automations ---
     if (method === "GET" && pathname === "/api/automations") {
       const workspaceSlug = params.get("workspace") ?? undefined;
@@ -744,6 +836,12 @@ export class TailagentDaemon {
         targetRoomMode: body.targetRoomMode === "existing" ? "existing" : "fresh",
         targetRoomId: typeof body.targetRoomId === "string" ? body.targetRoomId : undefined,
         boundRole: body.boundRole === "chat" ? "chat" : "director",
+        playbookId:
+          typeof body.playbookId === "string"
+            ? body.playbookId
+            : typeof body.playbook_id === "string"
+              ? body.playbook_id
+              : undefined,
         maxHops: typeof body.maxHops === "number" ? body.maxHops : 6,
       });
       this.sendJson(req, res, 201, { automation });

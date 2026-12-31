@@ -1,0 +1,378 @@
+import { randomUUID } from "node:crypto";
+import type { KernelEventBus } from "../events/event-bus.ts";
+import type { RoomBus } from "../rooms/room-bus.ts";
+import type {
+  AutonomyPolicy,
+  DecisionKind,
+  ParkedDecisionResult,
+  PendingDecisionRecord,
+  PlanRecord,
+} from "../types.ts";
+import type { MountedWorkspace, WorkspaceManager } from "../workspace/workspace-manager.ts";
+
+export const DEFAULT_MAX_FIX_ROUNDS = 3;
+
+export const IRREVERSIBLE_ACTION_TO_DECISION_KIND: Record<string, DecisionKind> = {
+  merge_to_main: "merge_to_main",
+  git_push: "git_push",
+  deploy: "deploy",
+  delete_data: "delete_data",
+  external_action: "external_action",
+  retry_exhausted: "retry_exhausted",
+};
+
+const IRREVERSIBLE_PLAN_PATTERNS: RegExp[] = [
+  /\bgit\s+push\b/i,
+  /\bmerge\s+to\s+main\b/i,
+  /\bdeploy\s+to\s+prod/i,
+  /\bdrop\s+table\b/i,
+  /\bdelete\s+production\b/i,
+  /\brm\s+-rf\s+\//i,
+];
+
+function uniqueStrings(items: Iterable<string>): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    const trimmed = item.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+/**
+ * Monotonically merges AutonomyPolicies (INV-9):
+ * - `mustPause` is the UNION of all policies (a composed sub-playbook can NEVER weaken a parent's must_pause).
+ * - `autoApprove` is the union of declared auto-approvals MINUS `effectiveMustPause`.
+ * - `maxFixRounds` is the strictest (minimum positive) limit across all policies.
+ */
+export function mergeAutonomyPolicies(policies: Array<Partial<AutonomyPolicy> | null | undefined>): AutonomyPolicy {
+  const mustPauseSet = new Set<string>();
+  const autoApproveRaw: string[] = [];
+  let minFixRounds: number | null = null;
+
+  for (const policy of policies) {
+    if (!policy) continue;
+    if (Array.isArray(policy.mustPause)) {
+      for (const item of policy.mustPause) {
+        const cleaned = String(item).trim();
+        if (cleaned) mustPauseSet.add(cleaned);
+      }
+    }
+    if (Array.isArray(policy.autoApprove)) {
+      for (const item of policy.autoApprove) {
+        const cleaned = String(item).trim();
+        if (cleaned) autoApproveRaw.push(cleaned);
+      }
+    }
+    if (
+      typeof policy.maxFixRounds === "number" &&
+      Number.isFinite(policy.maxFixRounds) &&
+      policy.maxFixRounds > 0
+    ) {
+      const rounded = Math.floor(policy.maxFixRounds);
+      minFixRounds = minFixRounds === null ? rounded : Math.min(minFixRounds, rounded);
+    }
+  }
+
+  const mustPause = uniqueStrings(mustPauseSet);
+  const autoApprove = uniqueStrings(autoApproveRaw).filter((a) => !mustPauseSet.has(a));
+  return {
+    autoApprove,
+    mustPause,
+    maxFixRounds: minFixRounds ?? DEFAULT_MAX_FIX_ROUNDS,
+  };
+}
+
+export interface ActionGateEvaluation {
+  allowed: boolean;
+  parkRequired: boolean;
+  reason: string;
+  decisionKind: DecisionKind;
+}
+
+export interface ParkDecisionInput {
+  workspace: MountedWorkspace;
+  runId?: string | null;
+  roomId?: string | null;
+  playbookId?: string | null;
+  kind: DecisionKind;
+  title: string;
+  summary: string;
+  pick?: string | null;
+  evidence?: string[];
+  risk?: string | null;
+  options?: string[];
+}
+
+/**
+ * Kernel-enforced Autonomy Policy Gate (SPEC v1.2 §5.2 & INV-6 / INV-9).
+ * Reversible worktree operations proceed autonomously when declared in `auto_approve`;
+ * irreversible side effects (`merge_to_main`, `git_push`, `deploy`, `delete_data`,
+ * `external_action`, `retry_exhausted`) are hard-blocked and parked into `pending_decisions`
+ * without throwing or stalling subsequent queued tasks.
+ */
+export class AutonomyPolicyGate {
+  private readonly workspaceManager: WorkspaceManager;
+  private readonly roomBus: RoomBus;
+  private readonly eventBus: KernelEventBus;
+
+  constructor(deps: {
+    workspaceManager: WorkspaceManager;
+    roomBus: RoomBus;
+    eventBus: KernelEventBus;
+  }) {
+    this.workspaceManager = deps.workspaceManager;
+    this.roomBus = deps.roomBus;
+    this.eventBus = deps.eventBus;
+  }
+
+  evaluateAction(policy: AutonomyPolicy | null | undefined, action: string): ActionGateEvaluation {
+    const normalized = action.trim();
+    const decisionKind: DecisionKind =
+      IRREVERSIBLE_ACTION_TO_DECISION_KIND[normalized] ?? "external_action";
+
+    if (policy?.mustPause?.includes(normalized)) {
+      return {
+        allowed: false,
+        parkRequired: true,
+        reason: `Autonomy policy requires human decision before "${normalized}"`,
+        decisionKind,
+      };
+    }
+    return {
+      allowed: true,
+      parkRequired: false,
+      reason: `Action "${normalized}" is not restricted by autonomy policy`,
+      decisionKind,
+    };
+  }
+
+  /**
+   * Determines whether a Plan is strictly reversible (isolated worktree/artifact changes)
+   * and eligible for automatic `plan_hash` locking under the run's autonomy policy.
+   */
+  canAutoApprovePlan(policy: AutonomyPolicy | null | undefined, plan: PlanRecord): boolean {
+    if (!policy) return false;
+    if (policy.mustPause.includes("plan_confirm")) return false;
+    if (!policy.autoApprove.includes("plan_confirm")) return false;
+
+    const corpus = [
+      plan.plan.goal,
+      ...plan.plan.steps,
+      ...plan.plan.risks,
+    ].join("\n");
+    for (const pattern of IRREVERSIBLE_PLAN_PATTERNS) {
+      if (pattern.test(corpus)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  evaluateFixRound(
+    policy: AutonomyPolicy | null | undefined,
+    nextRound: number,
+  ): { exceeded: boolean; maxFixRounds: number } {
+    const maxFixRounds =
+      policy && typeof policy.maxFixRounds === "number" && policy.maxFixRounds > 0
+        ? policy.maxFixRounds
+        : DEFAULT_MAX_FIX_ROUNDS;
+    return {
+      exceeded: nextRound > maxFixRounds,
+      maxFixRounds,
+    };
+  }
+
+  async parkDecision(input: ParkDecisionInput): Promise<ParkedDecisionResult> {
+    const options =
+      input.options && input.options.length > 0
+        ? input.options
+        : ["Approve", "Defer", "Reject"];
+
+    const decision = input.workspace.db.createDecision({
+      workspaceSlug: input.workspace.workdir.slug,
+      runId: input.runId ?? null,
+      roomId: input.roomId ?? null,
+      playbookId: input.playbookId ?? null,
+      kind: input.kind,
+      title: input.title,
+      summary: input.summary,
+      pick: input.pick ?? options[0] ?? null,
+      evidence: input.evidence ?? [],
+      risk: input.risk ?? null,
+      options,
+    });
+
+    this.eventBus.emit({
+      type: "decision.created",
+      decision,
+      timestamp: Date.now(),
+    });
+
+    await this.notifyDecisionRooms(input.workspace, decision);
+
+    return {
+      ok: true,
+      parked: true,
+      status: "parked_for_human",
+      decisionId: decision.id,
+      decision,
+    };
+  }
+
+  resolveDecision(
+    decisionId: string,
+    input: { option: string; note?: string; actor?: string; status?: "resolved" | "dismissed" },
+  ): PendingDecisionRecord {
+    const found = this.workspaceManager.findDecisionOwner(decisionId);
+    if (!found) {
+      throw new Error(`Pending decision not found: ${decisionId}`);
+    }
+    const { workspace, decision } = found;
+    if (decision.status !== "open") {
+      const err = new Error(
+        `Decision ${decisionId} is already ${decision.status} (chosenOption=${decision.chosenOption ?? "none"})`,
+      );
+      (err as Error & { statusCode?: number; code?: string }).statusCode = 409;
+      (err as Error & { statusCode?: number; code?: string }).code = "DECISION_ALREADY_RESOLVED";
+      throw err;
+    }
+
+    const option = input.option.trim();
+    if (!option) {
+      const err = new Error("Decision resolution requires a non-empty option");
+      (err as Error & { statusCode?: number; code?: string }).statusCode = 400;
+      (err as Error & { statusCode?: number; code?: string }).code = "INVALID_DECISION_OPTION";
+      throw err;
+    }
+    if (decision.options.length > 0 && !decision.options.includes(option)) {
+      const err = new Error(
+        `Invalid decision option "${option}"; allowed options: ${decision.options.join(", ")}`,
+      );
+      (err as Error & { statusCode?: number; code?: string }).statusCode = 400;
+      (err as Error & { statusCode?: number; code?: string }).code = "INVALID_DECISION_OPTION";
+      throw err;
+    }
+
+    const resolved = workspace.db.resolveDecision(decisionId, {
+      option,
+      note: input.note,
+      status: input.status ?? "resolved",
+    });
+    if (!resolved) {
+      throw new Error(`Failed to resolve decision: ${decisionId}`);
+    }
+
+    // Record human intervention audit trail when linked to a run or workspace director.
+    if (resolved.runId) {
+      const run = workspace.db.getRun(resolved.runId);
+      const targetSessionId =
+        run?.coderSessionId ??
+        workspace.workdir.directorSessionId ??
+        workspace.workdir.chatSessionId;
+      const now = Date.now();
+      workspace.db.insertHumanIntervention({
+        id: `hi_${randomUUID().slice(0, 12)}`,
+        sessionId: targetSessionId,
+        kind: resolved.kind === "plan_confirm" ? "plan_confirm" : "approval",
+        payload: {
+          decisionId: resolved.id,
+          decisionKind: resolved.kind,
+          runId: resolved.runId,
+          title: resolved.title,
+        },
+        decision: {
+          option: resolved.chosenOption,
+          note: resolved.resolutionNote,
+          status: resolved.status,
+        },
+        actor: input.actor ?? "human",
+        createdAt: now,
+        resolvedAt: now,
+        consumedByDirectorAt: null,
+      });
+    }
+
+    this.eventBus.emit({
+      type: "decision.resolved",
+      decision: resolved,
+      timestamp: Date.now(),
+    });
+    return resolved;
+  }
+
+  listDecisions(filter?: {
+    status?: "open" | "resolved" | "dismissed" | "all";
+    workspaceSlug?: string;
+    runId?: string;
+  }): PendingDecisionRecord[] {
+    const workspaces = filter?.workspaceSlug
+      ? [this.workspaceManager.getWorkspaceBySlug(filter.workspaceSlug)].filter(
+          (w): w is MountedWorkspace => w !== null,
+        )
+      : this.workspaceManager.listWorkspaces();
+    const out: PendingDecisionRecord[] = [];
+    for (const ws of workspaces) {
+      out.push(
+        ...ws.db.listDecisions({
+          status: filter?.status ?? "open",
+          ...(filter?.workspaceSlug ? { workspaceSlug: filter.workspaceSlug } : {}),
+          ...(filter?.runId ? { runId: filter.runId } : {}),
+        }),
+      );
+    }
+    return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  private async notifyDecisionRooms(
+    workspace: MountedWorkspace,
+    decision: PendingDecisionRecord,
+  ): Promise<void> {
+    const targetRoomIds = new Set<string>();
+    if (decision.roomId && this.roomBus.getRoom(decision.roomId)) {
+      targetRoomIds.add(decision.roomId);
+    } else {
+      const wsDirect = `room_direct_${workspace.workdir.slug}`;
+      if (this.roomBus.getRoom(wsDirect)) {
+        targetRoomIds.add(wsDirect);
+      }
+    }
+    const homeDirect = "room_direct_home";
+    if (this.roomBus.getRoom(homeDirect)) {
+      targetRoomIds.add(homeDirect);
+    }
+
+    const body = [
+      `[Decision Parked] ${decision.title} (${decision.kind})`,
+      decision.summary,
+      decision.pick ? `Recommended: ${decision.pick}` : null,
+      decision.options.length > 0 ? `Options: ${decision.options.join(" | ")}` : null,
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    for (const roomId of targetRoomIds) {
+      const found = this.roomBus.getRoom(roomId);
+      if (!found || found.room.archivedAt !== null) continue;
+      await this.roomBus
+        .postMessage({
+          roomId,
+          senderKind: "system",
+          senderId: "kernel",
+          messageType: "decision",
+          mentions: [],
+          body,
+          structuredPayload: {
+            kind: "pending_decision_card",
+            decision,
+          },
+          hopCount: found.room.maxHops, // Informational decision card; never triggers agent echo loop.
+        })
+        .catch(() => {});
+    }
+  }
+}

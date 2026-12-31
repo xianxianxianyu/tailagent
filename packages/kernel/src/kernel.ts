@@ -1,17 +1,25 @@
+import { ActivityLedger, type QueryActivityInput } from "./activity/activity-ledger.ts";
 import { KernelEventBus } from "./events/event-bus.ts";
 import {
   OmpRpcProcessPool,
   readSessionMessagesFromJsonl,
   type OmpClientFactory,
 } from "./omp-pool/process-pool.ts";
+import { PlaybookRegistry } from "./playbooks/playbook-registry.ts";
+import { AutonomyPolicyGate } from "./pyramid/autonomy-gate.ts";
 import { PyramidOrchestrator } from "./pyramid/orchestrator.ts";
 import { RoomBus } from "./rooms/room-bus.ts";
 import { TriggerEngine } from "./triggers/trigger-engine.ts";
 import type {
+  ActivityDigest,
   ArchiveEntryRecord,
+  DecisionStatus,
+  LoadedPlaybook,
   PanelSessionEntry,
+  PendingDecisionRecord,
   PlanRecord,
   PlanStatus,
+  PlaybookDefinition,
 } from "./types.ts";
 import { TailagentUriProvider } from "./workspace/uri-provider.ts";
 import { WorkspaceManager } from "./workspace/workspace-manager.ts";
@@ -34,6 +42,9 @@ export class TailAgentKernel {
   readonly uriProvider: TailagentUriProvider;
   readonly processPool: OmpRpcProcessPool;
   readonly roomBus: RoomBus;
+  readonly playbookRegistry: PlaybookRegistry;
+  readonly autonomyGate: AutonomyPolicyGate;
+  readonly activityLedger: ActivityLedger;
   readonly orchestrator: PyramidOrchestrator;
   readonly triggerEngine: TriggerEngine;
 
@@ -63,11 +74,28 @@ export class TailAgentKernel {
       eventBus: this.eventBus,
     });
 
+    this.playbookRegistry = new PlaybookRegistry({
+      workspaceManager: this.workspaceManager,
+    });
+
+    this.autonomyGate = new AutonomyPolicyGate({
+      workspaceManager: this.workspaceManager,
+      roomBus: this.roomBus,
+      eventBus: this.eventBus,
+    });
+
+    this.activityLedger = new ActivityLedger({
+      workspaceManager: this.workspaceManager,
+    });
+
     this.orchestrator = new PyramidOrchestrator({
       workspaceManager: this.workspaceManager,
       processPool: this.processPool,
       roomBus: this.roomBus,
       eventBus: this.eventBus,
+      playbookRegistry: this.playbookRegistry,
+      autonomyGate: this.autonomyGate,
+      activityLedger: this.activityLedger,
     });
 
     this.triggerEngine = new TriggerEngine({
@@ -188,5 +216,32 @@ export class TailAgentKernel {
       }
     }
     return out.sort((a, b) => b.archivedAt - a.archivedAt).slice(0, limit);
+  }
+
+  listPlaybooks(workspaceSlug?: string): Promise<PlaybookDefinition[]> {
+    return this.playbookRegistry.listPlaybooks(workspaceSlug);
+  }
+
+  loadPlaybook(id: string, workspaceSlug?: string): Promise<LoadedPlaybook> {
+    return this.playbookRegistry.loadPlaybook(id, workspaceSlug);
+  }
+
+  listDecisions(filter?: {
+    status?: DecisionStatus | "all";
+    workspaceSlug?: string;
+    runId?: string;
+  }): PendingDecisionRecord[] {
+    return this.autonomyGate.listDecisions(filter);
+  }
+
+  resolveDecision(
+    decisionId: string,
+    input: { option: string; note?: string; actor?: string; status?: "resolved" | "dismissed" },
+  ): PendingDecisionRecord {
+    return this.autonomyGate.resolveDecision(decisionId, input);
+  }
+
+  queryActivity(input: QueryActivityInput): Promise<ActivityDigest> {
+    return this.activityLedger.queryActivity(input);
   }
 }

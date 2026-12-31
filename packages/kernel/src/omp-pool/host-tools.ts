@@ -3,6 +3,7 @@ import type { RpcHostToolDefinition } from "../omp-rpc-client.ts";
 import type {
   AgentRole,
   DeliveryReport,
+  MediaDeliveryReport,
   PlanSpec,
   ReviewVerdict,
   VerifyVerdict,
@@ -169,9 +170,73 @@ export function validateDeliveryPayload(raw: Record<string, unknown>): DeliveryR
   };
 }
 
+export function validateMediaPayload(raw: Record<string, unknown>): MediaDeliveryReport {
+  if (typeof raw.summary !== "string" || !raw.summary.trim()) {
+    throw new Error('Media delivery validation failed: "summary" must be a non-empty string');
+  }
+  const artifactUris = asStringArray(raw.artifactUris, "artifactUris");
+  const primaryVideoUri =
+    typeof raw.primaryVideoUri === "string" && raw.primaryVideoUri.trim()
+      ? raw.primaryVideoUri.trim()
+      : undefined;
+  const slideCount =
+    typeof raw.slideCount === "number" && Number.isFinite(raw.slideCount)
+      ? Math.max(0, Math.floor(raw.slideCount))
+      : undefined;
+  const verifiedHold =
+    typeof raw.verifiedHold === "boolean" ? raw.verifiedHold : undefined;
+  const fallbackReason =
+    typeof raw.fallbackReason === "string" && raw.fallbackReason.trim()
+      ? raw.fallbackReason.trim()
+      : undefined;
+
+  return {
+    summary: raw.summary.trim(),
+    artifactUris,
+    ...(primaryVideoUri !== undefined ? { primaryVideoUri } : {}),
+    ...(slideCount !== undefined ? { slideCount } : {}),
+    ...(verifiedHold !== undefined ? { verifiedHold } : {}),
+    ...(fallbackReason !== undefined ? { fallbackReason } : {}),
+  };
+}
+
+const MESSAGE_TOOL_SHARED_PARAMS = {
+  type: "object",
+  properties: {
+    to: {
+      type: "string",
+      description:
+        'Typed address: "room:<roomId>", or (director-only) "brain:<workspaceSlug>.<role>" / "chat:<workspaceSlug>"',
+    },
+    body: { type: "string", description: "Message body text" },
+    mentions: { type: "array", items: { type: "string" } },
+    kind: {
+      type: "string",
+      enum: ["chat", "intent", "trigger_event", "request", "question", "artifact_ref", "verdict", "decision"],
+    },
+    reply_to: { type: "string", description: "Optional message ID being replied to" },
+    runId: { type: "string", description: "Optional run ID for brain_to_brain room scoping" },
+  },
+  required: ["to", "body"],
+} as const;
+
+const READ_MESSAGE_TOOL_SHARED_PARAMS = {
+  type: "object",
+  properties: {
+    room_id: { type: "string", description: "Room ID to read from" },
+    since_seq: { type: "number", description: "Read messages strictly after this monotonic seq" },
+    limit: { type: "number", description: "Max messages to return (1-200, default 50)" },
+    kind: {
+      type: "string",
+      enum: ["chat", "intent", "trigger_event", "request", "question", "artifact_ref", "verdict", "decision"],
+    },
+  },
+  required: ["room_id"],
+} as const;
+
 /**
- * Compact L3 host tools per role — EVERY tool sets loadMode: "essential"
- * (per Phase 0 Probe 3 so tools remain top-level even when bash is enabled).
+ * 4-Group Orthogonal POSIX-Style Host Tools per role (SPEC v1.2 §5.1).
+ * EVERY tool sets loadMode: "essential" so tools remain top-level even when bash is enabled.
  */
 export function getHostToolsForRole(role: AgentRole): RpcHostToolDefinition[] {
   switch (role) {
@@ -189,24 +254,46 @@ export function getHostToolsForRole(role: AgentRole): RpcHostToolDefinition[] {
               title: { type: "string", description: "Short task title" },
               intent: { type: "string", description: "Clear, self-contained intent summary" },
               roomId: { type: "string", description: "Optional originating Room ID" },
+              playbookId: { type: "string", description: "Optional playbook ID to bind to this run" },
             },
             required: ["title", "intent"],
           },
         },
         {
-          name: "room_post",
-          label: "Post to Room",
-          description: "Post a message into a Room (optionally mentioning participants).",
+          name: "open_room",
+          label: "Open Room",
+          description:
+            'Open a new multi-workspace Human Room (chat is restricted to kind="multi_workspace").',
           loadMode: "essential",
           parameters: {
             type: "object",
             properties: {
-              roomId: { type: "string" },
-              body: { type: "string" },
-              mentions: { type: "array", items: { type: "string" } },
+              name: { type: "string" },
+              kind: { type: "string", enum: ["multi_workspace"] },
+              participants: {
+                type: "array",
+                items: { type: "string" },
+                description: 'Session IDs or typed addresses (e.g. "chat:repo-a", "human")',
+              },
+              maxHops: { type: "number" },
             },
-            required: ["roomId", "body"],
+            required: ["name", "kind"],
           },
+        },
+        {
+          name: "message",
+          label: "Send Room Message",
+          description:
+            'Post a message to a participant non-brain Room via typed address "room:<roomId>".',
+          loadMode: "essential",
+          parameters: { ...MESSAGE_TOOL_SHARED_PARAMS },
+        },
+        {
+          name: "read_message",
+          label: "Read Room Messages",
+          description: "Read ordered messages from a participant non-brain Room using monotonic seq cursor.",
+          loadMode: "essential",
+          parameters: { ...READ_MESSAGE_TOOL_SHARED_PARAMS },
         },
         {
           name: "list_workspaces",
@@ -215,15 +302,147 @@ export function getHostToolsForRole(role: AgentRole): RpcHostToolDefinition[] {
           loadMode: "essential",
           parameters: { type: "object", properties: {} },
         },
+        {
+          name: "list_playbooks",
+          label: "List Playbooks",
+          description: "List available Home and workspace Playbooks.",
+          loadMode: "essential",
+          parameters: {
+            type: "object",
+            properties: {
+              workspace: { type: "string", description: "Optional workspace slug" },
+            },
+          },
+        },
       ];
 
     case "director":
       return [
+        // --- Group 1: Communication (RoomBus + SQLite backed) ---
+        {
+          name: "open_room",
+          label: "Open Room",
+          description:
+            "Open a Room (multi_workspace, brain_to_brain, or automation) with explicit participants.",
+          loadMode: "essential",
+          parameters: {
+            type: "object",
+            properties: {
+              name: { type: "string" },
+              kind: {
+                type: "string",
+                enum: ["multi_workspace", "brain_to_brain", "automation"],
+              },
+              participants: {
+                type: "array",
+                items: { type: "string" },
+                description: 'Session IDs or typed refs ("brain:<ws>.<role>", "chat:<ws>", "human")',
+              },
+              maxHops: { type: "number" },
+            },
+            required: ["name", "kind"],
+          },
+        },
+        {
+          name: "message",
+          label: "Send Message",
+          description:
+            'Send a RoomBus-backed message to "room:<id>", "brain:<ws>.<role>" (find-or-create brain room), or "chat:<ws>".',
+          loadMode: "essential",
+          parameters: { ...MESSAGE_TOOL_SHARED_PARAMS },
+        },
+        {
+          name: "read_message",
+          label: "Read Messages",
+          description:
+            "Read ordered messages from an accessible Room with monotonic seq cursor (since_seq, limit, kind).",
+          loadMode: "essential",
+          parameters: { ...READ_MESSAGE_TOOL_SHARED_PARAMS },
+        },
+        // --- Group 2: Knowledge (Playbooks + Case Law) ---
+        {
+          name: "list_playbooks",
+          label: "List Playbooks",
+          description: "List available Home and workspace Playbooks.",
+          loadMode: "essential",
+          parameters: {
+            type: "object",
+            properties: {
+              workspace: { type: "string", description: "Optional workspace slug" },
+            },
+          },
+        },
+        {
+          name: "load_playbook",
+          label: "Load Playbook",
+          description:
+            "Load a Playbook by ID, resolving uses[] composition, effective autonomy_policy, and top-K matching case_law.",
+          loadMode: "essential",
+          parameters: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              workspace: { type: "string" },
+            },
+            required: ["id"],
+          },
+        },
+        {
+          name: "query_caselaw",
+          label: "Query Case Law",
+          description: "Search recorded defensive Case Law precedents (optionally scoped by playbook_id).",
+          loadMode: "essential",
+          parameters: {
+            type: "object",
+            properties: {
+              query: { type: "string" },
+              playbook_id: { type: "string" },
+              limit: { type: "number" },
+            },
+          },
+        },
+        {
+          name: "record_caselaw",
+          label: "Record Case Law",
+          description:
+            "Record or increment a reusable lesson in case_law (deduped by case_id + run_id, optional playbookId).",
+          loadMode: "essential",
+          parameters: {
+            type: "object",
+            properties: {
+              caseId: { type: "string" },
+              runId: { type: "string" },
+              playbookId: { type: "string" },
+              patternTitle: { type: "string" },
+              symptom: { type: "string" },
+              ruleMd: { type: "string" },
+            },
+            required: ["caseId", "runId", "patternTitle", "symptom", "ruleMd"],
+          },
+        },
+        // --- Group 3: Deterministic Activity Ledger ---
+        {
+          name: "query_activity",
+          label: "Query Activity Ledger",
+          description:
+            "Return a deterministic, zero-hallucination digest of runs, commits, review findings, artifact URIs, and open pending_decisions.",
+          loadMode: "essential",
+          parameters: {
+            type: "object",
+            properties: {
+              since: { type: "string", description: 'ISO timestamp or relative window (e.g. "12h", "24h")' },
+              scope: { type: "string", enum: ["fleet", "workspace"] },
+              workspace_slugs: { type: "array", items: { type: "string" } },
+            },
+            required: ["since"],
+          },
+        },
+        // --- Group 4: Lifecycle & Human Decisions ---
         {
           name: "spawn_session",
           label: "Spawn Session",
           description:
-            "Spawn a specialized brain/hand session (planner, researcher, coder, reviewer, verifier) for a run.",
+            "Spawn a specialized brain/hand session (planner, researcher, coder, reviewer, verifier, writer, media) for a run.",
           loadMode: "essential",
           parameters: {
             type: "object",
@@ -231,7 +450,7 @@ export function getHostToolsForRole(role: AgentRole): RpcHostToolDefinition[] {
               runId: { type: "string" },
               role: {
                 type: "string",
-                enum: ["planner", "researcher", "coder", "reviewer", "verifier"],
+                enum: ["planner", "researcher", "coder", "reviewer", "verifier", "writer", "media"],
               },
               title: { type: "string" },
               prompt: { type: "string", description: "Scoped instructions and acceptance criteria" },
@@ -245,7 +464,7 @@ export function getHostToolsForRole(role: AgentRole): RpcHostToolDefinition[] {
           name: "resume_session",
           label: "Resume Session",
           description:
-            "Send a follow-up task to an existing non-blind session (e.g., coder fixing review findings).",
+            "Send a follow-up task to an existing non-blind session (e.g., coder fixing review findings). Enforces max_fix_rounds.",
           loadMode: "essential",
           parameters: {
             type: "object",
@@ -271,25 +490,45 @@ export function getHostToolsForRole(role: AgentRole): RpcHostToolDefinition[] {
           },
         },
         {
-          name: "open_brain_room",
-          label: "Open Brain Room",
+          name: "request_decision",
+          label: "Request Human Decision",
           description:
-            "Open a Brain-to-Brain Room with another brain (e.g. Home.researcher or another workspace's director).",
+            "Park a structured decision card into pending_decisions without stalling subsequent queued tasks.",
           loadMode: "essential",
           parameters: {
             type: "object",
             properties: {
-              name: { type: "string" },
-              targetSessionIds: { type: "array", items: { type: "string" } },
-              initialMessage: { type: "string" },
+              kind: {
+                type: "string",
+                enum: [
+                  "plan_confirm",
+                  "merge_to_main",
+                  "git_push",
+                  "deploy",
+                  "delete_data",
+                  "external_action",
+                  "retry_exhausted",
+                  "product_choice",
+                ],
+              },
+              title: { type: "string" },
+              summary: { type: "string" },
+              pick: { type: "string" },
+              evidence: { type: "array", items: { type: "string" } },
+              risk: { type: "string" },
+              options: { type: "array", items: { type: "string" } },
+              runId: { type: "string" },
+              roomId: { type: "string" },
+              playbookId: { type: "string" },
             },
-            required: ["name", "targetSessionIds", "initialMessage"],
+            required: ["kind", "title", "summary", "options"],
           },
         },
         {
           name: "request_plan_confirm",
           label: "Request Plan Confirmation",
-          description: "Send a drafted plan to the human for explicit approval locking its plan_hash.",
+          description:
+            "Request plan confirmation (auto-locks reversible plans when run autonomy_policy allows, otherwise asks human).",
           loadMode: "essential",
           parameters: {
             type: "object",
@@ -304,7 +543,7 @@ export function getHostToolsForRole(role: AgentRole): RpcHostToolDefinition[] {
           name: "merge_and_archive",
           label: "Merge and Archive",
           description:
-            "Deterministically merge a verified run's worktree branch, write archive entry, release lock, and report to chat.",
+            "Deterministically merge a verified run's worktree branch and archive it (parks merge_to_main decision if must_pause blocks).",
           loadMode: "essential",
           parameters: {
             type: "object",
@@ -314,23 +553,6 @@ export function getHostToolsForRole(role: AgentRole): RpcHostToolDefinition[] {
               decisions: { type: "array", items: { type: "string" } },
             },
             required: ["runId", "summary"],
-          },
-        },
-        {
-          name: "record_caselaw",
-          label: "Record Case Law",
-          description: "Record or increment a reusable lesson in case_law (deduped by case_id + run_id).",
-          loadMode: "essential",
-          parameters: {
-            type: "object",
-            properties: {
-              caseId: { type: "string" },
-              runId: { type: "string" },
-              patternTitle: { type: "string" },
-              symptom: { type: "string" },
-              ruleMd: { type: "string" },
-            },
-            required: ["caseId", "runId", "patternTitle", "symptom", "ruleMd"],
           },
         },
       ];
@@ -405,6 +627,21 @@ export function getHostToolsForRole(role: AgentRole): RpcHostToolDefinition[] {
             required: ["summary", "reportMd"],
           },
         },
+        {
+          name: "message",
+          label: "Send Room Message",
+          description:
+            'Send a message strictly to a Room where this researcher session is an explicit participant ("room:<roomId>").',
+          loadMode: "essential",
+          parameters: { ...MESSAGE_TOOL_SHARED_PARAMS },
+        },
+        {
+          name: "read_message",
+          label: "Read Room Messages",
+          description: "Read messages strictly from a Room where this researcher session is an explicit participant.",
+          loadMode: "essential",
+          parameters: { ...READ_MESSAGE_TOOL_SHARED_PARAMS },
+        },
       ];
 
     case "reviewer":
@@ -475,6 +712,51 @@ export function getHostToolsForRole(role: AgentRole): RpcHostToolDefinition[] {
               openRisks: { type: "array", items: { type: "string" } },
             },
             required: ["summary", "changedFiles", "checksRun"],
+          },
+        },
+      ];
+
+    case "writer":
+      return [
+        {
+          name: "submit_delivery",
+          label: "Submit Writing Delivery",
+          description: "Deliver completed documentation/writing artifacts.",
+          loadMode: "essential",
+          parameters: {
+            type: "object",
+            properties: {
+              summary: { type: "string" },
+              commits: { type: "array", items: { type: "string" } },
+              changedFiles: { type: "array", items: { type: "string" } },
+              checksRun: { type: "array", items: { type: "string" } },
+              artifactUris: { type: "array", items: { type: "string" } },
+              openRisks: { type: "array", items: { type: "string" } },
+            },
+            required: ["summary", "changedFiles", "checksRun"],
+          },
+        },
+      ];
+
+    case "media":
+      return [
+        {
+          name: "submit_media",
+          label: "Submit Media Delivery",
+          description:
+            "Submit generated media artifacts (slides, subtitles, MP4 video) plus frame-hold verification or fallback reason.",
+          loadMode: "essential",
+          parameters: {
+            type: "object",
+            properties: {
+              summary: { type: "string" },
+              artifactUris: { type: "array", items: { type: "string" } },
+              primaryVideoUri: { type: "string" },
+              slideCount: { type: "number" },
+              verifiedHold: { type: "boolean" },
+              fallbackReason: { type: "string" },
+            },
+            required: ["summary", "artifactUris"],
           },
         },
       ];

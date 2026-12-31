@@ -19,6 +19,9 @@ CREATE TABLE IF NOT EXISTS runs (
   intent TEXT NOT NULL,
   status TEXT NOT NULL,
   chat_room_id TEXT,
+  playbook_id TEXT,
+  autonomy_policy_json TEXT,
+  fix_rounds INTEGER NOT NULL DEFAULT 0,
   active_plan_id TEXT,
   active_plan_hash TEXT,
   worktree_id TEXT,
@@ -145,6 +148,7 @@ END;
 CREATE TABLE IF NOT EXISTS case_law (
   id TEXT PRIMARY KEY,
   workspace_id TEXT NOT NULL,
+  playbook_id TEXT,
   pattern_title TEXT NOT NULL,
   symptom TEXT NOT NULL,
   rule_md TEXT NOT NULL,
@@ -180,6 +184,7 @@ CREATE TABLE IF NOT EXISTS room_messages (
   message_type TEXT NOT NULL DEFAULT 'chat',
   mentions_json TEXT NOT NULL,
   body TEXT NOT NULL,
+  reply_to TEXT,
   structured_payload_json TEXT,
   hop_count INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
@@ -197,6 +202,7 @@ CREATE TABLE IF NOT EXISTS automations (
   target_room_mode TEXT NOT NULL CHECK (target_room_mode IN ('existing', 'fresh')),
   target_room_id TEXT,
   bound_role TEXT NOT NULL CHECK (bound_role IN ('chat', 'director')),
+  playbook_id TEXT,
   max_hops INTEGER NOT NULL DEFAULT 6,
   updated_at INTEGER NOT NULL
 );
@@ -214,4 +220,32 @@ CREATE TABLE IF NOT EXISTS trigger_runs (
   status TEXT NOT NULL DEFAULT 'fired',
   fired_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS pending_decisions (
+  id TEXT PRIMARY KEY,
+  workspace_slug TEXT NOT NULL,
+  run_id TEXT,
+  room_id TEXT,
+  playbook_id TEXT,
+  kind TEXT NOT NULL CHECK (kind IN (
+    'plan_confirm', 'merge_to_main', 'git_push', 'deploy',
+    'delete_data', 'external_action', 'retry_exhausted', 'product_choice'
+  )),
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  pick TEXT,
+  evidence_json TEXT NOT NULL DEFAULT '[]',
+  risk TEXT,
+  options_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved', 'dismissed')),
+  chosen_option TEXT,
+  resolution_note TEXT,
+  created_at TEXT NOT NULL,
+  resolved_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_decisions_status
+  ON pending_decisions(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_pending_decisions_workspace
+  ON pending_decisions(workspace_slug, status);
 `;

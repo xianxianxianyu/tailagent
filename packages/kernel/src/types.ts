@@ -15,6 +15,7 @@ export interface WorkdirLayout {
   harnessesDir: string;
   securityOverlayPath: string;
   automationsDir: string;
+  playbooksDir: string;
   caselawDir: string;
   workspaceDbPath: string;
   procDir: string;
@@ -218,12 +219,84 @@ export interface ArchiveEntryRecord {
 export interface CaseLawRecord {
   id: string;
   workdirId: string;
+  playbookId: string | null;
   patternTitle: string;
   symptom: string;
   ruleMd: string;
   hits: number;
   ttsrExported: boolean;
   updatedAt: number;
+}
+
+export interface AutonomyPolicy {
+  autoApprove: string[];
+  mustPause: string[];
+  maxFixRounds: number;
+}
+
+export type PlaybookScope = "home" | "workspace";
+
+export interface PlaybookDefinition {
+  id: string;
+  title: string;
+  description: string;
+  scope: PlaybookScope;
+  workspaceSlug: string;
+  filePath: string;
+  triggers: string[];
+  uses: string[];
+  participants: string[];
+  artifactContract: string;
+  autonomyPolicy: AutonomyPolicy;
+  bodyMd: string;
+}
+
+export interface LoadedPlaybook {
+  playbook: PlaybookDefinition;
+  composedStepsMd: string;
+  effectiveAutonomyPolicy: AutonomyPolicy;
+  resolvedUses: string[];
+  matchedCaseLaw: CaseLawRecord[];
+}
+
+export type DecisionKind =
+  | "plan_confirm"
+  | "merge_to_main"
+  | "git_push"
+  | "deploy"
+  | "delete_data"
+  | "external_action"
+  | "retry_exhausted"
+  | "product_choice";
+
+export type DecisionStatus = "open" | "resolved" | "dismissed";
+
+export interface PendingDecisionRecord {
+  id: string;
+  workspaceSlug: string;
+  runId: string | null;
+  roomId: string | null;
+  playbookId: string | null;
+  kind: DecisionKind;
+  title: string;
+  summary: string;
+  pick: string | null;
+  evidence: string[];
+  risk: string | null;
+  options: string[];
+  status: DecisionStatus;
+  chosenOption: string | null;
+  resolutionNote: string | null;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+export interface ParkedDecisionResult {
+  ok: true;
+  parked: true;
+  status: "parked_for_human";
+  decisionId: string;
+  decision: PendingDecisionRecord;
 }
 
 export type RunStatus =
@@ -245,6 +318,9 @@ export interface RunRecord {
   intent: string;
   status: RunStatus;
   chatRoomId: string | null;
+  playbookId?: string | null;
+  autonomyPolicy?: AutonomyPolicy | null;
+  fixRounds?: number;
   activePlanId: string | null;
   activePlanHash: string | null;
   worktreeId: string | null;
@@ -275,7 +351,8 @@ export type RoomMessageType =
   | "request"
   | "question"
   | "artifact_ref"
-  | "verdict";
+  | "verdict"
+  | "decision";
 
 export interface RoomParticipant {
   kind: "human" | "session";
@@ -305,6 +382,7 @@ export interface RoomEnvelope {
   messageType: RoomMessageType;
   mentions: string[];
   body: string;
+  replyTo?: string | null;
   structuredPayload?: Record<string, unknown>;
   hopCount: number;
   createdAt: number;
@@ -330,6 +408,7 @@ export interface TriggerSpec {
   targetRoomMode: "existing" | "fresh";
   targetRoomId?: string;
   boundRole: "chat" | "director";
+  playbookId?: string;
   maxHops: number;
 }
 
@@ -338,6 +417,8 @@ export interface TriggerEvent {
   triggerName: string;
   triggerKind: TriggerKind;
   workdirId: string;
+  workspaceSlug?: string;
+  playbookId?: string;
   correlationId: string;
   hopCount: number;
   firedAt: number;
@@ -438,6 +519,63 @@ export interface DeliveryReport {
   openRisks: string[];
 }
 
+export interface MediaDeliveryReport {
+  summary: string;
+  artifactUris: string[];
+  primaryVideoUri?: string;
+  slideCount?: number;
+  verifiedHold?: boolean;
+  fallbackReason?: string;
+}
+
+export interface ActivityDigestRun {
+  runId: string;
+  workspaceSlug: string;
+  title: string;
+  status: RunStatus;
+  playbookId: string | null;
+  commits: string[];
+  changedFiles: string[];
+  reviewVerdict: string | null;
+  blockingIssuesFixed: number;
+  verifyVerdict: string | null;
+  artifacts: Array<{
+    id: string;
+    path: string;
+    uri: string;
+    kind: ArtifactKind;
+  }>;
+  updatedAt: string;
+}
+
+export interface ActivityDigest {
+  windowStart: string;
+  windowEnd: string;
+  scope: "fleet" | "workspace";
+  workspaces: string[];
+  runs: ActivityDigestRun[];
+  pendingDecisions: Array<{
+    id: string;
+    workspaceSlug: string;
+    runId: string | null;
+    kind: DecisionKind;
+    title: string;
+    summary: string;
+    pick: string | null;
+    evidence: string[];
+    risk: string | null;
+    options: string[];
+    createdAt: string;
+  }>;
+  totals: {
+    completedRuns: number;
+    failedRuns: number;
+    activeRuns: number;
+    openDecisions: number;
+    artifactsCount: number;
+  };
+}
+
 export interface PanelSessionEntry {
   sessionId: string;
   role: AgentRole;
@@ -489,5 +627,7 @@ export type KernelEvent =
   | { type: "plan_confirmed"; plan: PlanRecord; workspaceSlug: string; decision: "approve" | "revise" | "reject"; timestamp: number }
   | { type: "run_updated"; run: RunRecord; workspaceSlug: string; timestamp: number }
   | { type: "trigger_fired"; trigger: TriggerSpec; event: TriggerEvent; roomId: string; messageId: string; timestamp: number }
+  | { type: "decision.created"; decision: PendingDecisionRecord; timestamp: number }
+  | { type: "decision.resolved"; decision: PendingDecisionRecord; timestamp: number }
   | { type: "workspace_mounted"; workspace: Workdir; timestamp: number }
   | { type: "workspace_unmounted"; slug: string; timestamp: number };

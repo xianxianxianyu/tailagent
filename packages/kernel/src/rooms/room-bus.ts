@@ -18,6 +18,7 @@ export interface PostRoomMessageInput {
   messageType?: RoomMessageType;
   mentions?: string[];
   body: string;
+  replyTo?: string | null;
   structuredPayload?: Record<string, unknown>;
   hopCount?: number;
   /** If true, wait for all woken agents to complete before resolving. Default false (background dispatch). */
@@ -120,10 +121,78 @@ export class RoomBus {
     return this.workspaceManager.findRoomOwner(roomId);
   }
 
-  getMessages(roomId: string, options?: { limit?: number; afterSeq?: number }): RoomEnvelope[] {
+  getMessages(
+    roomId: string,
+    options?: { limit?: number; afterSeq?: number; kind?: RoomMessageType },
+  ): RoomEnvelope[] {
     const found = this.workspaceManager.findRoomOwner(roomId);
     if (!found) throw new Error(`Room not found: ${roomId}`);
     return found.workspace.db.listRoomMessages(roomId, options);
+  }
+
+  readMessagesPage(
+    roomId: string,
+    options?: { sinceSeq?: number; limit?: number; kind?: RoomMessageType },
+  ): { messages: RoomEnvelope[]; nextSeq: number; hasMore: boolean } {
+    const found = this.workspaceManager.findRoomOwner(roomId);
+    if (!found) throw new Error(`Room not found: ${roomId}`);
+    return found.workspace.db.readRoomMessagesPage(roomId, options);
+  }
+
+  /**
+   * Deterministically finds an existing active `brain_to_brain` Room matching
+   * `(callerSessionId, targetSessionId, runId?)` or creates one in Home DB.
+   */
+  findOrCreateBrainRoom(input: {
+    caller: RoomParticipant;
+    target: RoomParticipant;
+    runId?: string;
+    name?: string;
+    maxHops?: number;
+  }): { room: Room; reused: boolean } {
+    const home = this.workspaceManager.getHome();
+    const pairKey = [input.caller.id, input.target.id].sort().join("|");
+    const runTag = input.runId ? ` [run:${input.runId}]` : "";
+
+    const activeBrainRooms = home.db
+      .listRooms("brain_to_brain")
+      .filter((r) => r.archivedAt === null);
+
+    for (const room of activeBrainRooms) {
+      const sessionIds = room.participants
+        .filter((p) => p.kind === "session")
+        .map((p) => p.id)
+        .sort();
+      if (sessionIds.length === 2 && sessionIds.join("|") === pairKey) {
+        if (input.runId) {
+          if (room.name.includes(`[run:${input.runId}]`)) {
+            return { room, reused: true };
+          }
+          continue;
+        }
+        if (!room.name.includes("[run:")) {
+          return { room, reused: true };
+        }
+      }
+    }
+
+    const callerLabel =
+      input.caller.workdirSlug && input.caller.role
+        ? `${input.caller.workdirSlug}.${input.caller.role}`
+        : input.caller.id;
+    const targetLabel =
+      input.target.workdirSlug && input.target.role
+        ? `${input.target.workdirSlug}.${input.target.role}`
+        : input.target.id;
+
+    const room = this.createRoom({
+      name: `${input.name ?? `Brain: ${callerLabel} <-> ${targetLabel}`}${runTag}`,
+      kind: "brain_to_brain",
+      ownerWorkspaceSlug: "home",
+      participants: [input.caller, input.target],
+      maxHops: input.maxHops ?? 6,
+    });
+    return { room, reused: false };
   }
 
   archiveRoom(
@@ -169,6 +238,7 @@ export class RoomBus {
       messageType: input.messageType ?? "chat",
       mentions,
       body: input.body,
+      replyTo: input.replyTo ?? null,
       structuredPayload: input.structuredPayload,
       hopCount,
     });
@@ -256,7 +326,7 @@ export class RoomBus {
     for (const target of targets) {
       const promptText = this.formatDeltaTurnPrompt(room, envelope, target);
       try {
-        // B10: Propagate next hop count so any host-tool room_post during this turn preserves hopCount.
+        // Propagate next hop count so any host-tool `message` call during this turn preserves hopCount.
         const res = await this.processPool.prompt(target.id, promptText, {
           hopCount: envelope.hopCount + 1,
         });

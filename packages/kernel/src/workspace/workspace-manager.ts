@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { WorkspaceDb } from "../db/workspace-db.ts";
 import type { KernelEventBus } from "../events/event-bus.ts";
 import type {
+  PendingDecisionRecord,
   Room,
   SessionRecord,
   Workdir,
@@ -60,6 +61,7 @@ export function buildWorkdirLayout(rootPath: string): WorkdirLayout {
     harnessesDir: path.join(configDir, "harnesses"),
     securityOverlayPath: path.join(configDir, "harnesses", "omp-security-overlay.yml"),
     automationsDir: path.join(configDir, "automations"),
+    playbooksDir: path.join(tailagentDir, "playbooks"),
     caselawDir: path.join(configDir, "caselaw"),
     workspaceDbPath: path.join(stateDir, "workspace.db"),
     procDir,
@@ -255,6 +257,7 @@ export async function ensureWorkspaceDirectories(layout: WorkdirLayout): Promise
     mkdir(layout.configDir, { recursive: true }),
     mkdir(layout.harnessesDir, { recursive: true }),
     mkdir(layout.automationsDir, { recursive: true }),
+    mkdir(layout.playbooksDir, { recursive: true }),
     mkdir(layout.caselawDir, { recursive: true }),
     mkdir(layout.stateDir, { recursive: true }),
     mkdir(layout.procSessionsDir, { recursive: true }),
@@ -456,6 +459,17 @@ export class WorkspaceManager {
     for (const ws of this.listWorkspaces()) {
       const room = ws.db.getRoom(roomId);
       if (room) return { workspace: ws, room };
+    }
+    return null;
+  }
+
+  findDecisionOwner(decisionId: string): {
+    workspace: MountedWorkspace;
+    decision: PendingDecisionRecord;
+  } | null {
+    for (const ws of this.listWorkspaces()) {
+      const decision = ws.db.getDecision(decisionId);
+      if (decision) return { workspace: ws, decision };
     }
     return null;
   }
