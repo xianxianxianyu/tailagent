@@ -25,11 +25,31 @@ export interface PostRoomMessageInput {
   awaitWakeups?: boolean;
 }
 
+export interface SlashCommandDispatchResult {
+  status: "fired" | "blocked_max_hops" | "deduped";
+  triggerId: string;
+  playbookId?: string;
+  roomId: string | null;
+  messageId: string | null;
+  wokenSessionIds: string[];
+  wakeupPromise: Promise<RoomEnvelope[]>;
+}
+
+export type SlashCommandHandler = (input: {
+  roomId: string;
+  messageId: string;
+  body: string;
+  senderId: string;
+  hopCount: number;
+  awaitWakeups?: boolean;
+}) => Promise<SlashCommandDispatchResult | null>;
+
 export interface PostRoomMessageResult {
   envelope: RoomEnvelope;
   wokenSessionIds: string[];
   blockedByMaxHops: boolean;
   wakeupPromise: Promise<RoomEnvelope[]>;
+  slashTrigger?: SlashCommandDispatchResult;
 }
 
 /**
@@ -55,6 +75,7 @@ export class RoomBus {
   private readonly workspaceManager: WorkspaceManager;
   private readonly processPool: OmpRpcProcessPool;
   private readonly eventBus: KernelEventBus;
+  private slashCommandHandler: SlashCommandHandler | null = null;
 
   constructor(deps: {
     workspaceManager: WorkspaceManager;
@@ -64,6 +85,10 @@ export class RoomBus {
     this.workspaceManager = deps.workspaceManager;
     this.processPool = deps.processPool;
     this.eventBus = deps.eventBus;
+  }
+
+  setSlashCommandHandler(handler: SlashCommandHandler | null): void {
+    this.slashCommandHandler = handler;
   }
 
   createRoom(input: {
@@ -259,6 +284,36 @@ export class RoomBus {
         blockedByMaxHops: true,
         wakeupPromise: Promise.resolve([]),
       };
+    }
+
+    // Plane 3 deterministic slash command routing in Home Direct Room (zero AI logic).
+    if (
+      this.slashCommandHandler &&
+      envelope.senderKind === "human" &&
+      workspace.workdir.kind === "home" &&
+      room.kind === "human" &&
+      envelope.body.trim().startsWith("/")
+    ) {
+      const slashRes = await this.slashCommandHandler({
+        roomId: room.id,
+        messageId: envelope.id,
+        body: envelope.body,
+        senderId: envelope.senderId,
+        hopCount,
+        awaitWakeups: input.awaitWakeups,
+      });
+      if (slashRes) {
+        if (!input.awaitWakeups) {
+          slashRes.wakeupPromise.catch(() => {});
+        }
+        return {
+          envelope,
+          wokenSessionIds: slashRes.wokenSessionIds,
+          blockedByMaxHops: slashRes.status === "blocked_max_hops",
+          wakeupPromise: slashRes.wakeupPromise,
+          slashTrigger: slashRes,
+        };
+      }
     }
 
     const targets = this.resolveWakeupTargets(room, envelope);

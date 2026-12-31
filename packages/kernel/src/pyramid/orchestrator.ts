@@ -1,7 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { ActivityLedger } from "../activity/activity-ledger.ts";
+import {
+  renderKetchupVideo,
+  type KetchupSlideInput,
+} from "../media/ketchup-renderer.ts";
 import { roleToLayer } from "../db/workspace-db.ts";
 import type { KernelEventBus } from "../events/event-bus.ts";
 import {
@@ -1173,10 +1177,10 @@ export class PyramidOrchestrator {
     return record;
   }
 
-  private resolveParticipantSpec(
+  private async resolveParticipantSpec(
     raw: string,
     options?: { allowBrain?: boolean },
-  ): { participant: RoomParticipant | null; error?: string } {
+  ): Promise<{ participant: RoomParticipant | null; error?: string }> {
     const trimmed = raw.trim();
     if (!trimmed) return { participant: null };
     if (trimmed === "human") {
@@ -1202,7 +1206,7 @@ export class PyramidOrchestrator {
           error: `INV-7 violation: chat/human rooms cannot invite brain participant "${trimmed}"`,
         };
       }
-      const resolved = this.resolveOrCreateBrainTarget(trimmed.slice("brain:".length));
+      const resolved = await this.resolveOrCreateBrainTarget(trimmed.slice("brain:".length));
       if (!resolved.ok) {
         return { participant: null, error: resolved.error };
       }
@@ -1248,11 +1252,12 @@ export class PyramidOrchestrator {
    * Explicitly rejects `"coder"`, `"reviewer"`, `"verifier"`, `"planner"`, `"writer"`, and non-Home specialists
    * to preserve INV-3 (worktree lock), INV-5 (blind fresh sessions), and INV-7 (workspace isolation).
    */
-  private resolveOrCreateBrainTarget(
+  private async resolveOrCreateBrainTarget(
     spec: string,
-  ):
+  ): Promise<
     | { ok: true; workspace: MountedWorkspace; session: SessionRecord }
-    | { ok: false; error: string } {
+    | { ok: false; error: string }
+  > {
     const dot = spec.indexOf(".");
     if (dot <= 0 || dot === spec.length - 1) {
       return {
@@ -1292,6 +1297,7 @@ export class PyramidOrchestrator {
       .listSessions({ workdirId: ws.workdir.id, role })
       .find((s) => s.semanticState !== "archived" && s.semanticState !== "abandoned");
     if (existing) {
+      await mkdir(existing.workdirPath, { recursive: true });
       return { ok: true, workspace: ws, session: existing };
     }
 
@@ -1299,6 +1305,7 @@ export class PyramidOrchestrator {
     const sessionId = `sess_${role}_${ws.workdir.slug}`;
     const already = ws.db.getSession(sessionId);
     if (already) {
+      await mkdir(already.workdirPath, { recursive: true });
       return { ok: true, workspace: ws, session: already };
     }
 
@@ -1306,6 +1313,7 @@ export class PyramidOrchestrator {
       role === "researcher"
         ? path.join(ws.workdir.layout.runsDir, "shared-research-sandbox")
         : path.join(ws.workdir.layout.runsDir, "shared-media-artifacts");
+    await mkdir(confinedWorkdirPath, { recursive: true });
 
     const created: SessionRecord = {
       id: sessionId,
@@ -1455,7 +1463,7 @@ export class PyramidOrchestrator {
       // B2: chat sessions and human/multi_workspace rooms cannot invite brain:* or non-chat sessions.
       const allowBrainParticipants = session.role !== "chat" && roomKind !== "human";
       for (const spec of rawParticipants) {
-        const resolved = this.resolveParticipantSpec(spec, {
+        const resolved = await this.resolveParticipantSpec(spec, {
           allowBrain: allowBrainParticipants,
         });
         if (resolved.error) {
@@ -1544,7 +1552,7 @@ export class PyramidOrchestrator {
           };
         }
         const spec = to.slice("brain:".length).trim();
-        const target = this.resolveOrCreateBrainTarget(spec);
+        const target = await this.resolveOrCreateBrainTarget(spec);
         if (!target.ok) {
           return { text: target.error, isError: true };
         }
@@ -2151,6 +2159,73 @@ export class PyramidOrchestrator {
       return { text: JSON.stringify({ status: "accepted", artifactUri: art.uri }) };
     }
 
+    if (toolName === "render_ketchup_video") {
+      if (session.role !== "media") {
+        return {
+          text: `render_ketchup_video is restricted to media role (caller role="${session.role}")`,
+          isError: true,
+        };
+      }
+      const targetRunId = session.runId ?? "shared-media-artifacts";
+      const runDir = path.join(workspace.workdir.layout.runsDir, targetRunId);
+      const allowedImageRoots =
+        workspace.workdir.kind === "home"
+          ? this.workspaceManager.listWorkspaces().map((w) => w.workdir.layout.runsDir)
+          : [workspace.workdir.layout.runsDir];
+
+      const title = typeof args.title === "string" ? args.title : "";
+      const slides = Array.isArray(args.slides) ? (args.slides as KetchupSlideInput[]) : [];
+      const outputFilename =
+        typeof args.outputFilename === "string" && args.outputFilename.trim()
+          ? args.outputFilename.trim()
+          : undefined;
+
+      const rendered = await renderKetchupVideo({
+        runDir,
+        runId: targetRunId,
+        allowedImageRoots,
+        title,
+        slides,
+        outputFilename,
+      });
+
+      const manifestBytes = await readFile(rendered.manifestPath);
+      const manifestArt = await this.recordArtifact(workspace, {
+        runId: targetRunId,
+        sessionId: session.id,
+        kind: "media_manifest",
+        uri: rendered.manifestUri,
+        filePath: rendered.manifestPath,
+        content: manifestBytes,
+        summary: `Ketchup manifest for "${title}" (${rendered.slides.length} slides, verified=${rendered.verified})`,
+      });
+
+      let videoArtId: string | null = null;
+      if (rendered.ok) {
+        const videoBytes = await readFile(rendered.videoPath);
+        const videoArt = await this.recordArtifact(workspace, {
+          runId: targetRunId,
+          sessionId: session.id,
+          kind: "media_video",
+          uri: rendered.videoUri,
+          filePath: rendered.videoPath,
+          content: videoBytes,
+          summary: `${title} (${rendered.durationSec}s, ${rendered.width}x${rendered.height} ${rendered.codec})`,
+        });
+        videoArtId = videoArt.id;
+      }
+
+      return {
+        text: JSON.stringify({
+          ...rendered,
+          workspaceSlug: workspace.workdir.slug,
+          runId: targetRunId,
+          manifestArtifactId: manifestArt.id,
+          videoArtifactId: videoArtId,
+        }),
+      };
+    }
+
     if (toolName === "submit_media") {
       if (!session.runId) return { text: "submit_media requires an active runId", isError: true };
       const media = validateMediaPayload(args);
@@ -2197,20 +2272,24 @@ export class PyramidOrchestrator {
       runId: string;
       sessionId: string;
       kind: ArtifactKind;
+      uri?: string;
       filePath: string;
-      content: string;
+      content: string | Buffer;
       summary: string;
     },
   ): Promise<ArtifactRecord> {
     const id = `art_${randomUUID().slice(0, 10)}`;
+    const digestSha256 = Buffer.isBuffer(input.content)
+      ? createHash("sha256").update(input.content).digest("hex")
+      : sha256Hex(input.content);
     const art: ArtifactRecord = {
       id,
       runId: input.runId,
       sessionId: input.sessionId,
       kind: input.kind,
-      uri: `tailagent://artifact/${id}`,
+      uri: input.uri ?? `tailagent://artifact/${id}`,
       filePath: input.filePath,
-      digestSha256: sha256Hex(input.content),
+      digestSha256,
       summary: input.summary,
       createdAt: Date.now(),
     };

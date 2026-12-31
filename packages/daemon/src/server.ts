@@ -1,3 +1,4 @@
+import { createReadStream } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -43,14 +44,65 @@ const MIME_TYPES: Record<string, string> = {
   ".css": "text/css; charset=utf-8",
   ".json": "application/json; charset=utf-8",
   ".svg": "image/svg+xml",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
   ".webp": "image/webp",
   ".ico": "image/x-icon",
   ".woff2": "font/woff2",
+  ".md": "text/plain; charset=utf-8",
   ".txt": "text/plain; charset=utf-8",
 };
+
+const ARTIFACT_MIME_TYPES: Record<string, string> = {
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".json": "application/json",
+  ".md": "text/plain; charset=utf-8",
+  ".txt": "text/plain; charset=utf-8",
+};
+
+function parseByteRange(
+  rangeHeader: string,
+  totalSize: number,
+): { start: number; end: number } | "invalid" {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+  if (!match) return "invalid";
+  const rawStart = match[1] ?? "";
+  const rawEnd = match[2] ?? "";
+  if (rawStart === "" && rawEnd === "") return "invalid";
+  if (totalSize <= 0) return "invalid";
+
+  let start: number;
+  let end: number;
+  if (rawStart === "") {
+    // Suffix byte range: bytes=-N
+    const suffixLen = Number(rawEnd);
+    if (!Number.isInteger(suffixLen) || suffixLen <= 0) return "invalid";
+    start = Math.max(0, totalSize - suffixLen);
+    end = totalSize - 1;
+  } else {
+    start = Number(rawStart);
+    end = rawEnd === "" ? totalSize - 1 : Number(rawEnd);
+    if (
+      !Number.isInteger(start) ||
+      !Number.isInteger(end) ||
+      start < 0 ||
+      start >= totalSize ||
+      end < start
+    ) {
+      return "invalid";
+    }
+    end = Math.min(end, totalSize - 1);
+  }
+  return { start, end };
+}
 
 function safeDecodeParam(raw: string): string {
   try {
@@ -179,8 +231,9 @@ export class TailagentDaemon {
     const origin = req.headers.origin;
     if (this.isAllowedOrigin(origin)) {
       headers["access-control-allow-origin"] = origin;
-      headers["access-control-allow-methods"] = "GET, POST, PUT, DELETE, OPTIONS";
-      headers["access-control-allow-headers"] = "content-type";
+      headers["access-control-allow-methods"] = "GET, HEAD, POST, PUT, DELETE, OPTIONS";
+      headers["access-control-allow-headers"] = "content-type, range";
+      headers["access-control-expose-headers"] = "content-range, accept-ranges, content-length";
     }
     return headers;
   }
@@ -330,6 +383,16 @@ export class TailagentDaemon {
       }
       res.writeHead(204, this.getCorsHeaders(req));
       res.end();
+      return;
+    }
+
+    const rawPathname = (req.url ?? "/").split("?")[0] ?? "/";
+    if (
+      rawPathname.startsWith("/api/runs/") &&
+      rawPathname.includes("/artifacts/") &&
+      /(?:^|\/)(?:\.\.|%2e%2e|%2e\.|\.%2e)(?:\/|$)/i.test(rawPathname)
+    ) {
+      this.sendJson(req, res, 403, { error: "Forbidden artifact path" });
       return;
     }
 
@@ -508,6 +571,17 @@ export class TailagentDaemon {
           message: resPost.envelope,
           wokenSessionIds: resPost.wokenSessionIds,
           blockedByMaxHops: resPost.blockedByMaxHops,
+          ...(resPost.slashTrigger
+            ? {
+                slashTrigger: {
+                  status: resPost.slashTrigger.status,
+                  triggerId: resPost.slashTrigger.triggerId,
+                  playbookId: resPost.slashTrigger.playbookId,
+                  roomId: resPost.slashTrigger.roomId,
+                  messageId: resPost.slashTrigger.messageId,
+                },
+              }
+            : {}),
         });
         return;
       }
@@ -692,6 +766,64 @@ export class TailagentDaemon {
       return;
     }
 
+    // --- Run Artifact Streaming (GET / HEAD with HTTP Range 206 support) ---
+    const runArtifactMatch = /^\/api\/runs\/([^/]+)\/([^/]+)\/artifacts\/(.+)$/.exec(pathname);
+    if ((method === "GET" || method === "HEAD") && runArtifactMatch?.[1] && runArtifactMatch[2] && runArtifactMatch[3]) {
+      const rawWsSlug = safeDecodeParam(runArtifactMatch[1]);
+      const runId = safeDecodeParam(runArtifactMatch[2]);
+      const rawRelSegments = runArtifactMatch[3].split("/").map((seg) => safeDecodeParam(seg));
+
+      if (
+        !runId ||
+        runId === "." ||
+        runId === ".." ||
+        runId.includes("/") ||
+        runId.includes("\\") ||
+        runId.includes("\0")
+      ) {
+        this.sendJson(req, res, 403, { error: "Forbidden runId" });
+        return;
+      }
+      if (
+        rawRelSegments.length === 0 ||
+        rawRelSegments.some(
+          (seg) =>
+            seg === "" ||
+            seg === "." ||
+            seg === ".." ||
+            seg.includes("/") ||
+            seg.includes("\\") ||
+            seg.includes("\0"),
+        )
+      ) {
+        this.sendJson(req, res, 403, { error: "Forbidden artifact path" });
+        return;
+      }
+
+      const ws =
+        rawWsSlug === "_auto"
+          ? this.kernel.workspaceManager.findRunOwner(runId) ??
+            this.kernel.workspaceManager.getHome()
+          : this.kernel.workspaceManager.getWorkspaceBySlug(rawWsSlug);
+      if (!ws) {
+        this.sendJson(req, res, 404, { error: `Workspace not found: ${rawWsSlug}` });
+        return;
+      }
+
+      const artifactsBaseDir = path.join(ws.workdir.layout.runsDir, runId, "artifacts");
+      const candidatePath = path.resolve(artifactsBaseDir, ...rawRelSegments);
+      if (
+        candidatePath !== artifactsBaseDir &&
+        !candidatePath.startsWith(artifactsBaseDir + path.sep)
+      ) {
+        this.sendJson(req, res, 403, { error: "Forbidden artifact path" });
+        return;
+      }
+
+      await this.streamRunArtifact(artifactsBaseDir, candidatePath, method, req, res);
+      return;
+    }
+
     // --- Artifacts ---
     const artMatch = /^\/api\/artifacts\/([^/]+)$/.exec(pathname);
     if (method === "GET" && artMatch?.[1]) {
@@ -726,7 +858,9 @@ export class TailagentDaemon {
     // --- Playbooks (Statutory Law + Case Law injection) ---
     if (method === "GET" && pathname === "/api/playbooks") {
       const workspaceSlug = params.get("workspace") ?? undefined;
-      const playbooks = await this.kernel.listPlaybooks(workspaceSlug);
+      const playbooks = workspaceSlug
+        ? await this.kernel.listPlaybooks(workspaceSlug)
+        : await this.kernel.listAllPlaybooks();
       this.sendJson(req, res, 200, { playbooks });
       return;
     }
@@ -912,6 +1046,103 @@ export class TailagentDaemon {
     }
 
     this.sendJson(req, res, 404, { error: `Unknown API route: ${method} ${pathname}` });
+  }
+
+  private async streamRunArtifact(
+    artifactsBaseDir: string,
+    candidatePath: string,
+    method: string,
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> {
+    let safePath: string;
+    try {
+      safePath = await assertPathContainedInDir(
+        artifactsBaseDir,
+        candidatePath,
+        "run artifact",
+      );
+    } catch (err) {
+      const status =
+        err && typeof err === "object" && "statusCode" in err && typeof err.statusCode === "number"
+          ? err.statusCode
+          : 404;
+      if (status === 403) {
+        this.sendJson(req, res, 403, { error: "Forbidden artifact path" });
+        return;
+      }
+      this.sendJson(req, res, 404, { error: "Artifact not found" });
+      return;
+    }
+
+    let fileStat;
+    try {
+      fileStat = await stat(safePath);
+      if (!fileStat.isFile()) {
+        this.sendJson(req, res, 404, { error: "Artifact not found" });
+        return;
+      }
+    } catch {
+      this.sendJson(req, res, 404, { error: "Artifact not found" });
+      return;
+    }
+
+    const totalSize = fileStat.size;
+    const ext = path.extname(safePath).toLowerCase();
+    const contentType = ARTIFACT_MIME_TYPES[ext] ?? "application/octet-stream";
+    const rangeHeader = req.headers.range;
+    const baseHeaders: Record<string, string> = {
+      "content-type": contentType,
+      "accept-ranges": "bytes",
+      "cache-control": "no-cache",
+      ...this.getCorsHeaders(req),
+    };
+
+    if (typeof rangeHeader === "string" && rangeHeader.trim().length > 0) {
+      const parsed = parseByteRange(rangeHeader, totalSize);
+      if (parsed === "invalid") {
+        res.writeHead(416, {
+          ...baseHeaders,
+          "content-range": `bytes */${totalSize}`,
+          "content-length": "0",
+        });
+        res.end();
+        return;
+      }
+      const { start, end } = parsed;
+      const chunkLen = end - start + 1;
+      res.writeHead(206, {
+        ...baseHeaders,
+        "content-range": `bytes ${start}-${end}/${totalSize}`,
+        "content-length": String(chunkLen),
+      });
+      if (method === "HEAD") {
+        res.end();
+        return;
+      }
+      const stream = createReadStream(safePath, { start, end });
+      stream.on("error", () => {
+        if (!res.writableEnded) res.destroy();
+      });
+      res.on("close", () => stream.destroy());
+      stream.pipe(res);
+      return;
+    }
+
+    res.writeHead(200, {
+      ...baseHeaders,
+      "content-length": String(totalSize),
+    });
+    if (method === "HEAD") {
+      res.end();
+      return;
+    }
+    const stream = createReadStream(safePath);
+    stream.on("error", () => {
+      if (!res.writableEnded) res.destroy();
+    });
+    res.on("close", () => stream.destroy());
+    stream.pipe(res);
   }
 
   private async serveStaticFrontend(

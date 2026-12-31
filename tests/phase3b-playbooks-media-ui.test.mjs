@@ -1,0 +1,695 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import http from "node:http";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { promisify } from "node:util";
+import { deflateSync } from "node:zlib";
+import { TailagentDaemon } from "../packages/daemon/src/index.ts";
+import {
+  countAddedWords,
+  getHostToolsForRole,
+  parseSlashCommand,
+  renderKetchupVideo,
+  resolveMediaBinaries,
+  TailAgentKernel,
+} from "../packages/kernel/src/index.ts";
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * Generates a valid uncompressed-palette RGBA PNG buffer with a crisp geometric pattern
+ * so slide screenshot embedding tests use a genuine real PNG image.
+ */
+function createSyntheticPng(width = 320, height = 180) {
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) {
+      c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    }
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const typeBuf = Buffer.from(type, "ascii");
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(data.length, 0);
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+    return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+  };
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const stride = 1 + width * 3;
+  const raw = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * stride;
+    raw[rowOff] = 0;
+    for (let x = 0; x < width; x++) {
+      const px = rowOff + 1 + x * 3;
+      const isHeader = y < 28;
+      const isCard = x >= 24 && x < width - 24 && y >= 48 && y < height - 24;
+      const isAccentBar = x >= 40 && x < 180 && y >= 72 && y < 86;
+      if (isHeader) {
+        raw[px] = 20;
+        raw[px + 1] = 20;
+        raw[px + 2] = 19;
+      } else if (isAccentBar) {
+        raw[px] = 22;
+        raw[px + 1] = 163;
+        raw[px + 2] = 74;
+      } else if (isCard) {
+        raw[px] = 255;
+        raw[px + 1] = 255;
+        raw[px + 2] = 255;
+      } else {
+        raw[px] = 244;
+        raw[px + 1] = 244;
+        raw[px + 2] = 239;
+      }
+    }
+  }
+
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  return Buffer.concat([
+    sig,
+    chunk("IHDR", ihdr),
+    chunk("IDAT", deflateSync(raw)),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+class FakeOmpClient {
+  constructor(session, spawnOpts, handler) {
+    this.session = session;
+    this.spawnOpts = spawnOpts;
+    this.handler = handler;
+    this.hostToolHandlers = new Map();
+    this.hostToolResults = [];
+    this.frameListeners = new Set();
+    this.exitListeners = new Set();
+    this.closed = false;
+  }
+
+  async negotiateProtocol() {
+    return { protocolVersion: 2 };
+  }
+  async setEventFilter() {}
+  async openSession() {}
+  async setHostTools() {}
+  async setHostUriSchemes() {}
+  onHostToolCall(name, fn) {
+    this.hostToolHandlers.set(name, fn);
+  }
+  sendHostToolResult(id, text, options = {}) {
+    this.hostToolResults.push({ id, text, ...options });
+  }
+  onHostUriRequest() {}
+  sendHostUriResult() {}
+  onExtensionUiRequest() {}
+  sendExtensionUiResponse() {}
+  onFrame(fn) {
+    this.frameListeners.add(fn);
+    return () => this.frameListeners.delete(fn);
+  }
+  onExit(fn) {
+    this.exitListeners.add(fn);
+    return () => this.exitListeners.delete(fn);
+  }
+  async getSessionStats() {
+    return { tokens: { input: 100, output: 50 }, cost: 0.001 };
+  }
+  async steer() {}
+  async abort() {}
+  async close() {
+    this.closed = true;
+  }
+  async invokeHostTool(toolName, args) {
+    const fn = this.hostToolHandlers.get(toolName);
+    assert.ok(fn, `Host tool "${toolName}" must be registered on ${this.session.role}`);
+    const id = `call_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
+    await fn({ type: "host_tool_call", id, toolName, arguments: args });
+    return this.hostToolResults.find((r) => r.id === id);
+  }
+  async promptAndWait(message) {
+    const text = await this.handler(this, message);
+    return { assistantText: text ?? "NO_REPLY", settled: true };
+  }
+}
+
+describe("Phase 3B: Built-in Playbooks, Slash Routing, Ketchup MP4 Renderer & Range Streaming", () => {
+  it("D1 + D2: ensures shared-research-sandbox/shared-media-artifacts dirs, seeds built-in Playbooks idempotently, and routes /overnight & /ketchup-video slash triggers", async () => {
+    const rootTmp = await mkdtemp(path.join(os.tmpdir(), "tailagent-p3b-d1d2-"));
+    const homeDir = path.join(rootTmp, "home");
+
+    const observedSpawnCwds = [];
+    const directorPrompts = [];
+    const chatPrompts = [];
+
+    const makeFactory = () => async (spawnOpts, session) => {
+      observedSpawnCwds.push({
+        role: session.role,
+        cwd: spawnOpts.cwd,
+        existedAtSpawn: existsSync(spawnOpts.cwd),
+      });
+      return new FakeOmpClient(session, spawnOpts, async (client, msg) => {
+        if (session.role === "director") {
+          directorPrompts.push(msg);
+          if (msg.includes("ROUTE_TO_MEDIA")) {
+            await client.invokeHostTool("message", {
+              to: "brain:home.media",
+              body: "Prepare media sandbox check",
+            });
+          }
+          return "NO_REPLY";
+        }
+        if (session.role === "chat") {
+          chatPrompts.push(msg);
+          return "Chat reply";
+        }
+        return "NO_REPLY";
+      });
+    };
+
+    const kernel1 = new TailAgentKernel({
+      homeDir,
+      clientFactory: makeFactory(),
+    });
+
+    try {
+      await kernel1.boot();
+      const home = kernel1.workspaceManager.getHome();
+
+      // D1: shared-research-sandbox and shared-media-artifacts exist immediately after boot.
+      const researchDir = path.join(home.workdir.layout.runsDir, "shared-research-sandbox");
+      const mediaDir = path.join(home.workdir.layout.runsDir, "shared-media-artifacts");
+      assert.ok((await stat(researchDir)).isDirectory());
+      assert.ok((await stat(mediaDir)).isDirectory());
+
+      // Delete shared-media-artifacts and verify orchestrator + processPool recreate cwd BEFORE spawning omp.
+      await rm(mediaDir, { recursive: true, force: true });
+      assert.equal(existsSync(mediaDir), false);
+      await kernel1.orchestrator.wakeDirector(home, "ROUTE_TO_MEDIA");
+      // Wait briefly for background wakeup of home.media if triggered.
+      await new Promise((r) => setTimeout(r, 150));
+      assert.ok(existsSync(mediaDir), "shared-media-artifacts must be recreated before spawn");
+      for (const rec of observedSpawnCwds) {
+        assert.equal(rec.existedAtSpawn, true, `cwd must exist before spawning ${rec.role}: ${rec.cwd}`);
+      }
+
+      // D2: Built-in Tier 1 Playbooks seeded automatically.
+      const playbooks = await kernel1.listPlaybooks("home");
+      const overnight = playbooks.find((p) => p.id === "overnight-autopilot");
+      const ketchup = playbooks.find((p) => p.id === "morning-ketchup-video");
+      assert.ok(overnight, "overnight-autopilot must be seeded");
+      assert.ok(ketchup, "morning-ketchup-video must be seeded");
+      assert.equal(overnight.scope, "home");
+      assert.ok(overnight.triggers.includes("/overnight"));
+      assert.ok(overnight.triggers.includes("cron:23:30"));
+      assert.ok(overnight.autonomyPolicy.autoApprove.includes("plan_confirm"));
+      assert.ok(overnight.autonomyPolicy.autoApprove.includes("capture_artifacts"));
+      assert.ok(overnight.autonomyPolicy.mustPause.includes("merge_to_main"));
+      assert.ok(overnight.autonomyPolicy.mustPause.includes("git_push"));
+      assert.equal(overnight.autonomyPolicy.maxFixRounds, 3);
+
+      assert.equal(ketchup.scope, "home");
+      assert.ok(ketchup.triggers.includes("/ketchup-video"));
+      assert.ok(ketchup.triggers.includes("/ketchup"));
+      assert.ok(ketchup.triggers.includes("cron:08:30"));
+      assert.ok(ketchup.autonomyPolicy.autoApprove.includes("render_media"));
+      assert.ok(ketchup.autonomyPolicy.mustPause.includes("external_action"));
+      assert.equal(ketchup.autonomyPolicy.maxFixRounds, 2);
+
+      // Slash parser verification
+      assert.deepEqual(parseSlashCommand("/ketchup-video --since=12h"), {
+        command: "/ketchup-video",
+        args: "--since=12h",
+        since: "12h",
+      });
+      assert.deepEqual(parseSlashCommand("/ketchup 24h"), {
+        command: "/ketchup",
+        args: "24h",
+        since: "24h",
+      });
+      assert.equal(parseSlashCommand("normal message"), null);
+
+      // Slash trigger routing in Home Direct Room: /overnight
+      const chatCountBefore = chatPrompts.length;
+      const postOvernight = await kernel1.roomBus.postMessage({
+        roomId: "room_direct_home",
+        senderKind: "human",
+        senderId: "human",
+        body: "/overnight harden auth tests",
+        awaitWakeups: true,
+      });
+      assert.ok(postOvernight.slashTrigger, "/overnight must fire slashTrigger");
+      assert.equal(postOvernight.slashTrigger.status, "fired");
+      assert.equal(postOvernight.slashTrigger.playbookId, "overnight-autopilot");
+      assert.ok(postOvernight.slashTrigger.roomId, "must create a fresh Home Automation Room");
+      assert.equal(chatPrompts.length, chatCountBefore, "slash command must NOT wake Home.chat");
+
+      const autoRoom = kernel1.roomBus.getRoom(postOvernight.slashTrigger.roomId);
+      assert.equal(autoRoom?.room.kind, "automation");
+      const autoMsgs = kernel1.roomBus.getMessages(postOvernight.slashTrigger.roomId);
+      assert.equal(autoMsgs.length, 1);
+      assert.equal(autoMsgs[0].messageType, "trigger_event");
+      assert.equal(autoMsgs[0].structuredPayload?.triggerEvent?.triggerKind, "slash");
+      assert.equal(autoMsgs[0].structuredPayload?.playbookId, "overnight-autopilot");
+      assert.equal(autoMsgs[0].structuredPayload?.triggerEvent?.payload?.command, "/overnight");
+      assert.equal(autoMsgs[0].structuredPayload?.triggerEvent?.payload?.args, "harden auth tests");
+      assert.equal(
+        autoMsgs[0].structuredPayload?.triggerEvent?.payload?.originatingRoomId,
+        "room_direct_home",
+      );
+      assert.ok(
+        directorPrompts.some((p) => p.includes("overnight-autopilot")),
+        "Home.director must be woken in fresh Automation Room",
+      );
+
+      // Slash trigger routing: /ketchup-video --since=12h
+      const postKetchup = await kernel1.roomBus.postMessage({
+        roomId: "room_direct_home",
+        senderKind: "human",
+        senderId: "human",
+        body: "/ketchup-video --since=12h",
+        awaitWakeups: true,
+      });
+      assert.equal(postKetchup.slashTrigger?.status, "fired");
+      assert.equal(postKetchup.slashTrigger?.playbookId, "morning-ketchup-video");
+      const ketchupMsgs = kernel1.roomBus.getMessages(postKetchup.slashTrigger.roomId);
+      assert.equal(ketchupMsgs[0].structuredPayload?.triggerEvent?.payload?.since, "12h");
+
+      // Idempotency: duplicate slash firing for same messageId returns deduped with zero new rooms.
+      const roomsBeforeDedupe = kernel1.roomBus.listRooms({ kind: "automation" }).length;
+      const dupRes = await kernel1.triggerEngine.fireSlashTrigger({
+        roomId: "room_direct_home",
+        messageId: postKetchup.envelope.id,
+        body: "/ketchup-video --since=12h",
+      });
+      assert.equal(dupRes?.status, "deduped");
+      assert.equal(
+        kernel1.roomBus.listRooms({ kind: "automation" }).length,
+        roomsBeforeDedupe,
+        "deduped slash trigger must not create an orphan automation room",
+      );
+
+      // Customize overnight-autopilot.md and verify reboot preserves user edit.
+      const customMarker = "CUSTOM_USER_RULE_DO_NOT_OVERWRITE";
+      const overnightPath = path.join(home.workdir.layout.playbooksDir, "overnight-autopilot.md");
+      const originalMd = await readFile(overnightPath, "utf8");
+      await writeFile(overnightPath, `${originalMd}\n<!-- ${customMarker} -->\n`, "utf8");
+      await kernel1.shutdown();
+
+      const kernel2 = new TailAgentKernel({
+        homeDir,
+        clientFactory: makeFactory(),
+      });
+      try {
+        await kernel2.boot();
+        const afterReboot = await readFile(overnightPath, "utf8");
+        assert.ok(
+          afterReboot.includes(customMarker),
+          "Idempotent seeding must NEVER overwrite user playbook edits",
+        );
+      } finally {
+        await kernel2.shutdown();
+      }
+    } finally {
+      await kernel1.shutdown().catch(() => {});
+      await rm(rootTmp, { recursive: true, force: true });
+    }
+  });
+
+  it("D3: real renderKetchupVideo (Chrome + ffmpeg + ffprobe) produces verified 1280x720 H.264 MP4, enforces 403 containment, and falls back deterministically", async () => {
+    const binaries = await resolveMediaBinaries();
+    assert.ok(binaries.chromePath, "System Chrome must be available");
+    assert.ok(binaries.ffmpegPath, "System ffmpeg must be available");
+    assert.ok(binaries.ffprobePath, "System ffprobe must be available");
+
+    const rootTmp = await mkdtemp(path.join(os.tmpdir(), "tailagent-p3b-media-"));
+    const wsRunsDir = path.join(rootTmp, "ws-runs");
+    const runDir = path.join(wsRunsDir, "run_ketchup_real");
+    const artifactsDir = path.join(runDir, "artifacts");
+    const outsideDir = path.join(rootTmp, "outside");
+    await mkdir(artifactsDir, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+
+    try {
+      // Create a real PNG screenshot inside allowed runs dir + an outside secret file + escaping symlink.
+      const shotPath = path.join(artifactsDir, "ui-proof.png");
+      await writeFile(shotPath, createSyntheticPng(480, 270));
+      const outsidePng = path.join(outsideDir, "secret.png");
+      await writeFile(outsidePng, createSyntheticPng(120, 80));
+      const escapingSymlink = path.join(artifactsDir, "escape-link.png");
+      await symlink(outsidePng, escapingSymlink);
+
+      // Verify CJK + Latin word counting
+      assert.equal(countAddedWords("已完成3项修复"), 7); // 6 CJK chars + 1 token "3"
+      assert.equal(countAddedWords("Merged two worktree commits"), 4);
+
+      // 1) Real Chrome + ffmpeg + ffprobe render of 3 slides (including real embedded PNG).
+      const slides = [
+        {
+          id: "slide-summary",
+          headline: "Overnight Fleet Summary",
+          visualKind: "summary",
+          callouts: [
+            "3 runs verified across 2 workspaces",
+            "2 blocking issues caught & fixed",
+            "1 merge decision ready for review",
+          ],
+          subtitle: "昨夜完成三项验证，两项阻塞问题已修复，一项合并决策待确认。",
+        },
+        {
+          id: "slide-shot",
+          headline: "Captured UI Artifact Proof",
+          visualKind: "screenshot",
+          imagePath: shotPath,
+          callouts: ["Verified 16:9 playback card", "Zero layout shift across viewports"],
+          subtitle: "Real local PNG screenshot embedded cleanly above the fixed subtitle strip.",
+        },
+        {
+          id: "slide-decision",
+          headline: "Waiting Decision: Merge auth-fix",
+          visualKind: "decision",
+          callouts: [
+            "Pick: Approve merge to main",
+            "Risk: Touches session token parser",
+          ],
+          subtitle: "Approve or defer the parked merge decision directly in Home Direct Chat.",
+        },
+      ];
+
+      const res = await renderKetchupVideo({
+        runDir,
+        runId: "run_ketchup_real",
+        allowedImageRoots: [wsRunsDir],
+        title: "Morning Ketchup Brief",
+        slides,
+        outputFilename: "ketchup.mp4",
+      });
+
+      assert.equal(res.ok, true, `Expected real MP4 render to succeed, got: ${JSON.stringify(res)}`);
+      assert.equal(res.fallback, false);
+      assert.equal(res.verified, true);
+      assert.equal(res.width, 1280);
+      assert.equal(res.height, 720);
+      assert.equal(res.codec, "h264");
+      assert.ok(
+        Math.abs(res.durationSec - res.expectedDurationSec) <= 0.5,
+        `duration ${res.durationSec}s must be within ±0.5s of ${res.expectedDurationSec}s`,
+      );
+      assert.equal(res.slidePreviewPaths.length, 3);
+      for (const s of res.slides) {
+        assert.ok(
+          s.holdSec >= s.addedWords / 3,
+          `slide ${s.id} holdSec (${s.holdSec}) must be >= addedWords/3 (${s.addedWords / 3})`,
+        );
+        assert.ok(s.holdSec >= 2.5);
+      }
+
+      // Independent ffprobe verification on generated MP4.
+      const { stdout: probeRaw } = await execFileAsync(binaries.ffprobePath, [
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        res.videoPath,
+      ]);
+      const probe = JSON.parse(probeRaw);
+      const vStream = probe.streams.find((s) => s.codec_type === "video");
+      assert.equal(vStream.codec_name, "h264");
+      assert.equal(Number(vStream.width), 1280);
+      assert.equal(Number(vStream.height), 720);
+
+      // Verify manifest file written cleanly.
+      const manifestJson = JSON.parse(await readFile(res.manifestPath, "utf8"));
+      assert.equal(manifestJson.verified, true);
+      assert.equal(manifestJson.slides.length, 3);
+      assert.equal(manifestJson.videoUri, "tailagent://run/run_ketchup_real/artifacts/ketchup.mp4");
+
+      // 2) Containment: reject outside path traversal and symlink escape with 403.
+      await assert.rejects(
+        () =>
+          renderKetchupVideo({
+            runDir,
+            allowedImageRoots: [wsRunsDir],
+            title: "Traversal Attempt",
+            slides: [
+              {
+                id: "s1",
+                headline: "Bad path",
+                visualKind: "screenshot",
+                imagePath: path.join(wsRunsDir, "..", "outside", "secret.png"),
+                subtitle: "Should be rejected.",
+              },
+            ],
+          }),
+        (err) => err.statusCode === 403 && err.code === "IMAGE_PATH_FORBIDDEN",
+      );
+
+      await assert.rejects(
+        () =>
+          renderKetchupVideo({
+            runDir,
+            allowedImageRoots: [wsRunsDir],
+            title: "Symlink Escape Attempt",
+            slides: [
+              {
+                id: "s1",
+                headline: "Symlink escape",
+                visualKind: "screenshot",
+                imagePath: escapingSymlink,
+                subtitle: "Should be rejected.",
+              },
+            ],
+          }),
+        (err) => err.statusCode === 403 && err.code === "IMAGE_PATH_FORBIDDEN",
+      );
+
+      // Reject unsafe outputFilename with 400.
+      await assert.rejects(
+        () =>
+          renderKetchupVideo({
+            runDir,
+            allowedImageRoots: [wsRunsDir],
+            title: "Bad Filename",
+            outputFilename: "../escape.mp4",
+            slides: [
+              {
+                id: "s1",
+                headline: "Test",
+                visualKind: "summary",
+                subtitle: "Subtitle",
+              },
+            ],
+          }),
+        (err) => err.statusCode === 400,
+      );
+
+      // 3) Deterministic fallback when ffmpeg binary is missing.
+      const fallbackRunDir = path.join(wsRunsDir, "run_ketchup_fallback");
+      const fallbackRes = await renderKetchupVideo({
+        runDir: fallbackRunDir,
+        runId: "run_ketchup_fallback",
+        allowedImageRoots: [wsRunsDir],
+        title: "Fallback Brief",
+        slides: [
+          {
+            id: "fb1",
+            headline: "Fallback Verification",
+            visualKind: "summary",
+            callouts: ["Slides still rendered as PNGs"],
+            subtitle: "Missing ffmpeg degrades cleanly without crashing.",
+          },
+        ],
+        binaries: {
+          ffmpegPath: "/nonexistent/bin/ffmpeg-missing",
+        },
+      });
+      assert.equal(fallbackRes.ok, false);
+      assert.equal(fallbackRes.fallback, true);
+      assert.equal(fallbackRes.verified, false);
+      assert.match(fallbackRes.fallbackReason, /ffmpeg binary unavailable/i);
+      assert.equal(fallbackRes.slidePreviewUris.length, 1);
+      assert.ok(existsSync(fallbackRes.slidePreviewPaths[0]));
+      assert.ok(existsSync(fallbackRes.manifestPath));
+    } finally {
+      await rm(rootTmp, { recursive: true, force: true });
+    }
+  });
+
+  it("D3 + D4: media host tool render_ketchup_video registers artifacts & daemon streams MP4 with 200, 206 Range, HEAD, and 403 symlink protection", async () => {
+    const rootTmp = await mkdtemp(path.join(os.tmpdir(), "tailagent-p3b-daemon-"));
+    const homeDir = path.join(rootTmp, "home");
+    const outsideFile = path.join(rootTmp, "outside-secret.txt");
+    await writeFile(outsideFile, "TOP_SECRET_DATA", "utf8");
+
+    // Verify media role has render_ketchup_video as essential host tool.
+    const mediaTools = getHostToolsForRole("media");
+    const renderTool = mediaTools.find((t) => t.name === "render_ketchup_video");
+    assert.ok(renderTool, "media role must expose render_ketchup_video");
+    assert.equal(renderTool.loadMode, "essential");
+
+    let renderedVideoUri = null;
+    let renderedVideoPath = null;
+
+    const daemon = new TailagentDaemon({
+      host: "127.0.0.1",
+      port: 0,
+      homeDir,
+      clientFactory: async (spawnOpts, session) =>
+        new FakeOmpClient(session, spawnOpts, async (client) => {
+          if (session.role === "media") {
+            const toolRes = await client.invokeHostTool("render_ketchup_video", {
+              title: "Host Tool Ketchup Video",
+              slides: [
+                {
+                  id: "ht1",
+                  headline: "Host Tool Render Pass",
+                  visualKind: "summary",
+                  callouts: ["Registered in run_artifacts", "Streamed with HTTP Range 206"],
+                  subtitle: "Rendered via Home.media render_ketchup_video host tool.",
+                },
+              ],
+            });
+            assert.equal(toolRes.isError ?? false, false);
+            const parsed = JSON.parse(toolRes.text);
+            assert.equal(parsed.ok, true);
+            assert.equal(parsed.verified, true);
+            renderedVideoUri = parsed.videoUri;
+            renderedVideoPath = parsed.videoPath;
+
+            const subRes = await client.invokeHostTool("submit_media", {
+              summary: "Rendered verified ketchup MP4",
+              artifactUris: [parsed.videoUri, parsed.manifestUri, ...parsed.slidePreviewUris],
+              primaryVideoUri: parsed.videoUri,
+              slideCount: parsed.slides.length,
+              verifiedHold: true,
+            });
+            assert.equal(subRes.isError ?? false, false);
+            return "Media brief ready";
+          }
+          return "NO_REPLY";
+        }),
+    });
+
+    try {
+      const { baseUrl } = await daemon.start();
+      const home = daemon.kernel.workspaceManager.getHome();
+
+      // Create a Home run and spawn media worker to invoke render_ketchup_video + submit_media.
+      const { run } = await daemon.kernel.orchestrator.createDirectorRun({
+        workspaceSlug: "home",
+        title: "Morning Ketchup Run",
+        intent: "Render subtitled MP4 briefing",
+        creatorSessionId: home.workdir.directorSessionId,
+      });
+
+      const spawned = await daemon.kernel.orchestrator.spawnRoleSession({
+        workspaceSlug: "home",
+        runId: run.id,
+        role: "media",
+        prompt: "Render morning ketchup video",
+      });
+
+      assert.equal(spawned.media?.verifiedHold, true);
+      assert.equal(renderedVideoUri, `tailagent://run/${run.id}/artifacts/ketchup.mp4`);
+      assert.ok(renderedVideoPath && existsSync(renderedVideoPath));
+
+      // Verify media_video and media_manifest are persisted in SQLite artifacts and exposed in query_activity.
+      const artifacts = home.db.listArtifacts({ runId: run.id });
+      assert.ok(artifacts.some((a) => a.kind === "media_video" && a.uri === renderedVideoUri));
+      assert.ok(artifacts.some((a) => a.kind === "media_manifest"));
+
+      const activity = await daemon.kernel.queryActivity({ since: "1h", scope: "fleet" });
+      const actRun = activity.runs.find((r) => r.runId === run.id);
+      assert.ok(actRun?.artifacts.some((a) => a.kind === "media_video"));
+
+      // D4: Stream MP4 via HTTP GET 200, HEAD 200, and Range 206 Partial Content.
+      const diskBytes = await readFile(renderedVideoPath);
+      const artifactUrl = `${baseUrl}/api/runs/home/${run.id}/artifacts/ketchup.mp4`;
+
+      const fullRes = await fetch(artifactUrl);
+      assert.equal(fullRes.status, 200);
+      assert.equal(fullRes.headers.get("content-type"), "video/mp4");
+      assert.equal(fullRes.headers.get("accept-ranges"), "bytes");
+      assert.equal(Number(fullRes.headers.get("content-length")), diskBytes.length);
+      const fullBuf = Buffer.from(await fullRes.arrayBuffer());
+      assert.equal(fullBuf.equals(diskBytes), true);
+
+      const headRes = await fetch(artifactUrl, { method: "HEAD" });
+      assert.equal(headRes.status, 200);
+      assert.equal(headRes.headers.get("accept-ranges"), "bytes");
+      assert.equal(Number(headRes.headers.get("content-length")), diskBytes.length);
+      assert.equal((await headRes.arrayBuffer()).byteLength, 0);
+
+      const rangeRes = await fetch(artifactUrl, {
+        headers: { Range: "bytes=0-1023" },
+      });
+      assert.equal(rangeRes.status, 206);
+      assert.equal(rangeRes.headers.get("content-type"), "video/mp4");
+      assert.equal(rangeRes.headers.get("accept-ranges"), "bytes");
+      assert.equal(
+        rangeRes.headers.get("content-range"),
+        `bytes 0-1023/${diskBytes.length}`,
+      );
+      assert.equal(Number(rangeRes.headers.get("content-length")), 1024);
+      const rangeBuf = Buffer.from(await rangeRes.arrayBuffer());
+      assert.equal(rangeBuf.length, 1024);
+      assert.equal(rangeBuf.equals(diskBytes.subarray(0, 1024)), true);
+
+      // Invalid/unsatisfiable range -> 416
+      const badRangeRes = await fetch(artifactUrl, {
+        headers: { Range: `bytes=${diskBytes.length + 100}-` },
+      });
+      assert.equal(badRangeRes.status, 416);
+
+      // Symlink escape inside artifacts dir -> 403 Forbidden
+      const escapeLinkPath = path.join(path.dirname(renderedVideoPath), "escape.txt");
+      await symlink(outsideFile, escapeLinkPath);
+      const escapeRes = await fetch(`${baseUrl}/api/runs/home/${run.id}/artifacts/escape.txt`);
+      assert.equal(escapeRes.status, 403);
+
+      // Raw dot-segment and percent-encoded traversal -> 403 Forbidden
+      const rawStatus = (rawPath) =>
+        new Promise((resolve, reject) => {
+          const u = new URL(baseUrl);
+          const req = http.request(
+            { hostname: u.hostname, port: Number(u.port), path: rawPath, method: "GET" },
+            (res) => {
+              res.resume();
+              resolve(res.statusCode);
+            },
+          );
+          req.on("error", reject);
+          req.end();
+        });
+      assert.equal(await rawStatus(`/api/runs/home/${run.id}/artifacts/%2e%2e/intent.md`), 403);
+      assert.equal(await rawStatus(`/api/runs/home/${run.id}/artifacts/../intent.md`), 403);
+    } finally {
+      await daemon.stop();
+      await rm(rootTmp, { recursive: true, force: true });
+    }
+  });
+});

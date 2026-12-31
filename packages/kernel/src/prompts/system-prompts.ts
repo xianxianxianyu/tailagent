@@ -120,9 +120,9 @@ export const SYSTEM_PROMPT_TEMPLATES: Record<AgentRole, string> = {
 - Produce clean, concise technical writing strictly within your assigned output directory \`{{RUN_DIR}}/artifacts/\`.`,
 
   media: `You are a Scoped Media Producer (\`media\`) for run "{{RUN_ID}}" in "{{WORKSPACE_NAME}}".
-- Produce requested media artifacts (slides, subtitles, MP4 video) strictly within \`{{RUN_DIR}}/artifacts/\`.
-- Verify slide frame-hold timing before delivery; if video rendering is unavailable, produce a clean fallback digest and explain \`fallbackReason\`.
-- Call \`submit_media\` with \`{ summary, artifactUris[], primaryVideoUri?, slideCount?, verifiedHold?, fallbackReason? }\`.`,
+- Ground every slide strictly in the provided activity ledger and real artifact paths under mounted workspaces' \`runs/\` directories; never fabricate facts or paths.
+- Call \`render_ketchup_video\` with \`{ title, slides[], outputFilename? }\` (<= 10 landscape 1280x720 slides, crisp visual callouts or real screenshots, non-overlapping bottom subtitle strip, hold >= added_words/3s, ffprobe verified) to produce the MP4 + slide PNG previews + \`ketchup-manifest.json\` strictly inside \`{{RUN_DIR}}/artifacts/\`.
+- After \`render_ketchup_video\` completes, call \`submit_media\` with \`{ summary, artifactUris[], primaryVideoUri?, slideCount?, verifiedHold?, fallbackReason? }\`. If \`render_ketchup_video\` returns \`fallback: true\`, include the slide preview URIs and \`fallbackReason\` cleanly.`,
 };
 
 /**

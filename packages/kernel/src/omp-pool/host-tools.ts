@@ -759,6 +759,44 @@ export function getHostToolsForRole(role: AgentRole): RpcHostToolDefinition[] {
     case "media":
       return [
         {
+          name: "render_ketchup_video",
+          label: "Render Subtitled Ketchup MP4",
+          description:
+            "Deterministically render <=10 landscape 1280x720 slides with a non-overlapping bottom subtitle strip into an H.264 MP4 verified via ffprobe.",
+          loadMode: "essential",
+          parameters: {
+            type: "object",
+            properties: {
+              title: { type: "string" },
+              outputFilename: { type: "string", description: 'Safe basename ending in ".mp4", default "ketchup.mp4"' },
+              slides: {
+                type: "array",
+                minItems: 1,
+                maxItems: 10,
+                items: {
+                  type: "object",
+                  properties: {
+                    id: { type: "string" },
+                    headline: { type: "string" },
+                    visualKind: {
+                      type: "string",
+                      enum: ["summary", "screenshot", "before_after", "architecture", "decision"],
+                    },
+                    imagePath: { type: "string" },
+                    beforeImagePath: { type: "string" },
+                    afterImagePath: { type: "string" },
+                    callouts: { type: "array", items: { type: "string" } },
+                    subtitle: { type: "string" },
+                    minHoldSec: { type: "number" },
+                  },
+                  required: ["id", "headline", "visualKind", "subtitle"],
+                },
+              },
+            },
+            required: ["title", "slides"],
+          },
+        },
+        {
           name: "submit_media",
           label: "Submit Media Delivery",
           description:

@@ -1,10 +1,15 @@
 import type {
+  ActivityDigest,
   ArchiveEntryWithWorkspace,
   ArtifactRecord,
+  DecisionStatus,
+  LoadedPlaybook,
   PanelResponse,
   PendingApproval,
+  PendingDecisionRecord,
   PlanRecord,
   PlanWithWorkspace,
+  PlaybookDefinition,
   Room,
   RoomEnvelope,
   RoomKind,
@@ -276,5 +281,59 @@ export const api = {
         }),
       },
     );
+  },
+
+  getPlaybooks(workspace?: string): Promise<{ playbooks: PlaybookDefinition[] }> {
+    const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : "";
+    return requestJson(`/api/playbooks${qs}`);
+  },
+
+  getPlaybook(id: string, workspace?: string): Promise<LoadedPlaybook> {
+    const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : "";
+    return requestJson(`/api/playbooks/${encodeURIComponent(id)}${qs}`);
+  },
+
+  getDecisions(filter?: {
+    status?: DecisionStatus | "all";
+    workspace?: string;
+    runId?: string;
+  }): Promise<{ decisions: PendingDecisionRecord[] }> {
+    const params = new URLSearchParams();
+    if (filter?.status) params.set("status", filter.status);
+    if (filter?.workspace) params.set("workspace", filter.workspace);
+    if (filter?.runId) params.set("runId", filter.runId);
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return requestJson(`/api/decisions${qs}`);
+  },
+
+  resolveDecision(
+    decisionId: string,
+    input: {
+      option: string;
+      note?: string;
+      status?: "resolved" | "dismissed";
+      workspaceSlug?: string;
+    },
+  ): Promise<{ resolved: true; decision: PendingDecisionRecord }> {
+    return requestJson(
+      `/api/decisions/${encodeURIComponent(decisionId)}/resolve`,
+      {
+        method: "POST",
+        body: JSON.stringify({ ...input, actor: "human" }),
+      },
+    );
+  },
+
+  getActivity(params?: {
+    since?: string;
+    scope?: "fleet" | "workspace";
+    workspace?: string;
+  }): Promise<ActivityDigest> {
+    const qs = new URLSearchParams();
+    if (params?.since) qs.set("since", params.since);
+    if (params?.scope) qs.set("scope", params.scope);
+    if (params?.workspace) qs.set("workspace", params.workspace);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson(`/api/activity${suffix}`);
   },
 };

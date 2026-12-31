@@ -4,6 +4,7 @@ import { api } from "../api/client.ts";
 import type {
   PanelSessionEntry,
   PanelTotals,
+  PendingDecisionRecord,
   Room,
   RoomKind,
   RoomParticipant,
@@ -30,6 +31,7 @@ interface RightPanelProps {
   activeRoom: Room | null;
   unreadByRoom: Record<string, number>;
   sessions: PanelSessionEntry[];
+  decisions: PendingDecisionRecord[];
   totals: PanelTotals;
   workspaces: WorkspaceListItem[];
   onSelectRoom: (roomId: string) => void;
@@ -83,6 +85,7 @@ export function RightPanel({
   activeRoom,
   unreadByRoom,
   sessions,
+  decisions,
   totals,
   workspaces,
   onSelectRoom,
@@ -199,6 +202,21 @@ export function RightPanel({
   const activeSessionCount = sessions.filter(
     (s) => s.physicalState === "running" || isSessionNeedsHuman(s),
   ).length;
+  const openDecisions = useMemo(
+    () => decisions.filter((d) => d.status === "open"),
+    [decisions],
+  );
+  const handleJumpToDecisions = () => {
+    const homeDirect = rooms.find((r) => r.id === "room_direct_home");
+    if (homeDirect) {
+      onSelectRoom(homeDirect.id);
+      return;
+    }
+    const targetRoomId = openDecisions[0]?.roomId;
+    if (targetRoomId && rooms.some((r) => r.id === targetRoomId)) {
+      onSelectRoom(targetRoomId);
+    }
+  };
 
   const renderRoomButton = (room: Room) => {
     const isActive = activeRoom?.id === room.id;
@@ -262,6 +280,17 @@ export function RightPanel({
         </div>
 
         <div className="panel-topbar-right">
+          {openDecisions.length > 0 ? (
+            <button
+              type="button"
+              className="decisions-badge-btn tabular"
+              data-testid="open-decisions-badge"
+              title="View open decisions"
+              onClick={handleJumpToDecisions}
+            >
+              {openDecisions.length} {openDecisions.length === 1 ? "decision" : "decisions"}
+            </button>
+          ) : null}
           <button
             type="button"
             className="kbd-trigger"
@@ -276,7 +305,7 @@ export function RightPanel({
             type="button"
             className="icon-btn-outline"
             aria-label="Settings"
-            title="Settings (Workspaces, Automations, Archive)"
+            title="Settings (Workspaces, Playbooks, Automations, Archive)"
             onClick={onOpenSettings}
           >
             <Settings size={14} strokeWidth={1.75} />

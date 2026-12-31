@@ -5,6 +5,7 @@ import type {
   PanelSessionEntry,
   PanelTotals,
   PendingApproval,
+  PendingDecisionRecord,
   PlanRecord,
   PlanWithWorkspace,
   Room,
@@ -24,6 +25,8 @@ const SSE_EVENT_TYPES = [
   "extension_ui_request",
   "plan_awaiting_confirm",
   "plan_confirmed",
+  "decision.created",
+  "decision.resolved",
   "session_state",
   "usage",
   "run_updated",
@@ -45,6 +48,7 @@ export interface TailAgentStoreState {
   pendingApprovals: PendingApproval[];
   awaitingPlans: PlanWithWorkspace[];
   resolvedPlans: Record<string, PlanRecord>;
+  decisions: PendingDecisionRecord[];
   totals: PanelTotals;
   automations: TriggerSpec[];
   sessionDeltas: Record<string, string>;
@@ -116,6 +120,7 @@ export function useTailAgentStore() {
     pendingApprovals: [],
     awaitingPlans: [],
     resolvedPlans: {},
+    decisions: [],
     totals: INITIAL_TOTALS,
     automations: [],
     sessionDeltas: {},
@@ -134,11 +139,12 @@ export function useTailAgentStore() {
 
   const loadSnapshot = useCallback(async (isInitial = false) => {
     try {
-      const [wsRes, roomsRes, panelRes, autoRes] = await Promise.all([
+      const [wsRes, roomsRes, panelRes, autoRes, decRes] = await Promise.all([
         api.getWorkspaces(),
         api.getRooms(),
         api.getPanel(),
         api.getAutomations(),
+        api.getDecisions({ status: "all" }).catch(() => ({ decisions: [] as PendingDecisionRecord[] })),
       ]);
 
       snapshotLoadedRef.current = true;
@@ -163,6 +169,7 @@ export function useTailAgentStore() {
           sessions: panelRes.sessions,
           pendingApprovals: panelRes.pendingApprovals,
           awaitingPlans: panelRes.awaitingPlans,
+          decisions: decRes.decisions,
           totals: panelRes.totals,
           automations: autoRes.automations,
         };
@@ -420,6 +427,22 @@ export function useTailAgentStore() {
             },
             runVersion: prev.runVersion + 1,
           }));
+          break;
+        }
+
+        case "decision.created":
+        case "decision.resolved": {
+          const dec = evt.decision;
+          setState((prev) => {
+            const exists = prev.decisions.some((d) => d.id === dec.id);
+            const nextDecisions = exists
+              ? prev.decisions.map((d) => (d.id === dec.id ? dec : d))
+              : [dec, ...prev.decisions];
+            return {
+              ...prev,
+              decisions: nextDecisions,
+            };
+          });
           break;
         }
 

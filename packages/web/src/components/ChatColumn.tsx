@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/client.ts";
 import type {
   PendingApproval,
+  PendingDecisionRecord,
   PlanRecord,
   PlanWithWorkspace,
   Room,
@@ -18,7 +19,13 @@ import {
   roomCategoryLabel,
   shortPlanHash,
 } from "../utils/format.ts";
-import { ApprovalCard, PlanConfirmCard } from "./InlineCards.tsx";
+import {
+  ApprovalCard,
+  DecisionCard,
+  extractMediaBrief,
+  MediaBriefCard,
+  PlanConfirmCard,
+} from "./InlineCards.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
 
 interface ChatColumnProps {
@@ -28,6 +35,7 @@ interface ChatColumnProps {
   awaitingPlans: PlanWithWorkspace[];
   resolvedPlans: Record<string, PlanRecord>;
   pendingApprovals: PendingApproval[];
+  decisions: PendingDecisionRecord[];
   loading: boolean;
   error: string | null;
   sseConnected: boolean;
@@ -49,6 +57,7 @@ export function ChatColumn({
   awaitingPlans,
   resolvedPlans,
   pendingApprovals,
+  decisions,
   loading,
   error,
   sseConnected,
@@ -98,6 +107,62 @@ export function ChatColumn({
     return pendingApprovals.filter((a) => roomWorkspaceIds.has(a.workdirId));
   }, [room, ownerWs, pendingApprovals, roomWorkspaceIds]);
 
+  const roomWorkspaceSlugs = useMemo(() => {
+    const slugs = new Set<string>();
+    if (ownerWs?.slug) slugs.add(ownerWs.slug);
+    if (room) {
+      for (const p of room.participants) {
+        if (p.workdirSlug) slugs.add(p.workdirSlug);
+      }
+    }
+    return slugs;
+  }, [room, ownerWs]);
+
+  const relevantDecisions = useMemo(() => {
+    if (!room) return [];
+    const isHomeDirect = room.id === "room_direct_home" || ownerWs?.kind === "home";
+    const matched = isHomeDirect
+      ? decisions
+      : decisions.filter(
+          (d) =>
+            d.roomId === room.id ||
+            (d.status === "open" && roomWorkspaceSlugs.has(d.workspaceSlug)),
+        );
+    const open = matched.filter((d) => d.status === "open");
+    const closed = matched.filter((d) => d.status !== "open").slice(0, 6);
+    return [...open, ...closed];
+  }, [room, ownerWs, decisions, roomWorkspaceSlugs]);
+
+  const renderedDecisionIds = useMemo(
+    () => new Set(relevantDecisions.map((d) => d.id)),
+    [relevantDecisions],
+  );
+
+  // Deduplicate raw system `[Decision Parked]` text walls when the interactive DecisionCard is already rendered.
+  const visibleMessages = useMemo(
+    () =>
+      messages.filter((msg) => {
+        if (msg.senderKind === "system" && msg.messageType === "decision") {
+          const payload = msg.structuredPayload;
+          const nestedDec =
+            payload && typeof payload.decision === "object" && payload.decision !== null
+              ? (payload.decision as { id?: unknown })
+              : null;
+          const decId =
+            typeof payload?.decisionId === "string"
+              ? payload.decisionId
+              : typeof nestedDec?.id === "string"
+                ? nestedDec.id
+                : null;
+          if (decId && renderedDecisionIds.has(decId)) {
+            return false;
+          }
+        }
+        return true;
+      }),
+    [messages, renderedDecisionIds],
+  );
+
   const mentionCandidates = useMemo(() => {
     if (!room) return [];
     return room.participants
@@ -130,7 +195,7 @@ export function ChatColumn({
   // Auto-scroll when room or message count changes
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [room?.id, messages.length, relevantPlans.length, relevantApprovals.length]);
+  }, [room?.id, messages.length, relevantPlans.length, relevantApprovals.length, relevantDecisions.length]);
 
   const updateMentionTrigger = (value: string, cursor: number) => {
     const before = value.slice(0, cursor);
@@ -242,7 +307,8 @@ export function ChatColumn({
             <>
               {messages.length === 0 &&
               relevantPlans.length === 0 &&
-              relevantApprovals.length === 0 ? (
+              relevantApprovals.length === 0 &&
+              relevantDecisions.length === 0 ? (
                 <div className="empty-state">
                   No messages yet. Mention a participant with{" "}
                   <span className="mono">@</span> or send a prompt.
@@ -250,7 +316,7 @@ export function ChatColumn({
               ) : null}
 
               <div className="message-stream">
-                {messages.map((msg) => {
+                {visibleMessages.map((msg) => {
                   const isHuman = msg.senderKind === "human";
                   const showEnvelopeBadge = Boolean(ENVELOPE_BADGE_TYPES[msg.messageType]);
                   const payload = msg.structuredPayload;
@@ -261,6 +327,7 @@ export function ChatColumn({
                     msg.messageType === "trigger_event"
                       ? extractTriggerEventFields(payload)
                       : null;
+                  const mediaBrief = extractMediaBrief(msg, ownerWs?.slug);
 
                   return (
                     <article
@@ -288,6 +355,8 @@ export function ChatColumn({
                         <MarkdownView content={msg.body} />
                       </div>
 
+                      {mediaBrief ? <MediaBriefCard brief={mediaBrief} /> : null}
+
                       {triggerFields ? (
                         <div className="envelope-payload mono" data-testid={`trigger-payload-${msg.id}`}>
                           {triggerFields.triggerName ? (
@@ -313,8 +382,17 @@ export function ChatColumn({
               </div>
 
               {/* Inline actionable decision cards */}
-              {relevantPlans.length > 0 || relevantApprovals.length > 0 ? (
+              {relevantPlans.length > 0 ||
+              relevantApprovals.length > 0 ||
+              relevantDecisions.length > 0 ? (
                 <div className="inline-decisions">
+                  {relevantDecisions.map((dec) => (
+                    <DecisionCard
+                      key={dec.id}
+                      decision={dec}
+                      onResolved={onActionCompleted}
+                    />
+                  ))}
                   {relevantApprovals.map((appr) => (
                     <ApprovalCard
                       key={appr.id}

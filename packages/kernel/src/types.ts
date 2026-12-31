@@ -169,6 +169,8 @@ export type ArtifactKind =
   | "verify"
   | "report"
   | "media"
+  | "media_video"
+  | "media_manifest"
   | "log";
 
 export interface ArtifactRecord {
@@ -390,6 +392,7 @@ export interface RoomEnvelope {
 
 export type TriggerKind =
   | "manual"
+  | "slash"
   | "interval"
   | "cron"
   | "fs.changed"

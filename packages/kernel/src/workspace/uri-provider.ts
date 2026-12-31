@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { promisify } from "node:util";
 import type { AgentRole, PendingApproval, RunManifest } from "../types.ts";
 import { assertPathContainedInDir, type WorkspaceManager } from "./workspace-manager.ts";
@@ -58,7 +59,7 @@ export class TailagentUriProvider {
         return this.handleRoom(segments, parsed.searchParams, callerWorkspaceSlug, callerContext);
       }
       if (host === "run") {
-        return this.handleRun(segments, callerWorkspaceSlug);
+        return await this.handleRun(segments, callerWorkspaceSlug);
       }
       if (host === "artifact") {
         return await this.handleArtifact(segments, callerWorkspaceSlug);
@@ -210,15 +211,40 @@ export class TailagentUriProvider {
     };
   }
 
-  private handleRun(segments: string[], callerWorkspaceSlug?: string): TailagentUriResponse {
+  private async handleRun(
+    segments: string[],
+    callerWorkspaceSlug?: string,
+  ): Promise<TailagentUriResponse> {
     const runId = segments[0];
     const sub = segments[1] ?? "manifest";
-    if (!runId || sub !== "manifest") {
-      return { isError: true, error: `Unsupported run URI path: /${segments.join("/")}` };
+    if (!runId) {
+      return { isError: true, error: `Missing runId in run URI` };
     }
     const ws = this.deps.workspaceManager.findRunOwner(runId);
     if (!ws) return { isError: true, error: `Run not found: ${runId}` };
     this.assertWorkspaceAccess(ws.workdir.slug, callerWorkspaceSlug);
+
+    if (sub === "artifacts" && segments.length >= 3) {
+      const relParts = segments.slice(2);
+      const artifactsBase = path.join(ws.workdir.layout.runsDir, runId, "artifacts");
+      const target = path.resolve(artifactsBase, ...relParts);
+      const safePath = await assertPathContainedInDir(
+        artifactsBase,
+        target,
+        `run artifact "${relParts.join("/")}"`,
+      );
+      const body = await readFile(safePath, "utf8");
+      const contentType = safePath.endsWith(".json")
+        ? "application/json"
+        : safePath.endsWith(".md")
+          ? "text/markdown"
+          : "text/plain";
+      return { content: body, contentType, immutable: true };
+    }
+
+    if (sub !== "manifest") {
+      return { isError: true, error: `Unsupported run URI path: /${segments.join("/")}` };
+    }
     const run = ws.db.getRun(runId)!;
     const manifest: RunManifest = {
       run,

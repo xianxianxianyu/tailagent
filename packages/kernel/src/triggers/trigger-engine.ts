@@ -4,8 +4,10 @@ import { mkdir, readdir, readFile, realpath, writeFile } from "node:fs/promises"
 import path from "node:path";
 import type { KernelEventBus } from "../events/event-bus.ts";
 import { sha256Hex } from "../omp-pool/host-tools.ts";
+import type { PlaybookRegistry } from "../playbooks/playbook-registry.ts";
 import type { RoomBus } from "../rooms/room-bus.ts";
 import type {
+  RoomEnvelope,
   RoomParticipant,
   TriggerEvent,
   TriggerKind,
@@ -90,13 +92,50 @@ function parseYamlScalar(raw: string): unknown {
   return raw;
 }
 
+export interface ParsedSlashCommand {
+  command: string;
+  args: string;
+  since?: string;
+}
+
+/**
+ * Deterministically parses a leading slash command such as `/overnight`, `/ketchup-video --since=12h`,
+ * or `/ketchup 24h`. Returns null for non-slash messages.
+ */
+export function parseSlashCommand(body: string): ParsedSlashCommand | null {
+  const trimmed = body.trim();
+  const match = /^(\/[a-z0-9][a-z0-9_-]*)(?:\s+([\s\S]*))?$/i.exec(trimmed);
+  if (!match?.[1]) return null;
+
+  const command = match[1].toLowerCase();
+  const args = (match[2] ?? "").trim();
+
+  let since: string | undefined;
+  const flagMatch = /(?:^|\s)(?:--since[=\s]+|since[=:])([^\s]+)/i.exec(args);
+  if (flagMatch?.[1]) {
+    since = flagMatch[1].trim();
+  } else if (
+    (command === "/ketchup" || command === "/ketchup-video") &&
+    /^\d+\s*[smhd]$/i.test(args)
+  ) {
+    since = args.replace(/\s+/g, "");
+  }
+
+  return {
+    command,
+    args,
+    ...(since ? { since } : {}),
+  };
+}
+
 export interface FireTriggerResult {
   status: "fired" | "blocked_max_hops" | "deduped";
   trigger: TriggerSpec;
   event: TriggerEvent;
   roomId: string | null;
   messageId: string | null;
-  wakeupPromise: Promise<unknown>;
+  wokenSessionIds?: string[];
+  wakeupPromise: Promise<RoomEnvelope[]>;
 }
 
 /**
@@ -109,6 +148,7 @@ export class TriggerEngine {
   private readonly workspaceManager: WorkspaceManager;
   private readonly roomBus: RoomBus;
   private readonly eventBus: KernelEventBus;
+  private readonly playbookRegistry: PlaybookRegistry | null;
 
   private readonly intervalTimers = new Map<string, NodeJS.Timeout>();
   private readonly fsWatchers = new Map<string, FSWatcher>();
@@ -120,15 +160,30 @@ export class TriggerEngine {
     workspaceManager: WorkspaceManager;
     roomBus: RoomBus;
     eventBus: KernelEventBus;
+    playbookRegistry?: PlaybookRegistry;
   }) {
     this.workspaceManager = deps.workspaceManager;
     this.roomBus = deps.roomBus;
     this.eventBus = deps.eventBus;
+    this.playbookRegistry = deps.playbookRegistry ?? null;
   }
 
   async start(): Promise<void> {
     this.stopWatchers();
     await this.scanAllWorkspaces();
+    this.roomBus.setSlashCommandHandler(async (input) => {
+      const res = await this.fireSlashTrigger(input);
+      if (!res) return null;
+      return {
+        status: res.status,
+        triggerId: res.trigger.id,
+        playbookId: res.event.playbookId,
+        roomId: res.roomId,
+        messageId: res.messageId,
+        wokenSessionIds: res.wokenSessionIds ?? [],
+        wakeupPromise: res.wakeupPromise,
+      };
+    });
     this.unsubscribeEvents = this.eventBus.subscribe((evt) => {
       if (evt.type === "room_archived") {
         void this.handleRoomArchived(evt).catch(() => {});
@@ -138,6 +193,7 @@ export class TriggerEngine {
 
   stop(): void {
     this.stopWatchers();
+    this.roomBus.setSlashCommandHandler(null);
     if (this.unsubscribeEvents) {
       this.unsubscribeEvents();
       this.unsubscribeEvents = null;
@@ -522,6 +578,207 @@ export class TriggerEngine {
       event,
       roomId,
       messageId: posted.envelope.id,
+      wokenSessionIds: posted.wokenSessionIds,
+      wakeupPromise: posted.wakeupPromise,
+    };
+  }
+
+  /**
+   * Plane 3 deterministic Slash Command Trigger router (zero AI logic, idempotent).
+   * Matches leading `/command` messages in Home Direct Room against Home Playbooks' `triggers[]`
+   * and fires a `TriggerEvent` (`triggerKind: "slash"`) into a fresh Home Automation Room waking `Home.director`.
+   */
+  async fireSlashTrigger(input: {
+    roomId: string;
+    messageId?: string;
+    body: string;
+    senderId?: string;
+    hopCount?: number;
+    dedupeKey?: string;
+    awaitWakeups?: boolean;
+  }): Promise<FireTriggerResult | null> {
+    if (!this.playbookRegistry) return null;
+    const parsed = parseSlashCommand(input.body);
+    if (!parsed) return null;
+
+    const home = this.workspaceManager.getHome();
+    const homePlaybooks = await this.playbookRegistry.listPlaybooks("home");
+    const matched = homePlaybooks.find(
+      (pb) =>
+        pb.scope === "home" &&
+        pb.triggers.some((t) => t.trim().toLowerCase() === parsed.command),
+    );
+    if (!matched) return null;
+
+    const maxHops = 6;
+    const hopCount = input.hopCount ?? 0;
+    const firedAt = Date.now();
+    const correlationId = input.messageId
+      ? `corr_slash_${input.messageId}`
+      : `corr_slash_${randomUUID().slice(0, 10)}`;
+    const dedupeKey =
+      input.dedupeKey ??
+      (input.messageId
+        ? `slash:${input.roomId}:${input.messageId}:${matched.id}`
+        : `slash:${input.roomId}:${parsed.command}:${sha256Hex(parsed.args).slice(0, 12)}`);
+
+    const payload: Record<string, unknown> = {
+      command: parsed.command,
+      args: parsed.args,
+      originatingRoomId: input.roomId,
+      ...(parsed.since ? { since: parsed.since } : {}),
+    };
+
+    const spec: TriggerSpec = {
+      id: `slash_${matched.id}`,
+      workdirId: home.workdir.id,
+      name: `${matched.title} (${parsed.command})`,
+      kind: "slash",
+      enabled: true,
+      config: { command: parsed.command, playbookId: matched.id },
+      targetRoomMode: "fresh",
+      boundRole: "director",
+      playbookId: matched.id,
+      maxHops,
+    };
+
+    const event: TriggerEvent = {
+      triggerId: spec.id,
+      triggerName: spec.name,
+      triggerKind: "slash",
+      workdirId: home.workdir.id,
+      workspaceSlug: home.workdir.slug,
+      playbookId: matched.id,
+      correlationId,
+      hopCount,
+      firedAt,
+      dedupeKey,
+      payload,
+    };
+
+    // Idempotency check BEFORE creating a fresh Automation Room so duplicate deliveries create zero orphan rooms.
+    const existingRow = home.db.db
+      .prepare("SELECT room_id, room_message_id FROM trigger_runs WHERE dedupe_key = ?")
+      .get(dedupeKey) as { room_id?: string | null; room_message_id?: string | null } | undefined;
+    if (existingRow) {
+      return {
+        status: "deduped",
+        trigger: spec,
+        event,
+        roomId: existingRow.room_id ?? null,
+        messageId: existingRow.room_message_id ?? null,
+        wokenSessionIds: [],
+        wakeupPromise: Promise.resolve([]),
+      };
+    }
+
+    if (hopCount >= maxHops) {
+      home.db.recordTriggerRun({
+        id: `trun_${randomUUID().slice(0, 10)}`,
+        triggerId: spec.id,
+        triggerKind: "slash",
+        dedupeKey,
+        correlationId,
+        hopCount,
+        roomId: null,
+        roomMessageId: null,
+        payload,
+        status: "blocked_max_hops",
+        firedAt,
+      });
+      return {
+        status: "blocked_max_hops",
+        trigger: spec,
+        event,
+        roomId: null,
+        messageId: null,
+        wokenSessionIds: [],
+        wakeupPromise: Promise.resolve([]),
+      };
+    }
+
+    const directorSessionId = home.workdir.directorSessionId ?? home.workdir.chatSessionId;
+    const room = this.roomBus.createRoom({
+      name: `Automation: ${matched.title} (${parsed.command})`,
+      kind: "automation",
+      ownerWorkspaceSlug: "home",
+      participants: [
+        {
+          kind: "session",
+          id: directorSessionId,
+          workdirSlug: home.workdir.slug,
+          role: "director",
+        },
+      ],
+      maxHops,
+    });
+
+    const trunId = `trun_${randomUUID().slice(0, 10)}`;
+    const inserted = home.db.recordTriggerRun({
+      id: trunId,
+      triggerId: spec.id,
+      triggerKind: "slash",
+      dedupeKey,
+      correlationId,
+      hopCount,
+      roomId: room.id,
+      roomMessageId: null,
+      payload,
+      status: "fired",
+      firedAt,
+    });
+    if (!inserted) {
+      return {
+        status: "deduped",
+        trigger: spec,
+        event,
+        roomId: room.id,
+        messageId: null,
+        wokenSessionIds: [],
+        wakeupPromise: Promise.resolve([]),
+      };
+    }
+
+    const argsSuffix = parsed.args ? ` args="${parsed.args}"` : "";
+    const posted = await this.roomBus.postMessage({
+      roomId: room.id,
+      senderKind: "trigger",
+      senderId: spec.id,
+      messageType: "trigger_event",
+      mentions: [directorSessionId],
+      body: `[SlashTrigger] ${parsed.command} matched playbook "${matched.id}" from ${input.roomId}${argsSuffix}. Load playbook "${matched.id}" and execute its SOP.`,
+      structuredPayload: {
+        triggerEvent: event,
+        playbookId: matched.id,
+        command: parsed.command,
+        args: parsed.args,
+        originatingRoomId: input.roomId,
+        ...(parsed.since ? { since: parsed.since } : {}),
+      },
+      hopCount,
+      awaitWakeups: input.awaitWakeups ?? false,
+    });
+
+    home.db.db
+      .prepare("UPDATE trigger_runs SET room_message_id = ? WHERE id = ?")
+      .run(posted.envelope.id, trunId);
+
+    this.eventBus.emit({
+      type: "trigger_fired",
+      trigger: spec,
+      event,
+      roomId: room.id,
+      messageId: posted.envelope.id,
+      timestamp: Date.now(),
+    });
+
+    return {
+      status: "fired",
+      trigger: spec,
+      event,
+      roomId: room.id,
+      messageId: posted.envelope.id,
+      wokenSessionIds: posted.wokenSessionIds,
       wakeupPromise: posted.wakeupPromise,
     };
   }

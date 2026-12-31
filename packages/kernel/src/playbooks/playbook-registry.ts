@@ -374,6 +374,25 @@ export class PlaybookRegistry {
   }
 
   /**
+   * Lists every Playbook across Home (Tier 1) and all mounted project workspaces (Tier 2),
+   * preserving scope and workspaceSlug for the fleet Settings UI.
+   */
+  async listAllPlaybooks(): Promise<PlaybookDefinition[]> {
+    const out: PlaybookDefinition[] = [];
+    for (const ws of this.workspaceManager.listWorkspaces()) {
+      const list = await this.readPlaybooksFromWorkspace(ws);
+      out.push(...list);
+    }
+    return out.sort((a, b) => {
+      if (a.scope !== b.scope) return a.scope === "home" ? -1 : 1;
+      if (a.workspaceSlug !== b.workspaceSlug) {
+        return a.workspaceSlug.localeCompare(b.workspaceSlug);
+      }
+      return a.id.localeCompare(b.id);
+    });
+  }
+
+  /**
    * Loads a Playbook by ID (supports bare `id`, `home/<id>`, or `workspace:<slug>/<id>`):
    * - Recursively resolves `uses[]` with explicit cycle detection (`PLAYBOOK_CYCLE_DETECTED`) and depth cap (`maxDepth = 5`).
    * - Merges effective `autonomy_policy` monotonically (stricter `must_pause` union wins).

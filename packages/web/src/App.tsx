@@ -83,6 +83,7 @@ export function App() {
         awaitingPlans={state.awaitingPlans}
         resolvedPlans={state.resolvedPlans}
         pendingApprovals={state.pendingApprovals}
+        decisions={state.decisions}
         loading={state.loading}
         error={state.error}
         sseConnected={state.sseConnected}
@@ -97,6 +98,7 @@ export function App() {
         activeRoom={activeRoom}
         unreadByRoom={state.unreadByRoom}
         sessions={state.sessions}
+        decisions={state.decisions}
         totals={state.totals}
         workspaces={state.workspaces}
         onSelectRoom={selectRoom}

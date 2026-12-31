@@ -1,15 +1,24 @@
 import type {
+  ActivityDigest,
   AgentRole,
   ArchiveEntryRecord,
   ArtifactRecord,
+  AutonomyPolicy,
+  CaseLawRecord,
+  DecisionKind,
+  DecisionStatus,
   HumanInterventionRecord,
   KernelEvent,
+  LoadedPlaybook,
   PanelSessionEntry,
   PendingApproval,
+  PendingDecisionRecord,
   PhysicalSessionState,
   PlanRecord,
   PlanSpec,
   PlanStatus,
+  PlaybookDefinition,
+  PlaybookScope,
   Room,
   RoomEnvelope,
   RoomKind,
@@ -27,17 +36,26 @@ import type {
 } from "@tailagent/kernel";
 
 export type {
+  ActivityDigest,
   AgentRole,
   ArchiveEntryRecord,
   ArtifactRecord,
+  AutonomyPolicy,
+  CaseLawRecord,
+  DecisionKind,
+  DecisionStatus,
   HumanInterventionRecord,
   KernelEvent,
+  LoadedPlaybook,
   PanelSessionEntry,
   PendingApproval,
+  PendingDecisionRecord,
   PhysicalSessionState,
   PlanRecord,
   PlanSpec,
   PlanStatus,
+  PlaybookDefinition,
+  PlaybookScope,
   Room,
   RoomEnvelope,
   RoomKind,
@@ -105,4 +123,4 @@ export interface SessionJsonlMessage {
   [key: string]: unknown;
 }
 
-export type SettingsTab = "workspaces" | "automations" | "archive";
+export type SettingsTab = "workspaces" | "playbooks" | "automations" | "archive";

@@ -14,6 +14,7 @@ import type {
   WorkdirLayout,
   WorkspaceConfigFile,
 } from "../types.ts";
+import { seedBuiltinHomePlaybooks } from "../playbooks/builtin-playbooks.ts";
 import {
   purgeProcPendingApprovals,
   writeProcLocksSnapshot,
@@ -263,6 +264,8 @@ export async function ensureWorkspaceDirectories(layout: WorkdirLayout): Promise
     mkdir(layout.procSessionsDir, { recursive: true }),
     mkdir(layout.procApprovalsPendingDir, { recursive: true }),
     mkdir(layout.runsDir, { recursive: true }),
+    mkdir(path.join(layout.runsDir, "shared-research-sandbox"), { recursive: true }),
+    mkdir(path.join(layout.runsDir, "shared-media-artifacts"), { recursive: true }),
     mkdir(layout.worktreesDir, { recursive: true }),
     mkdir(layout.chatDir, { recursive: true }),
   ]);
@@ -494,6 +497,9 @@ export class WorkspaceManager {
   }): Promise<MountedWorkspace> {
     const layout = buildWorkdirLayout(params.rootPath);
     await ensureWorkspaceDirectories(layout);
+    if (params.kind === "home") {
+      await seedBuiltinHomePlaybooks(layout);
+    }
 
     let config: WorkspaceConfigFile;
     if (await pathExists(layout.workspaceConfigPath)) {

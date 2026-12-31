@@ -1,8 +1,10 @@
-import { FolderPlus, Play, Search, Trash2, X, Zap } from "lucide-react";
+import { BookOpen, FolderPlus, Play, Scale, Search, Trash2, X, Zap } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../api/client.ts";
 import type {
   ArchiveEntryWithWorkspace,
+  LoadedPlaybook,
+  PlaybookDefinition,
   Room,
   SettingsTab,
   TriggerKind,
@@ -10,6 +12,7 @@ import type {
   WorkspaceListItem,
 } from "../api/types.ts";
 import { formatRelativeTime } from "../utils/format.ts";
+import { MarkdownView } from "./MarkdownView.tsx";
 import { MiddleTruncate } from "./MiddleTruncate.tsx";
 
 interface SettingsModalProps {
@@ -66,6 +69,13 @@ export function SettingsModal({
     : (activeRooms[0]?.id ?? "");
   const [firingId, setFiringId] = useState<string | null>(null);
 
+  // Playbooks tab
+  const [playbooks, setPlaybooks] = useState<PlaybookDefinition[]>([]);
+  const [playbooksLoading, setPlaybooksLoading] = useState(false);
+  const [selectedPlaybookKey, setSelectedPlaybookKey] = useState<string | null>(null);
+  const [loadedPlaybook, setLoadedPlaybook] = useState<LoadedPlaybook | null>(null);
+  const [playbookDetailLoading, setPlaybookDetailLoading] = useState(false);
+
   // Archive search
   const [archiveQuery, setArchiveQuery] = useState("");
   const [archiveResults, setArchiveResults] = useState<ArchiveEntryWithWorkspace[]>([]);
@@ -74,6 +84,68 @@ export function SettingsModal({
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab]);
+
+  // Load Playbooks list on modal open (so tab count is accurate) and when switching to playbooks tab.
+  useEffect(() => {
+    let cancelled = false;
+    if (tab === "playbooks") setPlaybooksLoading(true);
+    api
+      .getPlaybooks()
+      .then((res) => {
+        if (cancelled) return;
+        setPlaybooks(res.playbooks);
+        setSelectedPlaybookKey((prev) => {
+          if (prev && res.playbooks.some((p) => `${p.workspaceSlug}:${p.id}` === prev)) {
+            return prev;
+          }
+          const first = res.playbooks[0];
+          return first ? `${first.workspaceSlug}:${first.id}` : null;
+        });
+      })
+      .catch((err) => {
+        if (!cancelled && tab === "playbooks") {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setPlaybooksLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab]);
+
+  // Load selected Playbook detail (effective autonomy policy + bound Case Law + composed SOP).
+  useEffect(() => {
+    if (tab !== "playbooks" || !selectedPlaybookKey) {
+      setLoadedPlaybook(null);
+      return;
+    }
+    const pb = playbooks.find((p) => `${p.workspaceSlug}:${p.id}` === selectedPlaybookKey);
+    if (!pb) return;
+    let cancelled = false;
+    setPlaybookDetailLoading(true);
+    api
+      .getPlaybook(pb.id, pb.workspaceSlug)
+      .then((res) => {
+        if (!cancelled) {
+          setLoadedPlaybook(res);
+          setError(null);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : String(err));
+          setLoadedPlaybook(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setPlaybookDetailLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, selectedPlaybookKey, playbooks]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -228,6 +300,21 @@ export function SettingsModal({
               <button
                 type="button"
                 role="tab"
+                aria-selected={tab === "playbooks"}
+                className={`modal-tab ${tab === "playbooks" ? "is-active" : ""}`}
+                data-testid="settings-tab-playbooks"
+                onClick={() => {
+                  setTab("playbooks");
+                  setError(null);
+                  setNotice(null);
+                }}
+              >
+                Playbooks
+                <span className="tab-count tabular">{playbooks.length}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
                 aria-selected={tab === "automations"}
                 className={`modal-tab ${tab === "automations" ? "is-active" : ""}`}
                 onClick={() => {
@@ -340,6 +427,203 @@ export function SettingsModal({
                   </div>
                 ))}
               </div>
+            </div>
+          ) : null}
+
+          {tab === "playbooks" ? (
+            <div className="settings-pane playbooks-pane" data-testid="playbooks-pane">
+              {playbooksLoading && playbooks.length === 0 ? (
+                <div className="single-skeleton">
+                  <div className="skeleton-bar" />
+                </div>
+              ) : playbooks.length === 0 ? (
+                <div className="empty-state">No playbooks found.</div>
+              ) : (
+                <div className="playbooks-split">
+                  <div className="playbooks-list" role="listbox" aria-label="Playbooks">
+                    {playbooks.map((pb) => {
+                      const key = `${pb.workspaceSlug}:${pb.id}`;
+                      const isSelected = selectedPlaybookKey === key;
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          className={`playbook-row ${isSelected ? "is-active" : ""}`}
+                          data-testid={`playbook-item-${pb.id}`}
+                          onClick={() => setSelectedPlaybookKey(key)}
+                        >
+                          <div className="playbook-row-title">{pb.title}</div>
+                          <div className="playbook-row-subhead">
+                            <span
+                              className={`room-kind-tag mono ${pb.scope === "home" ? "scope-tier1" : ""}`}
+                            >
+                              {pb.scope === "home" ? "Tier 1 · home" : `Tier 2 · ${pb.workspaceSlug}`}
+                            </span>
+                            {pb.triggers.length > 0 ? (
+                              <span className="playbook-row-meta mono">
+                                {pb.triggers.slice(0, 2).join(", ")}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="playbook-row-pills">
+                            {pb.autonomyPolicy.autoApprove.slice(0, 3).map((a) => (
+                              <span key={a} className="policy-chip mono">
+                                {a}
+                              </span>
+                            ))}
+                            {pb.autonomyPolicy.mustPause.length > 0 ? (
+                              <span className="pill-amber mono">
+                                {pb.autonomyPolicy.mustPause.length} pause
+                              </span>
+                            ) : null}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="playbook-detail" data-testid="playbook-detail">
+                    {playbookDetailLoading && !loadedPlaybook ? (
+                      <div className="single-skeleton">
+                        <div className="skeleton-bar" />
+                      </div>
+                    ) : !loadedPlaybook ? (
+                      <div className="empty-state">Select a playbook to inspect.</div>
+                    ) : (
+                      <>
+                        <div className="playbook-detail-head">
+                          <div className="playbook-detail-title-row">
+                            <BookOpen size={15} strokeWidth={1.75} className="playbook-icon" />
+                            <h3 className="playbook-detail-title">
+                              {loadedPlaybook.playbook.title}
+                            </h3>
+                            <span className="room-kind-tag mono">
+                              {loadedPlaybook.playbook.scope === "home"
+                                ? "Tier 1 · home"
+                                : `Tier 2 · ${loadedPlaybook.playbook.workspaceSlug}`}
+                            </span>
+                          </div>
+                          {loadedPlaybook.playbook.description ? (
+                            <p className="playbook-detail-desc">
+                              {loadedPlaybook.playbook.description}
+                            </p>
+                          ) : null}
+                        </div>
+
+                        <div className="playbook-meta-grid">
+                          <div className="playbook-meta-block">
+                            <div className="decision-section-label">Triggers</div>
+                            <div className="policy-pill-row">
+                              {loadedPlaybook.playbook.triggers.length > 0 ? (
+                                loadedPlaybook.playbook.triggers.map((t) => (
+                                  <span key={t} className="policy-chip mono">
+                                    {t}
+                                  </span>
+                                ))
+                              ) : (
+                                <span className="playbook-empty-inline">Manual only</span>
+                              )}
+                            </div>
+                          </div>
+                          <div className="playbook-meta-block">
+                            <div className="decision-section-label">Composed Uses</div>
+                            <div className="policy-pill-row">
+                              {loadedPlaybook.resolvedUses.length > 0 ? (
+                                loadedPlaybook.resolvedUses.map((u) => (
+                                  <span key={u} className="policy-chip mono">
+                                    {u}
+                                  </span>
+                                ))
+                              ) : (
+                                <span className="playbook-empty-inline">Standalone</span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="playbook-section">
+                          <div className="playbook-section-head">
+                            <span className="decision-section-label">Autonomy Policy</span>
+                            <span className="mono playbook-rounds-tag">
+                              max_fix_rounds: {loadedPlaybook.effectiveAutonomyPolicy.maxFixRounds}
+                            </span>
+                          </div>
+                          <div className="policy-groups">
+                            <div className="policy-group">
+                              <span className="policy-group-label">auto_approve</span>
+                              <div className="policy-pill-row">
+                                {loadedPlaybook.effectiveAutonomyPolicy.autoApprove.length > 0 ? (
+                                  loadedPlaybook.effectiveAutonomyPolicy.autoApprove.map((a) => (
+                                    <span key={a} className="policy-chip mono">
+                                      {a}
+                                    </span>
+                                  ))
+                                ) : (
+                                  <span className="playbook-empty-inline">none</span>
+                                )}
+                              </div>
+                            </div>
+                            <div className="policy-group">
+                              <span className="policy-group-label">must_pause</span>
+                              <div className="policy-pill-row">
+                                {loadedPlaybook.effectiveAutonomyPolicy.mustPause.length > 0 ? (
+                                  loadedPlaybook.effectiveAutonomyPolicy.mustPause.map((m) => (
+                                    <span key={m} className="pill-amber mono">
+                                      {m}
+                                    </span>
+                                  ))
+                                ) : (
+                                  <span className="playbook-empty-inline">none</span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="playbook-section" data-testid="playbook-caselaw">
+                          <div className="playbook-section-head">
+                            <span className="decision-section-label">
+                              Bound Case Law ({loadedPlaybook.matchedCaseLaw.length})
+                            </span>
+                          </div>
+                          {loadedPlaybook.matchedCaseLaw.length === 0 ? (
+                            <div className="playbook-empty-inline">
+                              No case law precedents bound yet.
+                            </div>
+                          ) : (
+                            <div className="caselaw-list">
+                              {loadedPlaybook.matchedCaseLaw.map((cl) => (
+                                <div key={cl.id} className="caselaw-item">
+                                  <div className="caselaw-item-head">
+                                    <span className="caselaw-title">
+                                      <Scale size={12} strokeWidth={1.75} />
+                                      <span>{cl.patternTitle}</span>
+                                    </span>
+                                    <span className="room-kind-tag mono tabular">
+                                      {cl.hits} {cl.hits === 1 ? "hit" : "hits"}
+                                    </span>
+                                  </div>
+                                  <div className="caselaw-symptom">Symptom: {cl.symptom}</div>
+                                  <div className="caselaw-rule">{cl.ruleMd}</div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="playbook-section">
+                          <div className="decision-section-label">SOP Body</div>
+                          <div className="playbook-sop-box">
+                            <MarkdownView content={loadedPlaybook.playbook.bodyMd} />
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           ) : null}
 

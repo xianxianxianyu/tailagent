@@ -102,6 +102,7 @@ export class TailAgentKernel {
       workspaceManager: this.workspaceManager,
       roomBus: this.roomBus,
       eventBus: this.eventBus,
+      playbookRegistry: this.playbookRegistry,
     });
   }
 
@@ -220,6 +221,10 @@ export class TailAgentKernel {
 
   listPlaybooks(workspaceSlug?: string): Promise<PlaybookDefinition[]> {
     return this.playbookRegistry.listPlaybooks(workspaceSlug);
+  }
+
+  listAllPlaybooks(): Promise<PlaybookDefinition[]> {
+    return this.playbookRegistry.listAllPlaybooks();
   }
 
   loadPlaybook(id: string, workspaceSlug?: string): Promise<LoadedPlaybook> {

@@ -307,7 +307,10 @@ export class OmpRpcProcessPool {
     const { workspace, session } = found;
     const profile = HARNESS_PROFILES[session.role];
 
-    await mkdir(session.ompSessionPath, { recursive: true });
+    await Promise.all([
+      mkdir(session.ompSessionPath, { recursive: true }),
+      mkdir(session.workdirPath, { recursive: true }),
+    ]);
     const resuming = await hasExistingJsonlSession(session.ompSessionPath);
 
     await this.updateSessionAndEmit(workspace, session.id, {

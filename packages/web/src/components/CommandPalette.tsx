@@ -91,6 +91,7 @@ export function CommandPalette({
 
     const settingsEntries: Array<{ tab: SettingsTab; title: string; sub: string }> = [
       { tab: "workspaces", title: "Settings: Workspaces", sub: "Mount & manage repos" },
+      { tab: "playbooks", title: "Settings: Playbooks", sub: "SOPs, autonomy & case law" },
       { tab: "automations", title: "Settings: Automations", sub: "Triggers & manual fire" },
       { tab: "archive", title: "Settings: Archive Search", sub: "FTS5 history" },
     ];
