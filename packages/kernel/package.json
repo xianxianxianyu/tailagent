@@ -1,0 +1,13 @@
+{
+  "name": "@tailagent/kernel",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./omp-rpc-client": "./src/omp-rpc-client.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  }
+}

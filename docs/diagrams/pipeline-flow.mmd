@@ -1,22 +1,26 @@
 flowchart TB
-    S0["1. 人类发声（Chat / Multi-Workspace Room）"] --> Q{"仅查现状或历史结论？"}
-    Q -- "是 · 0 Brain 唤醒" --> A0["Chat 直读 /proc 与 Archive DB 秒答"]
-    Q -- "否 · 需推进任务" --> D1["2. 唤醒 director 治理脑<br/>读 /proc + 上次休眠后人工介入记录"]
+    IN_H["入口 A · 人类发声<br/>Human Room（单工作区 / 跨项目多嘴）"] --> BUS["tailagentd · Unified Room Bus<br/>@mention 门控 · NO_REPLY · max_hops=6"]
+    IN_T["入口 B · 外部确定性事件<br/>Trigger Engine（0 AI：Cron / fswatch / Git / Webhook / room.archived）"] -- "幂等去重 + TriggerEvent 信封" --> BUS
+    IN_B["入口 C · 跨脑协同<br/>Brain-to-Brain Room（如 ProjectA.director ↔ Home.researcher / ProjectB.director）"] --> BUS
+
+    BUS --> Q{"仅查现状或历史结论？"}
+    Q -- "是 · 0 Brain 唤醒" --> A0["chat 直读 tailagent://proc 与 archive 秒答"]
+    Q -- "否 · 需语义决策/推进" --> D1["唤醒目标 Workdir director 治理脑<br/>读 /proc + TriggerEvent + 上次休眠后人工介入记录"]
 
     D1 --> U1{"需求与技术方案<br/>是否已确定？"}
-    U1 -- "不确定" --> B1["派只读脑收敛<br/>researcher / planner<br/>落盘 research.md · plan.json + planHash"]
-    B1 --> G1["3. 人类确认卡片<br/>批准锁定 planHash"]
+    U1 -- "不确定 / 需跨脑求证" --> B1["派只读脑收敛（researcher / planner）<br/>或开 Brain-to-Brain Room 对齐契约<br/>落盘 research.md · plan.json + planHash"]
+    B1 --> G1["纯 UI 决策壳弹 Plan 确认卡<br/>人类批准并锁定 planHash"]
     G1 -- "退回修改" --> B1
 
     U1 -- "已确定 / 续修" --> W1
-    G1 -- "批准" --> W1["4. Kernel 分配 Worktree + 唯一写锁<br/>按需拉起 coder 可写手 (rpc-ui)"]
+    G1 -- "批准" --> W1["Kernel 分配 .tailagent/state/worktrees/ + 唯一写锁<br/>按需拉起 coder 可写手（--mode rpc-ui，worktree.clone=false）"]
 
     W1 --> AP{"触发高危命令 / 受限目录？"}
-    AP -- "是" --> HU["rpc-ui 弹审批卡<br/>人类 Allow / Deny"]
+    AP -- "是" --> HU["omp extension_ui_request 审批卡<br/>人类 Approve / Approve Session / Deny"]
     HU --> W1
-    AP -- "否" --> DEL["5. 落盘 delivery.json<br/>（执行中支持 Panel 热 steer 与 /btw 旁路速问）"]
+    AP -- "否" --> DEL["落盘 .tailagent/state/runs/&lt;id&gt;/delivery.json<br/>（执行中支持 Panel 热 steer 与 /btw 零污染旁路速问）"]
 
-    DEL --> B2["6. Kernel 强制开全新隔离 Session<br/>reviewer 盲审代码 + verifier 源码只读跑验收"]
+    DEL --> B2["Kernel 强制开全新隔离 Session<br/>reviewer 盲审代码 + verifier 源码只读跑验收"]
     B2 --> PASS{"盲审 & 验收双通过？"}
     PASS -- "任一打回" --> W1
-    PASS -- "双通过" --> MRG["7. Kernel 确定性合入（patch-id 验真）<br/>归档摘要入 DB + 高频踩坑编译 TTSR · 释放锁 · Chat 汇报"]
+    PASS -- "双通过" --> MRG["Kernel 确定性合入（patch-id 验真）<br/>归档摘要入 workspace.db + 高频踩坑入 config/caselaw/<br/>释放写锁 · 归档 Room 触发 room.archived · chat 向人汇报"]

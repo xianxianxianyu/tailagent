@@ -1,47 +1,49 @@
 flowchart TB
-    subgraph L1["Layer 1 · 人机前台与多嘴 Room（少 Session · 极轻视图）"]
-        U["人类操作者<br/>居中聊天 + Live Session Panel"]
-        R["Multi-Workspace Room<br/>显式 @mention · NO_REPLY · maxHops=6"]
-        C1["Project A · chat 嘴<br/>@smol · 逻辑常驻/空闲休眠"]
-        C2["Project B · chat 嘴<br/>跨项目 / 跨 Tailnet 节点"]
-        CH["Home · 全局 chat 嘴<br/>跨项目巡检与拉群"]
-        U <--> R
-        R <--> C1
-        R <--> C2
-        R <--> CH
+    subgraph P4["Plane 4 · Pure UI / Decision Shell（零真相 · 零触发器）"]
+        UI["Web App / Desktop Shell / CLI<br/>居中聊天列 + Live Session Panel + 审批 / Plan 确认 / Steer / /btw"]
     end
 
-    subgraph L2["Layer 2 · 脑池（只读业务源码 · 从不确定到确定 · 按需唤醒）"]
-        DIR["director 治理脑 (@plan)<br/>管 Session 语义生命周期与路由"]
-        PLN["planner 规划脑<br/>只读出 plan.json + planHash"]
-        RES["researcher 调研脑<br/>隔离深搜 · research.md"]
-        REV["reviewer 盲审脑<br/>强制全新只读 Session"]
-        VER["verifier 验收脑<br/>强制全新 · 源码只读跑验收"]
-        DIR --> PLN
-        DIR --> RES
-        DIR --> REV
-        DIR --> VER
+    subgraph P3["Plane 3 · Headless Core & Trigger Engine（tailagentd · 启动扫描 .tailagent/ 重建视图）"]
+        TRIG["Trigger Engine（0 AI 逻辑）<br/>Cron · fswatch · Git/PR · Webhook · room.archived"]
+        BUS["Unified Room Bus<br/>Human Rooms · Brain-to-Brain Rooms · Automation Rooms<br/>@mention · TriggerEvent 信封 · NO_REPLY · max_hops=6"]
+        POOL["OmpRpcProcessPool（Protocol v2）<br/>rpc-ui · host_tools(essential) · tailagent:// · TTL 休眠 · open_session(~12ms) · 独占写锁"]
+        TRIG -- "确定性 TriggerEvent 信封" --> BUS
+        BUS <--> POOL
     end
 
-    subgraph L3["Layer 3 · 手池（可写隔离区 · 确定后落地 · 按需多开）"]
-        H1["coder 手 #1 (@default)<br/>独占 Worktree A · 审批 + 脱敏 + TTSR"]
-        H2["coder 手 #2 (@default)<br/>独占 Worktree B · 并行任务"]
-        HX["扩展手槽位<br/>writer / media（同构 Harness）"]
+    subgraph P2["Plane 2 · Execution Runtime & Harnesses（omp v19.9.1 · 无状态模板 · 不感知 Trigger/UI）"]
+        subgraph MOUTH["嘴层 · Mouth（ds flash · deepseek/deepseek-flash）"]
+            CHAT["Workdir / Home · chat<br/>--mode rpc-ui --no-ui · 只读 /proc 与归档"]
+        end
+        subgraph BRAINS["脑池 · Brains（只读业务源码 · neon · google-ai-ultra/gemini-4-neon）"]
+            DIR["director 治理脑<br/>Session 生命周期 + 跨脑 Room 协作"]
+            PLN["planner 规划脑<br/>plan.json + planHash"]
+            RES["researcher 调研脑<br/>隔离深搜 · research.md"]
+            REV["reviewer 盲审脑<br/>强制全新只读 Session"]
+            VER["verifier 验收脑<br/>强制全新 · 源码只读跑验收 (rpc-ui)"]
+            DIR --> PLN
+            DIR --> RES
+            DIR --> REV
+            DIR --> VER
+        end
+        subgraph HANDS["手池 · Hands（可写隔离区 · neon · --mode rpc-ui 无 --no-ui）"]
+            H1["coder 手 #1<br/>独占 Worktree A · worktree.clone=false · 审批 + 脱敏 + TTSR"]
+            H2["coder 手 #2 / 扩展手<br/>独占 Worktree B · 并行任务"]
+        end
+        CHAT -- "submit_intent" --> DIR
+        DIR -- "批准 Plan 后派单落地" --> H1
+        DIR -- "并行任务" --> H2
     end
 
-    subgraph L4["Layer 4 · Kernel 确定性代码内核（0 Token · 100% 确定性）"]
-        POOL["OmpRpcProcessPool (Protocol v2)<br/>rpc-ui · host_tools · tailagent:// · TTL 休眠 · --restore"]
-        FS["runs/&lt;id&gt;/ 过程全量落盘<br/>plan · research · delivery · review · verify · jsonl"]
-        PROC["/proc 实时状态投影<br/>sessions · locks · approvals · fleet"]
-        DB["archive/tailagent.db (SQLite)<br/>血缘树 · 唯一写锁 · 归档摘要 · Case Law"]
-        POOL <--> PROC
-        POOL <--> DB
-        FS -. "摘要与指针入库" .-> DB
+    subgraph P1["Plane 1 · Workspace Truth（唯一真相源 · .git/info/exclude 自动忽略 state/）"]
+        WDIR["&lt;workdir&gt;/.tailagent/<br/>config/ (workspace.yml · harnesses/ · automations/*.yml · caselaw/)<br/>state/ (workspace.db WAL · proc/ · runs/&lt;id&gt;/ · worktrees/)"]
+        HOME["&lt;home&gt;/.tailagent/（同构 Home Workdir）<br/>config/ (registry.yml · 全局 automations/ · harnesses/)<br/>state/ (跨工作区 Rooms · peers · fleet.json · cas/)"]
     end
 
-    C1 -. "只读 /proc 与归档摘要 (0 Brain)" .-> PROC
-    C1 -- "submit_intent" --> DIR
-    L2 -- "批准 Plan 后派单落地" --> L3
-    L2 -- "只读脑落盘产物 (plan/research/review/verify)" --> FS
-    L3 -- "受控进程 · 写锁 · 审批 · 交付落盘" --> POOL
-    L3 --> FS
+    UI <--> BUS
+    UI -. "审批 / Plan / Steer / /btw" .-> POOL
+    POOL <--> P2
+    POOL <--> P1
+    TRIG -. "加载声明式规则" .-> P1
+    CHAT -. "tailagent:// 只读" .-> WDIR
+    P2 -- "落盘产物与 JSONL" --> WDIR
