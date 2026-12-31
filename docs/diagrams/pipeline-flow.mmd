@@ -1,0 +1,22 @@
+flowchart TB
+    S0["1. 人类发声（Chat / Multi-Workspace Room）"] --> Q{"仅查现状或历史结论？"}
+    Q -- "是 · 0 Brain 唤醒" --> A0["Chat 直读 /proc 与 Archive DB 秒答"]
+    Q -- "否 · 需推进任务" --> D1["2. 唤醒 director 治理脑<br/>读 /proc + 上次休眠后人工介入记录"]
+
+    D1 --> U1{"需求与技术方案<br/>是否已确定？"}
+    U1 -- "不确定" --> B1["派只读脑收敛<br/>researcher / planner<br/>落盘 research.md · plan.json + planHash"]
+    B1 --> G1["3. 人类确认卡片<br/>批准锁定 planHash"]
+    G1 -- "退回修改" --> B1
+
+    U1 -- "已确定 / 续修" --> W1
+    G1 -- "批准" --> W1["4. Kernel 分配 Worktree + 唯一写锁<br/>按需拉起 coder 可写手 (rpc-ui)"]
+
+    W1 --> AP{"触发高危命令 / 受限目录？"}
+    AP -- "是" --> HU["rpc-ui 弹审批卡<br/>人类 Allow / Deny"]
+    HU --> W1
+    AP -- "否" --> DEL["5. 落盘 delivery.json<br/>（执行中支持 Panel 热 steer 与 /btw 旁路速问）"]
+
+    DEL --> B2["6. Kernel 强制开全新隔离 Session<br/>reviewer 盲审代码 + verifier 源码只读跑验收"]
+    B2 --> PASS{"盲审 & 验收双通过？"}
+    PASS -- "任一打回" --> W1
+    PASS -- "双通过" --> MRG["7. Kernel 确定性合入（patch-id 验真）<br/>归档摘要入 DB + 高频踩坑编译 TTSR · 释放锁 · Chat 汇报"]

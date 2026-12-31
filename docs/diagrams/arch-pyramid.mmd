@@ -1,0 +1,47 @@
+flowchart TB
+    subgraph L1["Layer 1 · 人机前台与多嘴 Room（少 Session · 极轻视图）"]
+        U["人类操作者<br/>居中聊天 + Live Session Panel"]
+        R["Multi-Workspace Room<br/>显式 @mention · NO_REPLY · maxHops=6"]
+        C1["Project A · chat 嘴<br/>@smol · 逻辑常驻/空闲休眠"]
+        C2["Project B · chat 嘴<br/>跨项目 / 跨 Tailnet 节点"]
+        CH["Home · 全局 chat 嘴<br/>跨项目巡检与拉群"]
+        U <--> R
+        R <--> C1
+        R <--> C2
+        R <--> CH
+    end
+
+    subgraph L2["Layer 2 · 脑池（只读业务源码 · 从不确定到确定 · 按需唤醒）"]
+        DIR["director 治理脑 (@plan)<br/>管 Session 语义生命周期与路由"]
+        PLN["planner 规划脑<br/>只读出 plan.json + planHash"]
+        RES["researcher 调研脑<br/>隔离深搜 · research.md"]
+        REV["reviewer 盲审脑<br/>强制全新只读 Session"]
+        VER["verifier 验收脑<br/>强制全新 · 源码只读跑验收"]
+        DIR --> PLN
+        DIR --> RES
+        DIR --> REV
+        DIR --> VER
+    end
+
+    subgraph L3["Layer 3 · 手池（可写隔离区 · 确定后落地 · 按需多开）"]
+        H1["coder 手 #1 (@default)<br/>独占 Worktree A · 审批 + 脱敏 + TTSR"]
+        H2["coder 手 #2 (@default)<br/>独占 Worktree B · 并行任务"]
+        HX["扩展手槽位<br/>writer / media（同构 Harness）"]
+    end
+
+    subgraph L4["Layer 4 · Kernel 确定性代码内核（0 Token · 100% 确定性）"]
+        POOL["OmpRpcProcessPool (Protocol v2)<br/>rpc-ui · host_tools · tailagent:// · TTL 休眠 · --restore"]
+        FS["runs/&lt;id&gt;/ 过程全量落盘<br/>plan · research · delivery · review · verify · jsonl"]
+        PROC["/proc 实时状态投影<br/>sessions · locks · approvals · fleet"]
+        DB["archive/tailagent.db (SQLite)<br/>血缘树 · 唯一写锁 · 归档摘要 · Case Law"]
+        POOL <--> PROC
+        POOL <--> DB
+        FS -. "摘要与指针入库" .-> DB
+    end
+
+    C1 -. "只读 /proc 与归档摘要 (0 Brain)" .-> PROC
+    C1 -- "submit_intent" --> DIR
+    L2 -- "批准 Plan 后派单落地" --> L3
+    L2 -- "只读脑落盘产物 (plan/research/review/verify)" --> FS
+    L3 -- "受控进程 · 写锁 · 审批 · 交付落盘" --> POOL
+    L3 --> FS
