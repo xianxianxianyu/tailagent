@@ -66,18 +66,28 @@ async function assertNoProcessLevelErrors() {
   );
 }
 
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+const execFileAsync = promisify(execFile);
+
+async function makeMockShBin(bodySh) {
+  const file = path.join(scriptDir, `mock-omp-${++scriptCounter}.sh`);
+  const content = `#!/bin/sh\n[ "$1" = "--warmup" ] && exit 0\n${bodySh}\n`;
+  await writeFile(file, content, "utf8");
+  await chmod(file, 0o755);
+  // Warm up macOS first-exec trust scan before starting tight startupTimeoutMs timers.
+  await execFileAsync(file, ["--warmup"]);
+  return file;
+}
+
 describe("OmpRpcClient — Regression & Hardening Unit Tests", () => {
   it("Defect 1: startup timeout terminates and reaps child process (no zombie PID)", async () => {
-    const stubbornBin = await makeMockOmpBin(`
-      process.on("SIGTERM", () => {});
-      process.stderr.write("ARMED\\n");
-      setInterval(() => {}, 10_000);
-    `);
+    const stubbornBin = await makeMockShBin(`trap '' TERM\necho ARMED >&2\nexec sleep 30`);
 
     const client = new OmpRpcClient({
       ompBin: stubbornBin,
       cwd: scriptDir,
-      startupTimeoutMs: 800,
+      startupTimeoutMs: 600,
     });
     const capturedPid = client.pid;
     assert.equal(typeof capturedPid, "number");
@@ -95,13 +105,11 @@ describe("OmpRpcClient — Regression & Hardening Unit Tests", () => {
 
     // Also verify OmpRpcClient.spawn() reaps a SIGTERM-ignoring child before rejecting
     const pidFile = path.join(scriptDir, "spawn-timeout.pid");
-    const spawnHangBin = await makeMockOmpBin(`
-      process.on("SIGTERM", () => {});
-      require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
-      setInterval(() => {}, 10_000);
-    `);
+    const spawnHangBin = await makeMockShBin(
+      `trap '' TERM\nprintf '%s' "$$" > ${JSON.stringify(pidFile)}\nexec sleep 30`,
+    );
     await assert.rejects(
-      OmpRpcClient.spawn({ ompBin: spawnHangBin, cwd: scriptDir, startupTimeoutMs: 800 }),
+      OmpRpcClient.spawn({ ompBin: spawnHangBin, cwd: scriptDir, startupTimeoutMs: 600 }),
       /Timed out waiting for omp ready frame/,
     );
     const leakedPid = Number.parseInt(

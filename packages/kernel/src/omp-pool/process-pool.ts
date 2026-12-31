@@ -1,0 +1,893 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, readdir, readFile, stat } from "node:fs/promises";
+import path from "node:path";
+import type { KernelEventBus } from "../events/event-bus.ts";
+import {
+  OmpRpcClient,
+  type OmpRpcSpawnOptions,
+  type RpcExtensionUiRequestFrame,
+  type RpcHostToolCallFrame,
+  type RpcHostToolDefinition,
+  type RpcHostUriRequestFrame,
+  type RpcOutboundFrame,
+} from "../omp-rpc-client.ts";
+import { renderSystemPrompt } from "../prompts/system-prompts.ts";
+import type {
+  ApprovalDecision,
+  PendingApproval,
+  SessionRecord,
+  TodoItem,
+} from "../types.ts";
+import {
+  removeProcPendingApproval,
+  writeProcPendingApproval,
+  writeProcSessionSnapshot,
+} from "../workspace/proc-writer.ts";
+import type { TailagentUriProvider } from "../workspace/uri-provider.ts";
+import type { MountedWorkspace, WorkspaceManager } from "../workspace/workspace-manager.ts";
+import {
+  buildHarnessSpawnOptions,
+  HARNESS_PROFILES,
+  splitModelSelector,
+} from "./harnesses.ts";
+import { getHostToolsForRole } from "./host-tools.ts";
+
+export interface HostToolExecutionContext {
+  session: SessionRecord;
+  workspace: MountedWorkspace;
+  toolName: string;
+  arguments: Record<string, unknown>;
+}
+
+export type HostToolDispatcher = (
+  ctx: HostToolExecutionContext,
+) => Promise<{ text: string; isError?: boolean; details?: Record<string, unknown> }>;
+
+export interface OmpClientLike {
+  readonly pid: number | undefined;
+  onFrame(handler: (frame: RpcOutboundFrame) => void | Promise<void>): () => void;
+  onHostToolCall(
+    toolName: string,
+    handler: (frame: RpcHostToolCallFrame) => Promise<void> | void,
+  ): void;
+  onHostUriRequest(handler: (frame: RpcHostUriRequestFrame) => Promise<void> | void): void;
+  onExtensionUiRequest(handler: (frame: RpcExtensionUiRequestFrame) => Promise<void> | void): void;
+  negotiateProtocol(protocolVersion?: number): Promise<{ protocolVersion: number }>;
+  setEventFilter(
+    events: string[] | null,
+    messageUpdates?: "full" | "delta",
+  ): Promise<{ events: string[] | null; messageUpdates?: string }>;
+  openSession(params: {
+    sessionDir?: string;
+    sessionId?: string;
+    provider?: string;
+    modelId?: string;
+  }): Promise<{ cancelled: boolean; resumed: boolean; sessionId?: string; sessionFile?: string }>;
+  setHostTools(tools: RpcHostToolDefinition[]): Promise<{ toolNames: string[] }>;
+  setHostUriSchemes(
+    schemes: Array<{ scheme: string; description: string; writable?: boolean; immutable?: boolean }>,
+  ): Promise<{ schemes: string[] }>;
+  promptAndWait(
+    message: string,
+    options?: {
+      streamingBehavior?: "steer" | "followUp";
+      timeoutMs?: number;
+      waitForSettled?: boolean;
+    },
+  ): Promise<{
+    assistantText: string | null;
+    settled: boolean;
+    events: RpcOutboundFrame[];
+  }>;
+  btwAndWait(
+    question: string,
+    options?: { recordId?: string; inject?: boolean; timeoutMs?: number },
+  ): Promise<{
+    deltas: string[];
+    finalRecord: {
+      id: string;
+      question: string;
+      answer: string;
+      status: string;
+      error?: string;
+    };
+  }>;
+  steer(message: string): Promise<unknown>;
+  abort(): Promise<void>;
+  getSessionStats(): Promise<Record<string, unknown>>;
+  sendHostToolResult(
+    id: string,
+    text: string,
+    options?: { isError?: boolean; details?: Record<string, unknown> },
+  ): void;
+  sendHostUriResult(
+    id: string,
+    payload: {
+      content?: string;
+      contentType?: "text/plain" | "text/markdown" | "application/json";
+      notes?: string[];
+      immutable?: boolean;
+      isError?: boolean;
+      error?: string;
+    },
+  ): void;
+  sendExtensionUiResponse(payload: Record<string, unknown>): void;
+  close(timeoutMs?: number): Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+}
+
+export type OmpClientFactory = (
+  options: OmpRpcSpawnOptions,
+  session: SessionRecord,
+) => Promise<OmpClientLike>;
+
+export interface OmpRpcProcessPoolOptions {
+  workspaceManager: WorkspaceManager;
+  eventBus: KernelEventBus;
+  uriProvider: TailagentUriProvider;
+  ompBin?: string;
+  clientFactory?: OmpClientFactory;
+  idleTtlOverrideMs?: number;
+}
+
+interface PooledEntry {
+  sessionId: string;
+  workspaceSlug: string;
+  client: OmpClientLike;
+  settled: boolean;
+  busy: boolean;
+  idleTimer: NodeJS.Timeout | null;
+  unsubscribeFrame: () => void;
+  pendingApprovalIds: Set<string>;
+}
+
+async function hasExistingJsonlSession(sessionDir: string): Promise<boolean> {
+  try {
+    const entries = await readdir(sessionDir);
+    return entries.some((name) => name.endsWith(".jsonl"));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Reads main conversation messages from an omp session directory's latest JSONL file,
+ * strictly filtering on `entry.type === "message"` (per Phase 0 Probe 4 so `/btw`
+ * telemetry `model_usage` records never leak into message views).
+ */
+export async function readSessionMessagesFromJsonl(
+  sessionDir: string,
+  limit = 100,
+): Promise<Array<Record<string, unknown>>> {
+  let entries: string[];
+  try {
+    entries = await readdir(sessionDir);
+  } catch {
+    return [];
+  }
+  const jsonls = entries.filter((name) => name.endsWith(".jsonl"));
+  if (jsonls.length === 0) return [];
+
+  const withMtime = await Promise.all(
+    jsonls.map(async (name) => {
+      const full = path.join(sessionDir, name);
+      const st = await stat(full);
+      return { full, mtimeMs: st.mtimeMs };
+    }),
+  );
+  withMtime.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const latest = withMtime[0]!;
+  const content = await readFile(latest.full, "utf8");
+  const messages: Array<Record<string, unknown>> = [];
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed.type === "message") {
+        messages.push(parsed);
+      }
+    } catch {
+      // Ignore partial/malformed trailing lines.
+    }
+  }
+  return messages.slice(-limit);
+}
+
+function extractUsageFromStats(stats: Record<string, unknown>): {
+  tokenIn: number;
+  tokenOut: number;
+  costUsd: number;
+} {
+  const tokens = (stats.tokens ?? {}) as Record<string, unknown>;
+  const tokenIn = Number(tokens.input ?? tokens.inputTokens ?? stats.inputTokens ?? 0) || 0;
+  const tokenOut = Number(tokens.output ?? tokens.outputTokens ?? stats.outputTokens ?? 0) || 0;
+  const rawCost = stats.cost;
+  let costUsd = 0;
+  if (typeof rawCost === "number") {
+    costUsd = rawCost;
+  } else if (rawCost && typeof rawCost === "object") {
+    costUsd = Number((rawCost as Record<string, unknown>).total ?? 0) || 0;
+  }
+  return { tokenIn, tokenOut, costUsd };
+}
+
+export class OmpRpcProcessPool {
+  private readonly workspaceManager: WorkspaceManager;
+  private readonly eventBus: KernelEventBus;
+  private readonly uriProvider: TailagentUriProvider;
+  private readonly ompBin?: string;
+  private readonly clientFactory: OmpClientFactory;
+  private readonly idleTtlOverrideMs?: number;
+
+  private readonly entries = new Map<string, PooledEntry>();
+  private readonly spawnInFlight = new Map<string, Promise<PooledEntry>>();
+  private readonly promptQueues = new Map<string, Promise<void>>();
+  private readonly pendingApprovals = new Map<
+    string,
+    { approval: PendingApproval; workspace: MountedWorkspace }
+  >();
+  private hostToolDispatcher: HostToolDispatcher | null = null;
+  private shuttingDown = false;
+
+  constructor(options: OmpRpcProcessPoolOptions) {
+    this.workspaceManager = options.workspaceManager;
+    this.eventBus = options.eventBus;
+    this.uriProvider = options.uriProvider;
+    this.ompBin = options.ompBin;
+    this.idleTtlOverrideMs = options.idleTtlOverrideMs;
+    this.clientFactory =
+      options.clientFactory ??
+      (async (spawnOpts) => {
+        const { client } = await OmpRpcClient.spawn(spawnOpts);
+        return client;
+      });
+  }
+
+  setHostToolDispatcher(dispatcher: HostToolDispatcher): void {
+    this.hostToolDispatcher = dispatcher;
+  }
+
+  isRunning(sessionId: string): boolean {
+    return this.entries.has(sessionId);
+  }
+
+  listPendingApprovals(workspaceSlug?: string): PendingApproval[] {
+    const out: PendingApproval[] = [];
+    for (const item of this.pendingApprovals.values()) {
+      if (!workspaceSlug || item.approval.workspaceSlug === workspaceSlug) {
+        out.push(item.approval);
+      }
+    }
+    return out.sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  getPendingApproval(approvalId: string): PendingApproval | null {
+    return this.pendingApprovals.get(approvalId)?.approval ?? null;
+  }
+
+  async ensureRunning(
+    sessionId: string,
+    extra?: { runDir?: string; worktreePath?: string; planHash?: string },
+  ): Promise<PooledEntry> {
+    const existing = this.entries.get(sessionId);
+    if (existing) {
+      this.clearIdleTimer(existing);
+      return existing;
+    }
+
+    const inFlight = this.spawnInFlight.get(sessionId);
+    if (inFlight) return inFlight;
+
+    const promise = this.spawnAndInitialize(sessionId, extra).finally(() => {
+      this.spawnInFlight.delete(sessionId);
+    });
+    this.spawnInFlight.set(sessionId, promise);
+    return promise;
+  }
+
+  private async spawnAndInitialize(
+    sessionId: string,
+    extra?: { runDir?: string; worktreePath?: string; planHash?: string },
+  ): Promise<PooledEntry> {
+    const found = this.workspaceManager.findSessionOwner(sessionId);
+    if (!found) {
+      throw new Error(`Cannot spawn unknown session: ${sessionId}`);
+    }
+    const { workspace, session } = found;
+    const profile = HARNESS_PROFILES[session.role];
+
+    await mkdir(session.ompSessionPath, { recursive: true });
+    const resuming = await hasExistingJsonlSession(session.ompSessionPath);
+
+    await this.updateSessionAndEmit(workspace, session.id, {
+      physicalState: "spawning",
+    });
+
+    const systemPrompt = renderSystemPrompt(session.role, {
+      workspaceName: workspace.workdir.name,
+      workspaceSlug: workspace.workdir.slug,
+      runId: session.runId ?? undefined,
+      runDir:
+        extra?.runDir ??
+        (session.runId ? path.join(workspace.workdir.layout.runsDir, session.runId) : undefined),
+      worktreePath: extra?.worktreePath ?? session.workdirPath,
+      planHash: extra?.planHash,
+    });
+
+    const modelOverride = workspace.config.modelOverrides?.[session.role];
+    const spawnOpts = buildHarnessSpawnOptions({
+      role: session.role,
+      cwd: session.workdirPath,
+      sessionDir: session.ompSessionPath,
+      securityOverlayPath: workspace.workdir.layout.securityOverlayPath,
+      systemPrompt,
+      modelOverride,
+      ompBin: this.ompBin,
+    });
+
+    let client: OmpClientLike;
+    try {
+      client = await this.clientFactory(spawnOpts, session);
+    } catch (err) {
+      await this.updateSessionAndEmit(workspace, session.id, {
+        physicalState: "crashed",
+      });
+      throw err;
+    }
+
+    try {
+      await client.negotiateProtocol(2);
+      await client.setEventFilter(null, "delta");
+
+      if (resuming) {
+        const { provider, modelId } = splitModelSelector(
+          modelOverride ?? profile.defaultModel,
+        );
+        await client.openSession({
+          sessionDir: session.ompSessionPath,
+          provider,
+          modelId,
+        });
+      }
+
+      const hostTools = getHostToolsForRole(session.role);
+      if (hostTools.length > 0) {
+        await client.setHostTools(hostTools);
+        for (const tool of hostTools) {
+          client.onHostToolCall(tool.name, async (frame) => {
+            await this.handleHostToolCall(workspace, session.id, client, frame);
+          });
+        }
+      }
+
+      await client.setHostUriSchemes([
+        {
+          scheme: "tailagent",
+          description:
+            "Read-only TailAgent workspace proc snapshots, room tails, run manifests, artifacts, diffs, archive search, and case law.",
+          writable: false,
+        },
+      ]);
+
+      client.onHostUriRequest(async (frame) => {
+        if (frame.operation !== "read") {
+          client.sendHostUriResult(frame.id, {
+            isError: true,
+            error: "tailagent:// URIs are strictly read-only",
+          });
+          return;
+        }
+        const res = await this.uriProvider.resolve(frame.url, workspace.workdir.slug);
+        client.sendHostUriResult(frame.id, res);
+      });
+
+      const entry: PooledEntry = {
+        sessionId: session.id,
+        workspaceSlug: workspace.workdir.slug,
+        client,
+        settled: true,
+        busy: false,
+        idleTimer: null,
+        unsubscribeFrame: () => {},
+        pendingApprovalIds: new Set(),
+      };
+
+      client.onExtensionUiRequest(async (frame) => {
+        await this.handleExtensionUiRequest(workspace, entry, frame);
+      });
+
+      entry.unsubscribeFrame = client.onFrame((frame) => {
+        this.handleOutboundFrame(workspace, entry, frame);
+      });
+
+      this.entries.set(session.id, entry);
+      await this.updateSessionAndEmit(workspace, session.id, {
+        physicalState: "idle",
+      });
+      return entry;
+    } catch (err) {
+      await client.close(1_000).catch(() => {});
+      await this.updateSessionAndEmit(workspace, session.id, {
+        physicalState: "crashed",
+      });
+      throw err;
+    }
+  }
+
+  async prompt(
+    sessionId: string,
+    message: string,
+    options?: {
+      timeoutMs?: number;
+      runDir?: string;
+      worktreePath?: string;
+      planHash?: string;
+    },
+  ): Promise<{ assistantText: string | null; settled: boolean }> {
+    // Serialize concurrent turns per sessionId so a wake (e.g., human confirming a plan
+    // right as director finishes request_plan_confirm) queues cleanly until session_settled.
+    const previous = this.promptQueues.get(sessionId) ?? Promise.resolve();
+    const gate = Promise.withResolvers<void>();
+    const tail = previous.then(() => gate.promise);
+    this.promptQueues.set(sessionId, tail);
+
+    await previous;
+    try {
+      return await this.executePrompt(sessionId, message, options);
+    } finally {
+      gate.resolve();
+      if (this.promptQueues.get(sessionId) === tail) {
+        this.promptQueues.delete(sessionId);
+      }
+    }
+  }
+
+  private async executePrompt(
+    sessionId: string,
+    message: string,
+    options?: {
+      timeoutMs?: number;
+      runDir?: string;
+      worktreePath?: string;
+      planHash?: string;
+    },
+  ): Promise<{ assistantText: string | null; settled: boolean }> {
+    const found = this.workspaceManager.findSessionOwner(sessionId);
+    if (!found) throw new Error(`Session not found: ${sessionId}`);
+    const { workspace } = found;
+
+    const entry = await this.ensureRunning(sessionId, options);
+    this.clearIdleTimer(entry);
+    entry.busy = true;
+    entry.settled = false;
+
+    await this.updateSessionAndEmit(workspace, sessionId, {
+      physicalState: "running",
+    });
+
+    try {
+      const defaultTimeoutMs = found.session.role === "director" ? 480_000 : 240_000;
+      const result = await entry.client.promptAndWait(message, {
+        timeoutMs: options?.timeoutMs ?? defaultTimeoutMs,
+        waitForSettled: true,
+      });
+
+      entry.settled = result.settled;
+      entry.busy = false;
+
+      // Record exact usage telemetry from omp stats (tokenBudget = unlimited).
+      try {
+        const stats = await entry.client.getSessionStats();
+        if (this.shuttingDown || workspace.db.isClosed()) {
+          return { assistantText: result.assistantText, settled: result.settled };
+        }
+        const usage = extractUsageFromStats(stats);
+        const updated = workspace.db.updateSessionStates(sessionId, {
+          physicalState: "idle",
+          tokenIn: usage.tokenIn,
+          tokenOut: usage.tokenOut,
+          costUsd: usage.costUsd,
+        });
+        if (updated) {
+          await writeProcSessionSnapshot(workspace.workdir.layout, updated);
+          this.eventBus.emit({
+            type: "usage",
+            sessionId,
+            workspaceSlug: workspace.workdir.slug,
+            tokenIn: updated.tokenIn,
+            tokenOut: updated.tokenOut,
+            costUsd: updated.costUsd,
+            timestamp: Date.now(),
+          });
+          this.eventBus.emit({
+            type: "session_state",
+            sessionId,
+            workspaceSlug: workspace.workdir.slug,
+            semanticState: updated.semanticState,
+            physicalState: updated.physicalState,
+            timestamp: Date.now(),
+          });
+        }
+      } catch {
+        await this.updateSessionAndEmit(workspace, sessionId, {
+          physicalState: "idle",
+        });
+      }
+
+      if (entry.settled) {
+        this.scheduleIdleHibernation(workspace, entry);
+      }
+
+      return {
+        assistantText: result.assistantText,
+        settled: result.settled,
+      };
+    } catch (err) {
+      entry.busy = false;
+      if (!this.shuttingDown && !workspace.db.isClosed()) {
+        await this.updateSessionAndEmit(workspace, sessionId, {
+          physicalState: "idle",
+        });
+      }
+      throw err;
+    }
+  }
+
+  async steer(sessionId: string, message: string, actor = "human"): Promise<{ delivered: boolean }> {
+    const found = this.workspaceManager.findSessionOwner(sessionId);
+    if (!found) throw new Error(`Session not found: ${sessionId}`);
+    const { workspace, session } = found;
+
+    workspace.db.insertHumanIntervention({
+      id: `hi_${randomUUID().slice(0, 12)}`,
+      sessionId,
+      kind: "direct_steer",
+      payload: { message },
+      decision: { steered: true },
+      actor,
+      createdAt: Date.now(),
+      resolvedAt: Date.now(),
+      consumedByDirectorAt: null,
+    });
+    await writeProcSessionSnapshot(workspace.workdir.layout, session, {
+      humanIntervened: true,
+    });
+
+    const entry = this.entries.get(sessionId);
+    if (!entry) {
+      return { delivered: false };
+    }
+    await entry.client.steer(message);
+    return { delivered: true };
+  }
+
+  async btw(
+    sessionId: string,
+    question: string,
+    timeoutMs = 60_000,
+  ): Promise<{ answer: string; deltas: string[]; status: string }> {
+    const entry = await this.ensureRunning(sessionId);
+    const res = await entry.client.btwAndWait(question, {
+      inject: false,
+      timeoutMs,
+    });
+    return {
+      answer: res.finalRecord.answer,
+      deltas: res.deltas,
+      status: res.finalRecord.status,
+    };
+  }
+
+  async abort(sessionId: string, actor = "human"): Promise<{ aborted: boolean }> {
+    const found = this.workspaceManager.findSessionOwner(sessionId);
+    if (!found) throw new Error(`Session not found: ${sessionId}`);
+    const { workspace } = found;
+
+    workspace.db.insertHumanIntervention({
+      id: `hi_${randomUUID().slice(0, 12)}`,
+      sessionId,
+      kind: "abort",
+      payload: {},
+      decision: { aborted: true },
+      actor,
+      createdAt: Date.now(),
+      resolvedAt: Date.now(),
+      consumedByDirectorAt: null,
+    });
+
+    const entry = this.entries.get(sessionId);
+    if (!entry) return { aborted: false };
+    await entry.client.abort();
+    return { aborted: true };
+  }
+
+  async hibernate(sessionId: string, options?: { force?: boolean }): Promise<boolean> {
+    const entry = this.entries.get(sessionId);
+    if (!entry) return false;
+    if (!options?.force && (!entry.settled || entry.busy || entry.pendingApprovalIds.size > 0)) {
+      throw new Error(
+        `Refusing to hibernate session ${sessionId} before session_settled (busy=${entry.busy}, settled=${entry.settled}, pendingApprovals=${entry.pendingApprovalIds.size})`,
+      );
+    }
+    this.clearIdleTimer(entry);
+    entry.unsubscribeFrame();
+    this.entries.delete(sessionId);
+
+    for (const approvalId of entry.pendingApprovalIds) {
+      const pending = this.pendingApprovals.get(approvalId);
+      if (pending) {
+        this.pendingApprovals.delete(approvalId);
+        await removeProcPendingApproval(pending.workspace.workdir.layout, approvalId);
+      }
+    }
+
+    await entry.client.close(2_000).catch(() => {});
+
+    const found = this.workspaceManager.findSessionOwner(sessionId);
+    if (found) {
+      await this.updateSessionAndEmit(found.workspace, sessionId, {
+        physicalState: "hibernated",
+      });
+    }
+    return true;
+  }
+
+  async resolveApproval(
+    approvalId: string,
+    decision: ApprovalDecision,
+  ): Promise<PendingApproval> {
+    const record = this.pendingApprovals.get(approvalId);
+    if (!record) {
+      throw new Error(`Pending approval not found: ${approvalId}`);
+    }
+    const { approval, workspace } = record;
+    const entry = this.entries.get(approval.sessionId);
+
+    this.pendingApprovals.delete(approvalId);
+    entry?.pendingApprovalIds.delete(approvalId);
+
+    const payload: Record<string, unknown> = { id: approval.rpcRequestId };
+    if (decision.cancelled) {
+      payload.cancelled = true;
+    } else if (approval.method === "confirm") {
+      payload.confirmed = decision.value !== "Deny" && decision.value !== "false";
+    } else if (decision.value !== undefined) {
+      payload.value = decision.value;
+    } else {
+      payload.value = "Deny";
+    }
+
+    if (entry) {
+      entry.client.sendExtensionUiResponse(payload);
+    }
+
+    workspace.db.resolveHumanIntervention(
+      approvalId,
+      { value: decision.value, cancelled: Boolean(decision.cancelled) },
+      decision.actor ?? "human",
+    );
+    await removeProcPendingApproval(workspace.workdir.layout, approvalId);
+
+    await this.updateSessionAndEmit(workspace, approval.sessionId, {
+      semanticState: "active",
+    });
+
+    this.eventBus.emit({
+      type: "approval_resolved",
+      approvalId,
+      sessionId: approval.sessionId,
+      decision,
+      timestamp: Date.now(),
+    });
+    return approval;
+  }
+
+  async shutdownAll(): Promise<void> {
+    this.shuttingDown = true;
+    const ids = Array.from(this.entries.keys());
+    await Promise.all(ids.map((id) => this.hibernate(id, { force: true }).catch(() => {})));
+    const pendingQueues = Array.from(this.promptQueues.values());
+    if (pendingQueues.length > 0) {
+      const timeout = Promise.withResolvers<void>();
+      const timer = setTimeout(() => timeout.resolve(), 500);
+      timer.unref?.();
+      await Promise.race([Promise.allSettled(pendingQueues), timeout.promise]);
+      clearTimeout(timer);
+    }
+  }
+
+  private async handleHostToolCall(
+    workspace: MountedWorkspace,
+    sessionId: string,
+    client: OmpClientLike,
+    frame: RpcHostToolCallFrame,
+  ): Promise<void> {
+    const session = workspace.db.getSession(sessionId);
+    if (!session || !this.hostToolDispatcher) {
+      client.sendHostToolResult(frame.id, `No host tool dispatcher registered for ${frame.toolName}`, {
+        isError: true,
+      });
+      return;
+    }
+    try {
+      const result = await this.hostToolDispatcher({
+        session,
+        workspace,
+        toolName: frame.toolName,
+        arguments: frame.arguments ?? {},
+      });
+      client.sendHostToolResult(frame.id, result.text, {
+        isError: result.isError,
+        details: result.details,
+      });
+    } catch (err) {
+      client.sendHostToolResult(
+        frame.id,
+        err instanceof Error ? err.message : String(err),
+        { isError: true },
+      );
+    }
+  }
+
+  private async handleExtensionUiRequest(
+    workspace: MountedWorkspace,
+    entry: PooledEntry,
+    frame: RpcExtensionUiRequestFrame,
+  ): Promise<void> {
+    const session = workspace.db.getSession(entry.sessionId);
+    const approvalId = `appr_${randomUUID().slice(0, 12)}`;
+    const approval: PendingApproval = {
+      id: approvalId,
+      sessionId: entry.sessionId,
+      workdirId: workspace.workdir.id,
+      workspaceSlug: workspace.workdir.slug,
+      runId: session?.runId ?? null,
+      rpcRequestId: frame.id,
+      method: frame.method,
+      title: frame.title ?? frame.message ?? `Approval required (${frame.method})`,
+      ...(frame.message ? { message: frame.message } : {}),
+      options: Array.isArray(frame.options) ? frame.options : ["Approve", "Deny"],
+      ...(frame.toolCallId ? { toolCallId: frame.toolCallId } : {}),
+      approval: frame.approval !== false,
+      createdAt: Date.now(),
+    };
+
+    this.pendingApprovals.set(approvalId, { approval, workspace });
+    entry.pendingApprovalIds.add(approvalId);
+
+    workspace.db.insertHumanIntervention({
+      id: approvalId,
+      sessionId: entry.sessionId,
+      kind: frame.method === "ask" ? "ask_form" : "approval",
+      payload: approval as unknown as Record<string, unknown>,
+      decision: null,
+      actor: "pending",
+      createdAt: approval.createdAt,
+      resolvedAt: null,
+      consumedByDirectorAt: null,
+    });
+
+    await writeProcPendingApproval(workspace.workdir.layout, approval);
+    await this.updateSessionAndEmit(workspace, entry.sessionId, {
+      semanticState: "waiting_human",
+    });
+
+    const now = Date.now();
+    this.eventBus.emit({
+      type: "extension_ui_request",
+      approval,
+      timestamp: now,
+    });
+    this.eventBus.emit({
+      type: "approval_pending",
+      approval,
+      timestamp: now,
+    });
+  }
+
+  private handleOutboundFrame(
+    workspace: MountedWorkspace,
+    entry: PooledEntry,
+    frame: RpcOutboundFrame,
+  ): void {
+    if (frame.type === "message_update") {
+      const evt = (frame as Record<string, unknown>).assistantMessageEvent as
+        | Record<string, unknown>
+        | undefined;
+      const delta = typeof evt?.delta === "string" ? evt.delta : null;
+      if (delta) {
+        this.eventBus.emit({
+          type: "delta",
+          sessionId: entry.sessionId,
+          workspaceSlug: workspace.workdir.slug,
+          delta,
+          timestamp: Date.now(),
+        });
+      }
+      return;
+    }
+
+    if (frame.type === "todo_updated") {
+      if (this.shuttingDown || workspace.db.isClosed()) return;
+      const rawTodos = (frame as Record<string, unknown>).todos;
+      const todos = normalizeTodos(rawTodos);
+      const updated = workspace.db.updateSessionStates(entry.sessionId, { todos });
+      if (updated) {
+        void writeProcSessionSnapshot(workspace.workdir.layout, updated);
+      }
+      this.eventBus.emit({
+        type: "todo_updated",
+        sessionId: entry.sessionId,
+        workspaceSlug: workspace.workdir.slug,
+        todos,
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    if (frame.type === "session_settled") {
+      entry.settled = true;
+      if (!entry.busy) {
+        this.scheduleIdleHibernation(workspace, entry);
+      }
+    }
+  }
+
+  private scheduleIdleHibernation(workspace: MountedWorkspace, entry: PooledEntry): void {
+    this.clearIdleTimer(entry);
+    const session = workspace.db.getSession(entry.sessionId);
+    if (!session) return;
+    const ttl = this.idleTtlOverrideMs ?? HARNESS_PROFILES[session.role].idleTtlMs;
+    if (ttl <= 0) return;
+    entry.idleTimer = setTimeout(() => {
+      entry.idleTimer = null;
+      if (entry.settled && !entry.busy && entry.pendingApprovalIds.size === 0) {
+        void this.hibernate(entry.sessionId).catch(() => {});
+      }
+    }, ttl);
+    entry.idleTimer.unref?.();
+  }
+
+  private clearIdleTimer(entry: PooledEntry): void {
+    if (entry.idleTimer !== null) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+  }
+
+  private async updateSessionAndEmit(
+    workspace: MountedWorkspace,
+    sessionId: string,
+    patch: Parameters<MountedWorkspace["db"]["updateSessionStates"]>[1],
+  ): Promise<void> {
+    if (this.shuttingDown || workspace.db.isClosed()) return;
+    const updated = workspace.db.updateSessionStates(sessionId, patch);
+    if (!updated) return;
+    await writeProcSessionSnapshot(workspace.workdir.layout, updated);
+    this.eventBus.emit({
+      type: "session_state",
+      sessionId: updated.id,
+      workspaceSlug: workspace.workdir.slug,
+      semanticState: updated.semanticState,
+      physicalState: updated.physicalState,
+      timestamp: Date.now(),
+    });
+  }
+}
+
+function normalizeTodos(raw: unknown): TodoItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: TodoItem[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const content = String(rec.content ?? rec.title ?? rec.text ?? "").trim();
+    if (!content) continue;
+    out.push({
+      ...(typeof rec.id === "string" ? { id: rec.id } : {}),
+      content,
+      status: typeof rec.status === "string" ? rec.status : "pending",
+    });
+  }
+  return out;
+}

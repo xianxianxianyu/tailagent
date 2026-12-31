@@ -1,0 +1,179 @@
+import type { OmpRpcSpawnOptions } from "../omp-rpc-client.ts";
+import type { AgentRole, HarnessProfile } from "../types.ts";
+
+export const DEFAULT_CHAT_MODEL = "deepseek/deepseek-flash";
+export const DEFAULT_BRAIN_HAND_MODEL = "google-ai-ultra/gemini-4-neon";
+
+/**
+ * Verified omp v19.9.1 harness profiles (per docs/PHASE0-PROBE-REPORT.md & docs/SPEC.md §2.2).
+ * - Token budget is unlimited (never pass --max-cost).
+ * - Approval-gated roles (coder, verifier, writer, media) MUST omit --no-ui so extension_ui_request works.
+ * - All roles force worktree.clone: false via --config overlay and strict isolation flags.
+ */
+export const HARNESS_PROFILES: Record<AgentRole, HarnessProfile> = {
+  chat: {
+    role: "chat",
+    layer: "mouth",
+    defaultModel: DEFAULT_CHAT_MODEL,
+    thinkingLevel: "low",
+    mode: "rpc-ui",
+    noUi: true,
+    noTools: true,
+    tools: ["read"],
+    worktreeClone: false,
+    tokenBudget: "unlimited",
+    idleTtlMs: 15 * 60_000,
+  },
+  director: {
+    role: "director",
+    layer: "brain",
+    defaultModel: DEFAULT_BRAIN_HAND_MODEL,
+    thinkingLevel: "medium",
+    mode: "rpc-ui",
+    noUi: true,
+    noTools: true,
+    tools: ["read", "glob", "grep"],
+    worktreeClone: false,
+    tokenBudget: "unlimited",
+    idleTtlMs: 5 * 60_000,
+  },
+  planner: {
+    role: "planner",
+    layer: "brain",
+    defaultModel: DEFAULT_BRAIN_HAND_MODEL,
+    thinkingLevel: "medium",
+    mode: "rpc-ui",
+    noUi: true,
+    tools: ["read", "glob", "grep", "lsp"],
+    worktreeClone: false,
+    tokenBudget: "unlimited",
+    idleTtlMs: 0,
+  },
+  researcher: {
+    role: "researcher",
+    layer: "brain",
+    defaultModel: DEFAULT_BRAIN_HAND_MODEL,
+    thinkingLevel: "medium",
+    mode: "rpc-ui",
+    noUi: true,
+    tools: ["web_search", "read", "write"],
+    worktreeClone: false,
+    tokenBudget: "unlimited",
+    idleTtlMs: 0,
+  },
+  reviewer: {
+    role: "reviewer",
+    layer: "brain",
+    defaultModel: DEFAULT_BRAIN_HAND_MODEL,
+    thinkingLevel: "medium",
+    mode: "rpc-ui",
+    noUi: true,
+    tools: ["read", "glob", "grep", "lsp"],
+    worktreeClone: false,
+    tokenBudget: "unlimited",
+    idleTtlMs: 0,
+  },
+  verifier: {
+    role: "verifier",
+    layer: "brain",
+    defaultModel: DEFAULT_BRAIN_HAND_MODEL,
+    thinkingLevel: "medium",
+    mode: "rpc-ui",
+    noUi: false, // Critical Phase 0 finding: NO --no-ui so approval works
+    tools: ["read", "glob", "grep", "bash"],
+    approvalMode: "always-ask-cached",
+    worktreeClone: false,
+    tokenBudget: "unlimited",
+    idleTtlMs: 0,
+  },
+  coder: {
+    role: "coder",
+    layer: "hand",
+    defaultModel: DEFAULT_BRAIN_HAND_MODEL,
+    thinkingLevel: "medium",
+    mode: "rpc-ui",
+    noUi: false, // Critical Phase 0 finding: NO --no-ui so approval works
+    tools: ["read", "edit", "write", "bash", "glob", "grep", "ast_edit", "lsp", "todo"],
+    approvalMode: "always-ask-cached",
+    worktreeClone: false,
+    tokenBudget: "unlimited",
+    idleTtlMs: 10 * 60_000,
+  },
+  writer: {
+    role: "writer",
+    layer: "hand",
+    defaultModel: DEFAULT_BRAIN_HAND_MODEL,
+    thinkingLevel: "medium",
+    mode: "rpc-ui",
+    noUi: false,
+    tools: ["read", "write", "edit", "glob"],
+    approvalMode: "always-ask-cached",
+    worktreeClone: false,
+    tokenBudget: "unlimited",
+    idleTtlMs: 5 * 60_000,
+  },
+  media: {
+    role: "media",
+    layer: "hand",
+    defaultModel: DEFAULT_BRAIN_HAND_MODEL,
+    thinkingLevel: "medium",
+    mode: "rpc-ui",
+    noUi: false,
+    tools: ["read", "write", "eval"],
+    approvalMode: "always-ask-cached",
+    worktreeClone: false,
+    tokenBudget: "unlimited",
+    idleTtlMs: 5 * 60_000,
+  },
+};
+
+export function splitModelSelector(selector: string): { provider: string; modelId: string } {
+  const slash = selector.indexOf("/");
+  if (slash === -1) {
+    return { provider: "google-ai-ultra", modelId: selector };
+  }
+  return {
+    provider: selector.slice(0, slash),
+    modelId: selector.slice(slash + 1),
+  };
+}
+
+export interface BuildSpawnOptionsInput {
+  role: AgentRole;
+  cwd: string;
+  sessionDir: string;
+  securityOverlayPath: string;
+  systemPrompt: string;
+  modelOverride?: string;
+  thinkingOverride?: string;
+  ompBin?: string;
+  extraConfigPaths?: string[];
+  startupTimeoutMs?: number;
+}
+
+export function buildHarnessSpawnOptions(input: BuildSpawnOptionsInput): OmpRpcSpawnOptions {
+  const profile = HARNESS_PROFILES[input.role];
+  const configPaths = [input.securityOverlayPath, ...(input.extraConfigPaths ?? [])];
+  const extraArgs: string[] = ["--no-title", "--system-prompt", input.systemPrompt];
+
+  return {
+    ...(input.ompBin ? { ompBin: input.ompBin } : {}),
+    cwd: input.cwd,
+    mode: profile.mode,
+    noUi: profile.noUi,
+    noExtensions: true,
+    noSkills: true,
+    noRules: true,
+    noContextFiles: true,
+    onlyMcp: "",
+    ...(profile.noTools ? { noTools: true } : {}),
+    tools: [...profile.tools],
+    sessionDir: input.sessionDir,
+    model: input.modelOverride ?? profile.defaultModel,
+    thinking: input.thinkingOverride ?? profile.thinkingLevel,
+    ...(profile.approvalMode ? { approvalMode: profile.approvalMode } : {}),
+    configPaths,
+    extraArgs,
+    ...(input.startupTimeoutMs ? { startupTimeoutMs: input.startupTimeoutMs } : {}),
+  };
+}

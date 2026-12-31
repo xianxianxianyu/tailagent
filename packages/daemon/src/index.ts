@@ -15,9 +15,12 @@ export function createDefaultDaemonConfig(homeDir: string): TailagentDaemonConfi
   return {
     homeDir,
     bindHost: "127.0.0.1",
-    httpPort: 7419,
+    httpPort: 7421,
     p2pPort: 7420,
     registeredWorkdirs: [],
     activeTriggers: [],
   };
 }
+
+export * from "./server.ts";
+export * from "./cli.ts";
