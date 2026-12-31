@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { ActivityLedger } from "../activity/activity-ledger.ts";
 import {
@@ -1523,7 +1523,7 @@ export class PyramidOrchestrator {
         if (aclErr) {
           return { text: aclErr, isError: true };
         }
-        const mediaBrief = await this.extractMediaBriefPayloadFromBody(body);
+        const mediaBrief = await this.extractMediaBriefPayloadFromBody(workspace, body);
         const res = await this.roomBus.postMessage({
           roomId,
           senderKind: "session",
@@ -1619,7 +1619,7 @@ export class PyramidOrchestrator {
           return { text: `Workspace not found for chat target: ${targetSlug}`, isError: true };
         }
         const directRoomId = `room_direct_${targetWs.workdir.slug}`;
-        const mediaBrief = await this.extractMediaBriefPayloadFromBody(body);
+        const mediaBrief = await this.extractMediaBriefPayloadFromBody(workspace, body);
         const res = await this.roomBus.postMessage({
           roomId: directRoomId,
           senderKind: "session",
@@ -2288,8 +2288,13 @@ export class PyramidOrchestrator {
    * (`tailagent://run/<runId>/artifacts/<file>.mp4`), loads `ketchup-manifest.json` from
    * that run's confined artifacts directory to populate `structuredPayload.mediaBrief`
    * so the Web UI renders verified duration, slide count, badge, and fallback thumbnails.
+   *
+   * Enforces INV-7 workspace isolation, two-step symlink containment inside the run's
+   * `artifacts/` directory, and canonical same-run `tailagent://run/<runId>/artifacts/...`
+   * URI validation on `videoUri` and every `slidePreviewUri`.
    */
   private async extractMediaBriefPayloadFromBody(
+    callerWorkspace: MountedWorkspace,
     body: string,
   ): Promise<Record<string, unknown> | null> {
     const match =
@@ -2298,19 +2303,50 @@ export class PyramidOrchestrator {
       );
     if (!match?.[1]) return null;
     const runId = match[1];
-    const ws = this.workspaceManager.findRunOwner(runId) ?? this.workspaceManager.getHome();
-    const manifestCandidate = path.join(
-      ws.workdir.layout.runsDir,
-      runId,
-      "artifacts",
-      "ketchup-manifest.json",
-    );
+    if (runId === "." || runId === ".." || runId.includes("..")) return null;
+
+    let ws = this.workspaceManager.findRunOwner(runId);
+    if (!ws) {
+      if (callerWorkspace.workdir.slug === "home" && runId === "shared-media-artifacts") {
+        ws = this.workspaceManager.getHome();
+      } else {
+        return null;
+      }
+    }
+    if (
+      callerWorkspace.workdir.slug !== "home" &&
+      ws.workdir.slug !== callerWorkspace.workdir.slug
+    ) {
+      return null;
+    }
+
+    const runDir = path.join(ws.workdir.layout.runsDir, runId);
+    const artifactsDir = path.join(runDir, "artifacts");
     try {
-      const safePath = await assertPathContainedInDir(
+      const runLst = await lstat(runDir);
+      if (!runLst.isDirectory() || runLst.isSymbolicLink()) return null;
+      const artLst = await lstat(artifactsDir);
+      if (!artLst.isDirectory() || artLst.isSymbolicLink()) return null;
+
+      const safeRunDir = await assertPathContainedInDir(
         ws.workdir.layout.runsDir,
+        runDir,
+        "run directory",
+      );
+      const safeArtifactsDir = await assertPathContainedInDir(
+        safeRunDir,
+        artifactsDir,
+        "run artifacts directory",
+      );
+      const manifestCandidate = path.join(safeArtifactsDir, "ketchup-manifest.json");
+      const manifestLst = await lstat(manifestCandidate);
+      if (!manifestLst.isFile() || manifestLst.isSymbolicLink()) return null;
+      const safePath = await assertPathContainedInDir(
+        safeArtifactsDir,
         manifestCandidate,
         "ketchup-manifest.json",
       );
+
       const parsed = JSON.parse(await readFile(safePath, "utf8")) as {
         title?: string;
         videoUri?: string | null;
@@ -2320,19 +2356,40 @@ export class PyramidOrchestrator {
         fallback?: boolean;
         fallbackReason?: string;
       };
+
+      const isCanonicalSameRunUri = (uri: unknown): uri is string => {
+        if (typeof uri !== "string") return false;
+        const trimmed = uri.trim();
+        const prefix = `tailagent://run/${runId}/artifacts/`;
+        if (!trimmed.startsWith(prefix)) return false;
+        const rel = trimmed.slice(prefix.length);
+        if (!rel || rel.startsWith("/") || rel.includes("\\") || rel.includes("\0")) return false;
+        const segs = rel.split("/");
+        return !segs.some((seg) => !seg || seg === "." || seg === ".." || /[?#\s]/.test(seg));
+      };
+
+      const rawVideoUri =
+        typeof parsed.videoUri === "string" && parsed.videoUri.trim() ? parsed.videoUri.trim() : null;
+      const videoUri = rawVideoUri && isCanonicalSameRunUri(rawVideoUri) ? rawVideoUri : null;
       const slidePreviewUris = Array.isArray(parsed.slides)
         ? parsed.slides
-            .map((s) => (typeof s?.previewUri === "string" ? s.previewUri : ""))
+            .map((s) => (isCanonicalSameRunUri(s?.previewUri) ? s.previewUri.trim() : ""))
             .filter(Boolean)
         : [];
+
+      // Drop manifests that contain no valid same-run video or preview URIs (e.g. tampered external URLs).
+      if (!videoUri && slidePreviewUris.length === 0) {
+        return null;
+      }
+
       return {
         workspaceSlug: ws.workdir.slug,
         title: parsed.title ?? "Morning Ketchup Brief",
-        videoUri: parsed.videoUri ?? null,
+        videoUri,
         durationSec: typeof parsed.durationSec === "number" ? parsed.durationSec : null,
         slideCount: Array.isArray(parsed.slides) ? parsed.slides.length : slidePreviewUris.length,
-        verified: Boolean(parsed.verified),
-        fallback: Boolean(parsed.fallback),
+        verified: Boolean(parsed.verified && videoUri),
+        fallback: Boolean(parsed.fallback || !videoUri),
         ...(parsed.fallbackReason ? { fallbackReason: parsed.fallbackReason } : {}),
         slidePreviewUris,
       };
@@ -2354,19 +2411,58 @@ export class PyramidOrchestrator {
    * Scans `runs/<runId>/artifacts/` and indexes any unregistered proof files (PNG, JPG, WEBP,
    * SVG, MP4, logs, reports) into SQLite `artifacts` with canonical `tailagent://run/<id>/artifacts/...`
    * URIs so `ActivityLedger.queryActivity` always surfaces real coder-captured screenshots.
+   *
+   * Enforces strict symlink confinement inside `runs/<runId>/artifacts/` and bounds
+   * file count and cumulative hashed bytes per delivery call.
    */
   private async indexRunArtifactFiles(
     ws: MountedWorkspace,
     runId: string,
     sessionId: string,
   ): Promise<ArtifactRecord[]> {
-    const artDir = path.join(ws.workdir.layout.runsDir, runId, "artifacts");
+    const MAX_FILES_PER_DELIVERY = 100;
+    const MAX_BYTES_PER_DELIVERY = 64 * 1024 * 1024;
+
+    const runDir = path.join(ws.workdir.layout.runsDir, runId);
+    const artDir = path.join(runDir, "artifacts");
+    const runLst = await lstat(runDir).catch(() => null);
+    if (!runLst || !runLst.isDirectory() || runLst.isSymbolicLink()) {
+      return [];
+    }
+    const artLst = await lstat(artDir).catch(() => null);
+    if (!artLst || !artLst.isDirectory() || artLst.isSymbolicLink()) {
+      return [];
+    }
+
+    let safeArtDir: string;
+    try {
+      const safeRunDir = await assertPathContainedInDir(
+        ws.workdir.layout.runsDir,
+        runDir,
+        "run directory",
+      );
+      safeArtDir = await assertPathContainedInDir(
+        safeRunDir,
+        artDir,
+        "run artifacts directory",
+      );
+    } catch {
+      return [];
+    }
+
     const existing = ws.db.listArtifacts({ runId });
     const knownPaths = new Set(existing.map((a) => path.resolve(a.filePath)));
     const newlyIndexed: ArtifactRecord[] = [];
+    let cumulativeBytes = 0;
 
     const walk = async (dir: string, depth: number): Promise<void> => {
       if (depth > 3) return;
+      if (
+        newlyIndexed.length >= MAX_FILES_PER_DELIVERY ||
+        cumulativeBytes >= MAX_BYTES_PER_DELIVERY
+      ) {
+        return;
+      }
       let entries;
       try {
         entries = await readdir(dir, { withFileTypes: true });
@@ -2374,21 +2470,43 @@ export class PyramidOrchestrator {
         return;
       }
       for (const ent of entries) {
+        if (
+          newlyIndexed.length >= MAX_FILES_PER_DELIVERY ||
+          cumulativeBytes >= MAX_BYTES_PER_DELIVERY
+        ) {
+          break;
+        }
         if (ent.name.startsWith(".")) continue;
+        if (ent.isSymbolicLink()) continue;
+
         const full = path.join(dir, ent.name);
-        if (ent.isDirectory()) {
-          await walk(full, depth + 1);
+        const lst = await lstat(full).catch(() => null);
+        if (!lst || lst.isSymbolicLink()) continue;
+
+        if (lst.isDirectory()) {
+          let safeSubDir: string;
+          try {
+            safeSubDir = await assertPathContainedInDir(safeArtDir, full, "run artifact directory");
+          } catch {
+            continue;
+          }
+          await walk(safeSubDir, depth + 1);
           continue;
         }
-        if (!ent.isFile()) continue;
-        const resolved = path.resolve(full);
-        if (knownPaths.has(resolved)) continue;
+        if (!lst.isFile()) continue;
         if (/^diff-\d+\.patch$/i.test(ent.name)) continue;
+        if (lst.size === 0 || lst.size > 50 * 1024 * 1024) continue;
+        if (cumulativeBytes + lst.size > MAX_BYTES_PER_DELIVERY) continue;
 
-        const st = await stat(resolved).catch(() => null);
-        if (!st || !st.isFile() || st.size === 0 || st.size > 50 * 1024 * 1024) continue;
+        let safeFilePath: string;
+        try {
+          safeFilePath = await assertPathContainedInDir(safeArtDir, full, "run artifact");
+        } catch {
+          continue;
+        }
+        if (knownPaths.has(safeFilePath) || knownPaths.has(path.resolve(full))) continue;
 
-        const relPosix = path.relative(artDir, resolved).split(path.sep).join("/");
+        const relPosix = path.relative(safeArtDir, safeFilePath).split(path.sep).join("/");
         const ext = path.extname(ent.name).toLowerCase();
         const kind: ArtifactKind =
           ext === ".mp4" || ext === ".webm"
@@ -2398,22 +2516,27 @@ export class PyramidOrchestrator {
               : ext === ".log"
                 ? "log"
                 : "report";
-        const content = await readFile(resolved);
+        const content = await readFile(safeFilePath);
+        if (content.byteLength === 0 || cumulativeBytes + content.byteLength > MAX_BYTES_PER_DELIVERY) {
+          continue;
+        }
         const rec = await this.recordArtifact(ws, {
           runId,
           sessionId,
           kind,
           uri: `tailagent://run/${runId}/artifacts/${relPosix}`,
-          filePath: resolved,
+          filePath: safeFilePath,
           content,
-          summary: `Captured ${relPosix} (${st.size} bytes)`,
+          summary: `Captured ${relPosix} (${content.byteLength} bytes)`,
         });
-        knownPaths.add(resolved);
+        knownPaths.add(safeFilePath);
+        knownPaths.add(path.resolve(full));
+        cumulativeBytes += content.byteLength;
         newlyIndexed.push(rec);
       }
     };
 
-    await walk(artDir, 0);
+    await walk(safeArtDir, 0);
     return newlyIndexed;
   }
 

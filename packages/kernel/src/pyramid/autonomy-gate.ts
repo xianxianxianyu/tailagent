@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { lstatSync, realpathSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { KernelEventBus } from "../events/event-bus.ts";
 import type { RoomBus } from "../rooms/room-bus.ts";
 import type { RpcExtensionUiRequestFrame } from "../omp-rpc-client.ts";
@@ -24,19 +27,48 @@ export const IRREVERSIBLE_ACTION_TO_DECISION_KIND: Record<string, DecisionKind> 
 };
 
 /**
+ * Matches optional git global options (`-C <dir>`, `-c <k=v>`, `--git-dir=...`, `--work-tree=...`,
+ * `--no-pager`, etc.) between `git` and its subcommand with linear-time disjoint alternatives.
+ */
+const GIT_PREFIX = String.raw`\bgit(?:\s+(?:-[Cc]\s+\S+|--(?:git-dir|work-tree)(?:=\S+|\s+\S+)|--(?!git-dir\b|work-tree\b)[a-z][a-z0-9-]*(?:=\S+)?))*`;
+
+/**
+ * Matches `rm` invoked with both recursive (`-r` / `--recursive`) and force (`-f` / `--force`)
+ * flags in combined, split, or long form within the same shell command segment.
+ */
+const RM_RECURSIVE_FORCE_RE =
+  /\brm\b(?=[^\n;&|]*\s(?:-[a-z]*r[a-z]*|--recursive)\b)(?=[^\n;&|]*\s(?:-[a-z]*f[a-z]*|--force)\b)/i;
+
+/**
  * Matches explicit non-execution / safety-gate references to `merge_to_main`
  * (e.g. "parking `merge_to_main` into `pending_decisions`", "do not merge to main")
  * so reversible overnight plans that mention the merge gate do not false-positive
  * while actual merge/push/deploy plans still fail closed.
+ * Guarded by `PRECEDING_NEGATION_RE` so double-negations ("do not defer merge_to_main",
+ * "never skip merge to main") are NOT stripped.
  */
 const DEFERRED_MERGE_CLAUSE_RE =
   /\b(?:park(?:ing|ed)?|defer(?:ring|red)?|pause(?:d|ing)?|gate(?:d|ing)?|block(?:ed|ing)?|forbid(?:s|ding|den)?|avoid(?:s|ing)?|skip(?:s|ping|ped)?|do\s+not|don't|never|without|await(?:s|ing)?\s+(?:human\s+|morning\s+)?(?:sign-off|approval)\s+(?:for|on|before))\s+["'`*()]{0,6}(?:directly\s+)?(?:merge_to_main|merg(?:e|ing)\s+(?:to|into)\s+(?:the\s+)?(?:main|master))\b/gi;
 
+const PRECEDING_NEGATION_RE =
+  /(?:^|[\s,.;:(\[])(?:not|never|no|don't|doesn't|didn't|won't|can't|cannot|shouldn't|wouldn't|mustn't|without|bypass(?:ing)?|override|overriding|ignore|ignoring|disable|disabling|skip(?:ping)?)(?:\s+(?:to|ever|actually|merely|just))?\s*$/i;
+
+function stripUnnegatedDeferredMergeClauses(text: string): string {
+  return text.replace(DEFERRED_MERGE_CLAUSE_RE, (match, offset: number, full: string) => {
+    const prefix = full.slice(Math.max(0, offset - 64), offset);
+    if (PRECEDING_NEGATION_RE.test(prefix)) {
+      return match;
+    }
+    return "[deferred-merge-gate]";
+  });
+}
+
 const IRREVERSIBLE_PLAN_PATTERNS: RegExp[] = [
-  /\bgit\s+push\b/i,
+  new RegExp(`${GIT_PREFIX}\\s+(?:push|merge)\\b`, "i"),
+  new RegExp(`${GIT_PREFIX}\\s+(?:checkout|switch)\\s+(?:-[bBcC]\\s+)?(?:main|master)\\b`, "i"),
   /\bgit_push\b/i,
   /\bmerge_to_main\b/i,
-  /\bmerge\b[^\n]{0,80}\b(?:to|into)\s+(?:the\s+)?(?:main|master)\b/i,
+  /\bmerg(?:e|es|ed|ing)\b[\s\S]{0,80}\b(?:to|into)\s+(?:the\s+)?(?:main|master)\b/i,
   /\b(?:deploy|redeploy)\b/i,
   /\bkubectl\s+(?:apply|delete|rollout|patch)\b/i,
   /\bterraform\s+(?:apply|destroy)\b/i,
@@ -45,8 +77,7 @@ const IRREVERSIBLE_PLAN_PATTERNS: RegExp[] = [
   /\b(?:drop|truncate)\s+(?:table|database|schema|index)\b/i,
   /\bdelete_data\b/i,
   /\bdelete\b[^\n]{0,80}\b(?:prod|production|table|tables|database|databases|records|rows|users|data)\b/i,
-  /\brm\s+-[a-z]*r[a-z]*f\b/i,
-  /\brm\s+-[a-z]*f[a-z]*r\b/i,
+  RM_RECURSIVE_FORCE_RE,
   /\bexternal_action\b/i,
   /\b(?:send|post|trigger|dispatch)\b[^\n]{0,60}\b(?:webhook|email|slack|tweet|external\s+api|production\s+api)\b/i,
 ];
@@ -152,16 +183,202 @@ const EDIT_BUILTIN_TOOLS: Record<string, true> = {
 
 const EXEC_BUILTIN_TOOLS: Record<string, true> = {
   bash: true,
-  eval: true,
 };
 
 const IRREVERSIBLE_TOOL_PATTERNS: RegExp[] = [
   ...IRREVERSIBLE_PLAN_PATTERNS,
-  /\bgit\s+(?:checkout|switch)\s+(?:main|master)\b/i,
-  /\bgit\s+reset\s+--hard\b/i,
-  /\bgit\s+clean\s+-[a-z]*f/i,
+  new RegExp(`${GIT_PREFIX}\\s+branch\\b[^\\n;&|]*\\s(?:-[a-zA-Z]*[fD][a-zA-Z]*|--force|--delete)\\b`, "i"),
+  new RegExp(`${GIT_PREFIX}\\s+checkout\\b[^\\n;&|]*\\s-B\\b`, "i"),
+  new RegExp(`${GIT_PREFIX}\\s+update-ref\\b`, "i"),
+  new RegExp(`${GIT_PREFIX}\\s+reset\\b[^\\n;&|]*\\s--hard\\b`, "i"),
+  new RegExp(`${GIT_PREFIX}\\s+clean\\b[^\\n;&|]*\\s(?:-[a-z]*f|--force\\b)`, "i"),
+  /\bln\b/i,
   /\bgh\s+(?:pr\s+merge|release\s+create|repo\s+delete)\b/i,
 ];
+
+const NETWORK_EGRESS_TOOL_RE = /\b(?:curl|wget|ssh|scp|rsync|nc|ncat)\b/i;
+
+const VERIFIER_MUTATING_BASH_PATTERNS: RegExp[] = [
+  new RegExp(
+    `${GIT_PREFIX}\\s+(?:commit|add|apply|checkout|switch|reset|clean|merge|rebase|push|update-ref|cherry-pick|tag|stash|rm|mv|revert|am)\\b`,
+    "i",
+  ),
+  // Allow strictly read-only `git branch` queries (`--show-current`, `--list`, `-a`, `-r`, `-v`, `-vv`,
+  // or bare `git branch` at command boundary); deny creating, deleting, renaming, or force-moving branches.
+  new RegExp(
+    `${GIT_PREFIX}\\s+branch\\b(?!(?:\\s+(?:--show-current|--list|--all|--remotes|--verbose|--no-color|--color(?:=\\S+)?|-[arv]+))*(?:\\s*(?:$|\\r?\\n|&&|\\|\\||;|\\|)))`,
+    "i",
+  ),
+  /\b(?:rm|mv|cp|ln|chmod|chown|tee|truncate|patch)\b/i,
+  /\bsed\b[^\n;&|]*(?:\s-[a-z]*i|\s--in-place\b)/i,
+  /\bperl\b[^\n;&|]*\s-[a-z]*i/i,
+  NETWORK_EGRESS_TOOL_RE,
+];
+
+function hasShellOutputRedirection(text: string): boolean {
+  // Strip harmless fd duplications (e.g. `2>&1`) and `/dev/null` sinks before checking for `>` / `>>`.
+  const cleaned = text
+    .replace(/\b\d*>&\s*(?:\d+|-)\b/g, " ")
+    .replace(/\b\d*>\s*\/dev\/null\b/g, " ");
+  return /(?<![=-])>/.test(cleaned);
+}
+
+function resolveRealPrefixSync(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  try {
+    return realpathSync(abs);
+  } catch {
+    // Walk upward until an existing ancestor is found, realpath it, and append remaining segments.
+    const trailing: string[] = [];
+    let current = abs;
+    while (true) {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return abs;
+      }
+      trailing.unshift(path.basename(current));
+      current = parent;
+      try {
+        const realParent = realpathSync(current);
+        return path.join(realParent, ...trailing);
+      } catch {
+        // continue walking up
+      }
+    }
+  }
+}
+
+function stripWrappingQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+    (trimmed.startsWith("`") && trimmed.endsWith("`"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function extractEditTargetPaths(title: string, message: string): string[] {
+  const found: string[] = [];
+  const pushPath = (raw: string | undefined) => {
+    if (!raw) return;
+    const cleaned = stripWrappingQuotes(raw);
+    if (cleaned) found.push(cleaned);
+  };
+
+  // Drop line 1 (`Allow tool: ...`) from title before scanning headers.
+  const firstNl = title.indexOf("\n");
+  const titleRest = firstNl === -1 ? "" : title.slice(firstNl + 1);
+  const combined = [titleRest, message].filter(Boolean).join("\n");
+  const lines = combined.split(/\r?\n/);
+
+  let inBodySection = false;
+  for (const line of lines) {
+    if (/^(?:Content|Diff|Folder):/i.test(line)) {
+      inBodySection = true;
+      continue;
+    }
+    if (!inBodySection) {
+      const singleMatch = /^(?:Path|File|Target):\s*(.+)$/i.exec(line);
+      if (singleMatch?.[1]) {
+        pushPath(singleMatch[1]);
+        continue;
+      }
+      const multiMatch = /^(?:Paths|Files):\s*(.+)$/i.exec(line);
+      if (multiMatch?.[1]) {
+        for (const item of multiMatch[1].split(",")) {
+          pushPath(item);
+        }
+        continue;
+      }
+      const argsMatch = /^Arguments:\s*(\{[\s\S]*\})\s*$/i.exec(line);
+      if (argsMatch?.[1]) {
+        try {
+          const parsed = JSON.parse(argsMatch[1]) as Record<string, unknown>;
+          for (const key of ["path", "file", "filePath", "target"]) {
+            if (typeof parsed[key] === "string") pushPath(parsed[key] as string);
+          }
+          if (Array.isArray(parsed.paths)) {
+            for (const p of parsed.paths) {
+              if (typeof p === "string") pushPath(p);
+            }
+          }
+          if (typeof parsed.input === "string") {
+            for (const openMatch of parsed.input.matchAll(/^@@:open\s+(.+)$/gm)) {
+              pushPath(openMatch[1]);
+            }
+          }
+        } catch {
+          // fall through to regex extraction below
+        }
+      }
+      const openLine = /^@@:open\s+(.+)$/.exec(line);
+      if (openLine?.[1]) {
+        pushPath(openLine[1]);
+      }
+    }
+  }
+
+  if (found.length === 0) {
+    for (const m of combined.matchAll(/@@:open\s+([^\\"\r\n]+)/g)) {
+      pushPath(m[1]);
+    }
+    for (const m of combined.matchAll(/"(?:path|file|filePath|target)"\s*:\s*"([^"]+)"/g)) {
+      pushPath(m[1]);
+    }
+  }
+
+  return uniqueStrings(found);
+}
+
+function isEditPathContained(
+  rawPath: string,
+  workdirPath?: string | null,
+  runDir?: string | null,
+): boolean {
+  if (!rawPath || rawPath.includes("\0")) return false;
+  const expanded =
+    rawPath === "~"
+      ? os.homedir()
+      : rawPath.startsWith("~/") || rawPath.startsWith("~\\")
+        ? path.join(os.homedir(), rawPath.slice(2))
+        : rawPath;
+
+  const allowedRoots: string[] = [];
+  if (workdirPath && workdirPath.trim()) {
+    allowedRoots.push(resolveRealPrefixSync(workdirPath));
+  }
+  if (runDir && runDir.trim()) {
+    allowedRoots.push(resolveRealPrefixSync(path.join(runDir, "artifacts")));
+  }
+
+  if (allowedRoots.length === 0) {
+    // Without caller roots, reject absolute paths and any `..` traversal.
+    if (path.isAbsolute(expanded)) return false;
+    const rel = path.relative("/__tailagent_root__", path.resolve("/__tailagent_root__", expanded));
+    return rel !== ".." && !rel.startsWith(`..${path.sep}`);
+  }
+
+  const baseForRelative = workdirPath && workdirPath.trim() ? allowedRoots[0]! : allowedRoots[0]!;
+  const candidateAbs = path.isAbsolute(expanded)
+    ? path.resolve(expanded)
+    : path.resolve(baseForRelative, expanded);
+
+  // Reject writing directly through an existing symlink leaf.
+  try {
+    const lst = lstatSync(candidateAbs);
+    if (lst.isSymbolicLink()) return false;
+  } catch {
+    // Non-existent target is fine as long as its real prefix stays within an allowed root.
+  }
+
+  const realCandidate = resolveRealPrefixSync(candidateAbs);
+  return allowedRoots.some(
+    (root) => realCandidate === root || realCandidate.startsWith(root + path.sep),
+  );
+}
 
 const REVERSIBLE_WORK_POLICIES: Record<string, true> = {
   worktree_commit: true,
@@ -258,7 +475,7 @@ export class AutonomyPolicyGate {
       ...plan.plan.affectedFiles,
       plan.specMd,
     ].join("\n");
-    const corpus = rawCorpus.replace(DEFERRED_MERGE_CLAUSE_RE, "[deferred-merge-gate]");
+    const corpus = stripUnnegatedDeferredMergeClauses(rawCorpus);
     for (const pattern of IRREVERSIBLE_PLAN_PATTERNS) {
       if (pattern.test(corpus)) {
         return false;
@@ -268,9 +485,9 @@ export class AutonomyPolicyGate {
     for (const pausedAction of policy.mustPause) {
       const normalized = pausedAction.trim();
       if (!normalized || normalized === "plan_confirm") continue;
-      const rawRe = new RegExp(`\\b${escapeRegExp(normalized)}\\b`, "i");
-      const spaced = normalized.replaceAll("_", "\\s+");
-      const spacedRe = new RegExp(`\\b${spaced}\\b`, "i");
+      const escaped = escapeRegExp(normalized);
+      const rawRe = new RegExp(`\\b${escaped}\\b`, "i");
+      const spacedRe = new RegExp(`\\b${escaped.replaceAll("_", "\\s+")}\\b`, "i");
       if (rawRe.test(corpus) || spacedRe.test(corpus)) {
         return false;
       }
@@ -281,24 +498,33 @@ export class AutonomyPolicyGate {
   /**
    * Evaluates whether an omp `extension_ui_request` tool approval prompt can be
    * safely auto-approved (single-call ONLY, never session-cached) under a run's
-   * active `AutonomyPolicy`. Fails closed on any missing policy, `ask` form,
-   * unknown tool, or irreversible/must_pause command pattern.
+   * active `AutonomyPolicy`. Fails closed on any missing policy, non-approval frame,
+   * unknown tool, `INV-4` verifier mutation, out-of-bounds edit path, or
+   * irreversible/`must_pause` command pattern.
    */
   evaluateToolApproval(
     policy: AutonomyPolicy | null | undefined,
-    input: { role: AgentRole; frame: RpcExtensionUiRequestFrame },
+    input: {
+      role: AgentRole;
+      frame: RpcExtensionUiRequestFrame;
+      workdirPath?: string | null;
+      runDir?: string | null;
+    },
   ): ToolApprovalEvaluation {
     if (!policy || policy.autoApprove.length === 0) {
       return { allow: false, reason: "No autonomous auto_approve policy active", toolName: null };
     }
-    if (input.frame.method === "ask" || input.frame.approval === false) {
+    if (
+      input.frame.approval !== true ||
+      (input.frame.method !== "select" && input.frame.method !== "confirm")
+    ) {
       return { allow: false, reason: "Interactive UI prompt requires human response", toolName: null };
     }
 
     const title = typeof input.frame.title === "string" ? input.frame.title : "";
     const message = typeof input.frame.message === "string" ? input.frame.message : "";
-    const combined = `${title}\n${message}`.trim();
-    const match = /Allow tool:\s*([a-z0-9_-]+)/i.exec(combined);
+    // Parse tool name strictly from the anchored first line of `frame.title` (never `frame.message`).
+    const match = /^Allow tool:\s*([a-z0-9_-]+)(?:\r?\n|$)/i.exec(title);
     const toolName = match?.[1]?.toLowerCase() ?? null;
 
     if (!toolName) {
@@ -321,30 +547,6 @@ export class AutonomyPolicyGate {
       };
     }
 
-    // Hard fail-closed guard on irreversible / destructive commands or arguments.
-    for (const pattern of IRREVERSIBLE_TOOL_PATTERNS) {
-      if (pattern.test(combined)) {
-        return {
-          allow: false,
-          reason: `Blocked auto-approval for "${toolName}": matched irreversible pattern ${pattern.source}`,
-          toolName,
-        };
-      }
-    }
-    for (const pausedAction of policy.mustPause) {
-      const normalized = pausedAction.trim();
-      if (!normalized || normalized === "plan_confirm") continue;
-      const rawRe = new RegExp(`\\b${escapeRegExp(normalized)}\\b`, "i");
-      const spacedRe = new RegExp(`\\b${normalized.replaceAll("_", "\\s+")}\\b`, "i");
-      if (rawRe.test(combined) || spacedRe.test(combined)) {
-        return {
-          allow: false,
-          reason: `Blocked auto-approval for "${toolName}": matched must_pause action "${normalized}"`,
-          toolName,
-        };
-      }
-    }
-
     const hasReversibleWorkApproval = policy.autoApprove.some((a) =>
       Object.hasOwn(REVERSIBLE_WORK_POLICIES, a),
     );
@@ -352,21 +554,103 @@ export class AutonomyPolicyGate {
       if (input.role === "verifier") {
         return { allow: false, reason: "INV-4: verifier cannot auto-approve edit/write tools", toolName };
       }
-      if (hasReversibleWorkApproval) {
+      if (!hasReversibleWorkApproval) {
+        return { allow: false, reason: `Autonomy policy does not authorize "${toolName}"`, toolName };
+      }
+      const targetPaths = extractEditTargetPaths(title, message);
+      if (targetPaths.length === 0) {
         return {
-          allow: true,
-          reason: `Auto-approved reversible edit tool "${toolName}" under autonomy_policy`,
+          allow: false,
+          reason: `Blocked auto-approval for "${toolName}": unable to verify target path containment`,
           toolName,
         };
       }
-      return { allow: false, reason: `Autonomy policy does not authorize "${toolName}"`, toolName };
+      for (const targetPath of targetPaths) {
+        if (!isEditPathContained(targetPath, input.workdirPath, input.runDir)) {
+          return {
+            allow: false,
+            reason: `Blocked auto-approval for "${toolName}": path "${targetPath}" escapes allowed worktree/artifacts roots`,
+            toolName,
+          };
+        }
+      }
+      return {
+        allow: true,
+        reason: `Auto-approved confined reversible edit tool "${toolName}" under autonomy_policy`,
+        toolName,
+      };
     }
 
     if (Object.hasOwn(EXEC_BUILTIN_TOOLS, toolName)) {
-      const allowedForRole =
-        hasReversibleWorkApproval ||
-        (input.role === "verifier" && policy.autoApprove.includes("blind_review"));
-      if (allowedForRole) {
+      const combined = `${title}\n${message}`.trim();
+      const firstNl = title.indexOf("\n");
+      const commandBody = [firstNl === -1 ? "" : title.slice(firstNl + 1), message]
+        .filter(Boolean)
+        .join("\n");
+
+      // Hard fail-closed guard on irreversible / destructive commands or arguments.
+      for (const pattern of IRREVERSIBLE_TOOL_PATTERNS) {
+        if (pattern.test(combined)) {
+          return {
+            allow: false,
+            reason: `Blocked auto-approval for "${toolName}": matched irreversible pattern ${pattern.source}`,
+            toolName,
+          };
+        }
+      }
+      if (
+        policy.mustPause.includes("external_action") &&
+        NETWORK_EGRESS_TOOL_RE.test(commandBody)
+      ) {
+        return {
+          allow: false,
+          reason: `Blocked auto-approval for "${toolName}": network egress restricted by must_pause external_action`,
+          toolName,
+        };
+      }
+      for (const pausedAction of policy.mustPause) {
+        const normalized = pausedAction.trim();
+        if (!normalized || normalized === "plan_confirm") continue;
+        const escaped = escapeRegExp(normalized);
+        const rawRe = new RegExp(`\\b${escaped}\\b`, "i");
+        const spacedRe = new RegExp(`\\b${escaped.replaceAll("_", "\\s+")}\\b`, "i");
+        if (rawRe.test(combined) || spacedRe.test(combined)) {
+          return {
+            allow: false,
+            reason: `Blocked auto-approval for "${toolName}": matched must_pause action "${normalized}"`,
+            toolName,
+          };
+        }
+      }
+
+      if (input.role === "verifier") {
+        if (!policy.autoApprove.includes("blind_review") && !hasReversibleWorkApproval) {
+          return { allow: false, reason: `Autonomy policy does not authorize "${toolName}" for verifier`, toolName };
+        }
+        if (hasShellOutputRedirection(commandBody)) {
+          return {
+            allow: false,
+            reason: `INV-4: verifier cannot auto-approve shell redirection in "${toolName}"`,
+            toolName,
+          };
+        }
+        for (const pattern of VERIFIER_MUTATING_BASH_PATTERNS) {
+          if (pattern.test(commandBody)) {
+            return {
+              allow: false,
+              reason: `INV-4: verifier cannot auto-approve mutating bash command matching ${pattern.source}`,
+              toolName,
+            };
+          }
+        }
+        return {
+          allow: true,
+          reason: `Auto-approved read-only verifier "${toolName}" under autonomy_policy`,
+          toolName,
+        };
+      }
+
+      if (hasReversibleWorkApproval) {
         return {
           allow: true,
           reason: `Auto-approved single-call "${toolName}" under autonomy_policy`,

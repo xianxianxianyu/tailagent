@@ -129,13 +129,40 @@ export const HARNESS_PROFILES: Record<AgentRole, HarnessProfile> = {
   },
 };
 
+const SAFE_MODEL_SEGMENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,95}$/;
+
+function sanitizeModelSelector(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128 || trimmed.startsWith("-")) return null;
+  if (/[\x00-\x1f\x7f\s]/.test(trimmed)) return null;
+  const parts = trimmed.split("/");
+  if (parts.length > 2) return null;
+  for (const seg of parts) {
+    if (!SAFE_MODEL_SEGMENT_RE.test(seg) || seg.includes("..")) {
+      return null;
+    }
+  }
+  return trimmed;
+}
+
+function getDefaultProviderForRole(role: AgentRole): string {
+  const defaultModel = HARNESS_PROFILES[role].defaultModel;
+  const slash = defaultModel.indexOf("/");
+  return slash === -1 ? "google-ai-ultra" : defaultModel.slice(0, slash);
+}
+
+function qualifyModelForRole(selector: string, role: AgentRole): string {
+  return selector.includes("/") ? selector : `${getDefaultProviderForRole(role)}/${selector}`;
+}
+
 export function resolveModelForRole(
   role: AgentRole,
   modelOverride?: string,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  const explicit = modelOverride?.trim();
-  if (explicit) return explicit;
+  const explicit = sanitizeModelSelector(modelOverride);
+  if (explicit) return qualifyModelForRole(explicit, role);
 
   const profile = HARNESS_PROFILES[role];
   const envKey =
@@ -144,16 +171,25 @@ export function resolveModelForRole(
       : profile.layer === "brain"
         ? "TAILAGENT_BRAIN_MODEL"
         : "TAILAGENT_HAND_MODEL";
-  const fromEnv = env[envKey]?.trim();
-  if (fromEnv) return fromEnv;
+  const fromEnv = sanitizeModelSelector(env[envKey]);
+  if (fromEnv) return qualifyModelForRole(fromEnv, role);
 
   return profile.defaultModel;
 }
 
-export function splitModelSelector(selector: string): { provider: string; modelId: string } {
+export function splitModelSelector(
+  selector: string,
+  roleOrDefaultProvider?: AgentRole | string,
+): { provider: string; modelId: string } {
   const slash = selector.indexOf("/");
   if (slash === -1) {
-    return { provider: "google-ai-ultra", modelId: selector };
+    const fallbackProvider =
+      roleOrDefaultProvider && Object.hasOwn(HARNESS_PROFILES, roleOrDefaultProvider)
+        ? getDefaultProviderForRole(roleOrDefaultProvider as AgentRole)
+        : roleOrDefaultProvider && roleOrDefaultProvider.trim()
+          ? roleOrDefaultProvider.trim()
+          : "google-ai-ultra";
+    return { provider: fallbackProvider, modelId: selector };
   }
   return {
     provider: selector.slice(0, slash),

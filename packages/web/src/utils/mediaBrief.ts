@@ -13,23 +13,34 @@ export interface MediaBriefData {
 
 export function resolveArtifactHttpUrl(rawUri: string, fallbackWorkspaceSlug?: string): string {
   const trimmed = rawUri.trim();
-  if (!trimmed) return "";
+  if (!trimmed || trimmed.includes("\\") || trimmed.includes("\0")) return "";
   if (trimmed.startsWith("/api/runs/")) {
+    const apiMatch = /^\/api\/runs\/([^/?#\s\\]+)\/([^/?#\s\\]+)\/artifacts\/([^?#\s\\]+)$/.exec(
+      trimmed,
+    );
+    if (!apiMatch?.[1] || !apiMatch[2] || !apiMatch[3]) return "";
+    if (
+      apiMatch[1] === "." ||
+      apiMatch[1] === ".." ||
+      apiMatch[2] === "." ||
+      apiMatch[2] === ".."
+    ) {
+      return "";
+    }
+    const relSegs = apiMatch[3].split("/");
+    if (relSegs.some((seg) => !seg || seg === "." || seg === "..")) return "";
     return trimmed;
   }
-  if (/^https?:\/\//i.test(trimmed)) {
-    return trimmed;
-  }
-  const match = /^tailagent:\/\/run\/([^/]+)\/artifacts\/(.+)$/.exec(trimmed);
+  const match = /^tailagent:\/\/run\/([a-zA-Z0-9._-]+)\/artifacts\/([^?#\s\\]+)$/.exec(trimmed);
   if (match?.[1] && match[2]) {
+    if (match[1] === "." || match[1] === ".." || match[1].includes("..")) return "";
+    const relSegs = match[2].split("/");
+    if (relSegs.some((seg) => !seg || seg === "." || seg === "..")) return "";
     const wsSlug =
       fallbackWorkspaceSlug && fallbackWorkspaceSlug.trim() && fallbackWorkspaceSlug.trim() !== "home"
         ? fallbackWorkspaceSlug.trim()
         : "_auto";
-    const encodedRel = match[2]
-      .split("/")
-      .map((seg) => encodeURIComponent(seg))
-      .join("/");
+    const encodedRel = relSegs.map((seg) => encodeURIComponent(seg)).join("/");
     return `/api/runs/${encodeURIComponent(wsSlug)}/${encodeURIComponent(match[1])}/artifacts/${encodedRel}`;
   }
   return "";

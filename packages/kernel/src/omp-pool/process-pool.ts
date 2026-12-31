@@ -374,6 +374,7 @@ export class OmpRpcProcessPool {
       if (resuming) {
         const { provider, modelId } = splitModelSelector(
           resolveModelForRole(session.role, modelOverride),
+          session.role,
         );
         await client.openSession({
           sessionDir: session.ompSessionPath,
@@ -902,47 +903,76 @@ export class OmpRpcProcessPool {
     }
 
     const session = workspace.db.getSession(entry.sessionId);
-    if (session && this.extensionUiAutoApprover) {
+    if (
+      session &&
+      this.extensionUiAutoApprover &&
+      frame.approval === true &&
+      (frame.method === "confirm" || frame.method === "select")
+    ) {
       const decision = this.extensionUiAutoApprover({ workspace, session, frame });
       if (decision?.allow) {
-        const opts = Array.isArray(frame.options) ? frame.options : [];
-        // Always choose single-call approval (never session-cached) so every subsequent
-        // bash/write call is still individually evaluated against irreversible guards.
-        const onceOpt =
-          opts.find(
-            (o) =>
-              /\b(approve|allow)\b/i.test(o) &&
-              !/session|always|remember|all/i.test(o),
-          ) ??
-          opts.find((o) => /\bonce\b/i.test(o)) ??
-          opts.find((o) => /\b(approve|allow|yes)\b/i.test(o)) ??
-          opts[0] ??
-          "Approve";
-        const payload: Record<string, unknown> =
-          frame.method === "confirm"
-            ? { id: frame.id, confirmed: true }
-            : { id: frame.id, value: onceOpt };
-        entry.client.sendExtensionUiResponse(payload);
+        let payload: Record<string, unknown> | null = null;
+        let chosenValue: string | boolean = true;
 
-        const now = Date.now();
-        workspace.db.insertHumanIntervention({
-          id: `appr_auto_${randomUUID().slice(0, 10)}`,
-          sessionId: entry.sessionId,
-          kind: "approval",
-          payload: {
-            rpcRequestId: frame.id,
-            method: frame.method,
-            title: frame.title ?? frame.message ?? "",
-            autoApproved: true,
-            reason: decision.reason,
-          },
-          decision: { value: onceOpt, autoApproved: true },
-          actor: "autonomy_policy",
-          createdAt: now,
-          resolvedAt: now,
-          consumedByDirectorAt: now,
-        });
-        return;
+        if (frame.method === "confirm") {
+          payload = { id: frame.id, confirmed: true };
+          chosenValue = true;
+        } else {
+          const opts = Array.isArray(frame.options)
+            ? frame.options.filter((o): o is string => typeof o === "string")
+            : [];
+          // Always choose an unambiguous single-call approval option (never session-cached,
+          // directory/file-scoped, or permanent). If no unambiguous once-option exists,
+          // fail closed and fall through to a human PendingApproval.
+          const onceOpt =
+            opts.find(
+              (o) =>
+                /^(?:approve|allow)\s+once$/i.test(o.trim()) &&
+                !SESSION_OR_PERMANENT_APPROVAL_RE.test(o) &&
+                !DENY_APPROVAL_OPTION_RE.test(o),
+            ) ??
+            opts.find((o) => /^(?:approve|allow)$/i.test(o.trim())) ??
+            opts.find(
+              (o) =>
+                /\bonce\b/i.test(o) &&
+                !SESSION_OR_PERMANENT_APPROVAL_RE.test(o) &&
+                !DENY_APPROVAL_OPTION_RE.test(o),
+            ) ??
+            opts.find(
+              (o) =>
+                /\b(approve|allow)\b/i.test(o) &&
+                !SESSION_OR_PERMANENT_APPROVAL_RE.test(o) &&
+                !DENY_APPROVAL_OPTION_RE.test(o),
+            );
+          if (onceOpt) {
+            payload = { id: frame.id, value: onceOpt };
+            chosenValue = onceOpt;
+          }
+        }
+
+        if (payload) {
+          entry.client.sendExtensionUiResponse(payload);
+
+          const now = Date.now();
+          workspace.db.insertHumanIntervention({
+            id: `appr_auto_${randomUUID().slice(0, 10)}`,
+            sessionId: entry.sessionId,
+            kind: "approval",
+            payload: {
+              rpcRequestId: frame.id,
+              method: frame.method,
+              title: frame.title ?? frame.message ?? "",
+              autoApproved: true,
+              reason: decision.reason,
+            },
+            decision: { value: chosenValue, autoApproved: true },
+            actor: "autonomy_policy",
+            createdAt: now,
+            resolvedAt: now,
+            consumedByDirectorAt: now,
+          });
+          return;
+        }
       }
     }
 
@@ -1111,6 +1141,15 @@ const INTERACTIVE_EXTENSION_UI_METHODS: Record<string, true> = {
   ask: true,
   custom: true,
 };
+
+/**
+ * Matches any option text that would grant session-cached, directory/file-scoped,
+ * or permanent approval rather than a strict single-call approval.
+ */
+const SESSION_OR_PERMANENT_APPROVAL_RE =
+  /session|always|remember|all|permanent|forever|project|cached|directory|folder|\bfile\b/i;
+
+const DENY_APPROVAL_OPTION_RE = /\b(deny|reject|cancel|decline|abort|no)\b/i;
 
 function normalizeTodos(raw: unknown): TodoItem[] {
   if (!Array.isArray(raw)) return [];

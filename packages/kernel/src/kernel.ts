@@ -1,3 +1,4 @@
+import path from "node:path";
 import { ActivityLedger, type QueryActivityInput } from "./activity/activity-ledger.ts";
 import { KernelEventBus } from "./events/event-bus.ts";
 import {
@@ -88,9 +89,12 @@ export class TailAgentKernel {
       if (!session.runId) return null;
       const run = workspace.db.getRun(session.runId);
       if (!run?.autonomyPolicy) return null;
+      const runDir = path.join(workspace.workdir.layout.runsDir, session.runId);
       return this.autonomyGate.evaluateToolApproval(run.autonomyPolicy, {
         role: session.role,
         frame,
+        workdirPath: session.workdirPath,
+        runDir,
       });
     });
 
