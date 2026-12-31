@@ -194,7 +194,7 @@ CREATE TABLE sessions (
   )),
   workdir TEXT NOT NULL,
   omp_session_path TEXT NOT NULL,
-  semantic_state TEXT NOT NULL,         -- planned|active|waiting_human|under_review|verified|archived|abandoned
+  semantic_state TEXT NOT NULL,         -- planned|active|waiting_human|under_review|changes_req|verified|archived|abandoned
   physical_state TEXT NOT NULL,         -- cold|spawning|running|idle|hibernated|crashed|restoring|closed
   title TEXT NOT NULL,
   todo_json TEXT,
@@ -646,10 +646,10 @@ Plane 4 是**纯观察窗口与人类决策壳**——零本地真相、零触�
   - **Token 预算默认无限**（探索期不硬卡成本，完整记录遥测并继承 `dsh-tailagent` v0.8.4 的 4-Layer Context 干净设计）；
   - **默认模型**：嘴（`chat`）= **`deepseek/deepseek-flash`**（`ds flash`），脑池与手池 = **`google-ai-ultra/gemini-4-neon`**（`neon`）——Phase 0 已双双真机实测通过。
 - **Node 24+ TypeScript Monorepo 物理结构**：
-  - `packages/kernel`：纯 Node 24 + 原生 `node:sqlite`（Plane 1 真相层接口、`.tailagent/{config,state}` 管理、`/proc` 投影、9 张核心表、`OmpRpcClient` & `OmpRpcProcessPool` Protocol v2、Room Bus 与金字塔编排核心、4-Layer Context 引擎）；
+  - `packages/kernel`：纯 Node 24 + 原生 `node:sqlite`（Plane 1 真相层接口、`.tailagent/{config,state}` 管理、`/proc` 投影、11 张核心表（分 9 组）、`OmpRpcClient` & `OmpRpcProcessPool` Protocol v2、Room Bus 与金字塔编排核心、4-Layer Context 引擎）；
   - `packages/daemon`：`tailagentd` 无头核心常驻进程（Plane 3：启动扫描 `.tailagent/` 重建视图、Trigger Engine、Room 路由、HTTP/SSE/WS/Range-206 + `:7420` P2P + CLI `tailagent up|ps|status`）；
   - `packages/web`：纯 UI / 决策壳（Plane 4：独立 Muse/Dot React App，居中 `800px` 聊天列 + 右侧 Live Session Panel + 点击下钻详情/审批/热 `steer`/`/btw`）。
 - **三阶段落地路线**：
   - **Phase 0（已完成 — SPEC v1.1 + Monorepo 骨架 + 真机 `omp` 契约探针）**：锁定四平面与三大一等公民架构，建立 Node 24 TS Monorepo，5 组真机探针全部实证通过（详见 [`docs/PHASE0-PROBE-REPORT.md`](./PHASE0-PROBE-REPORT.md)）。
-  - **Phase 1（单机多工作区内核与守护闭环）**：落地 `packages/kernel` + `packages/daemon`（`.tailagent/{config,state}` 落盘与 `.git/info/exclude`、SQLite WAL 9 表、`OmpRpcProcessPool`、统一 Room Bus + Trigger Engine、全套角色与金字塔编排闭环）。
+  - **Phase 1（单机多工作区内核与守护闭环）**：落地 `packages/kernel` + `packages/daemon`（`.tailagent/{config,state}` 落盘与 `.git/info/exclude`、SQLite WAL 11 张核心表（分 9 组）、`OmpRpcProcessPool`、统一 Room Bus + Trigger Engine、全套角色与金字塔编排闭环）。
   - **Phase 2（纯 UI 决策壳 + 跨机 Tailnet 协同与自演化）**：落地 `packages/web` Live Session Panel、迁入 `dsh-tailagent` P2P Mesh 实现跨机多嘴/跨脑 Room、接通 `omp auth-broker` OAuth 池、Case Law 自动编译 TTSR、`omp session pack/unpack` 跨机热移交，并基于实跑遥测开展二轮 Context/Token 优化。

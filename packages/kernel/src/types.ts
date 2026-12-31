@@ -47,6 +47,7 @@ export type SemanticSessionState =
   | "active"
   | "waiting_human"
   | "under_review"
+  | "changes_req"
   | "verified"
   | "archived"
   | "abandoned";
@@ -158,6 +159,7 @@ export interface HarnessProfile {
   thinkingLevel?: string;
   mode: "rpc" | "rpc-ui";
   noUi: boolean;
+  noTools?: boolean;
   tools: string[];
   approvalMode?: ApprovalMode;
   worktreeClone: false;
