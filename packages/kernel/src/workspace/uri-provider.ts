@@ -1,8 +1,13 @@
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { promisify } from "node:util";
-import type { PendingApproval, RunManifest } from "../types.ts";
-import type { WorkspaceManager } from "./workspace-manager.ts";
+import type { AgentRole, PendingApproval, RunManifest } from "../types.ts";
+import { assertPathContainedInDir, type WorkspaceManager } from "./workspace-manager.ts";
+
+export interface UriCallerContext {
+  sessionId?: string;
+  role?: AgentRole;
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -30,6 +35,7 @@ export class TailagentUriProvider {
   async resolve(
     rawUrl: string,
     callerWorkspaceSlug?: string,
+    callerContext?: UriCallerContext,
   ): Promise<TailagentUriResponse> {
     let parsed: URL;
     try {
@@ -49,7 +55,7 @@ export class TailagentUriProvider {
         return await this.handleProc(segments, callerWorkspaceSlug);
       }
       if (host === "room") {
-        return this.handleRoom(segments, parsed.searchParams);
+        return this.handleRoom(segments, parsed.searchParams, callerWorkspaceSlug, callerContext);
       }
       if (host === "run") {
         return this.handleRun(segments, callerWorkspaceSlug);
@@ -159,7 +165,12 @@ export class TailagentUriProvider {
     return { isError: true, error: `Unsupported proc URI path: /${segments.join("/")}` };
   }
 
-  private handleRoom(segments: string[], params: URLSearchParams): TailagentUriResponse {
+  private handleRoom(
+    segments: string[],
+    params: URLSearchParams,
+    callerWorkspaceSlug?: string,
+    callerContext?: UriCallerContext,
+  ): TailagentUriResponse {
     const roomId = segments[0];
     const sub = segments[1] ?? "tail";
     if (!roomId || sub !== "tail") {
@@ -167,6 +178,30 @@ export class TailagentUriProvider {
     }
     const found = this.deps.workspaceManager.findRoomOwner(roomId);
     if (!found) return { isError: true, error: `Room not found: ${roomId}` };
+
+    // B2 / INV-7: Enforce workspace & brain_to_brain isolation on tailagent://room/...
+    if (found.room.kind === "brain_to_brain" && callerContext?.role === "chat") {
+      return {
+        isError: true,
+        error: `INV-7 violation: chat caller cannot access brain_to_brain room "${roomId}"`,
+      };
+    }
+    if (callerWorkspaceSlug && callerWorkspaceSlug !== "home") {
+      const isParticipant = Boolean(
+        callerContext?.sessionId &&
+          found.room.participants.some(
+            (p) => p.kind === "session" && p.id === callerContext.sessionId,
+          ),
+      );
+      const belongsToCallerWorkspace = found.workspace.workdir.slug === callerWorkspaceSlug;
+      if (!belongsToCallerWorkspace && !isParticipant) {
+        return {
+          isError: true,
+          error: `INV-7 workspace isolation violation: workspace "${callerWorkspaceSlug}" cannot access room "${roomId}"`,
+        };
+      }
+    }
+
     const limit = Math.max(1, Math.min(200, Number(params.get("limit") ?? 20) || 20));
     const messages = found.workspace.db.listRoomMessages(roomId, { limit });
     return {
@@ -209,7 +244,13 @@ export class TailagentUriProvider {
     if (!ws) return { isError: true, error: `Artifact not found: ${artifactId}` };
     this.assertWorkspaceAccess(ws.workdir.slug, callerWorkspaceSlug);
     const art = ws.db.getArtifact(artifactId)!;
-    const body = await readFile(art.filePath, "utf8");
+    // B8: Verify artifact realpath is strictly contained within workspace runsDir (blocks symlink escape).
+    const safePath = await assertPathContainedInDir(
+      ws.workdir.layout.runsDir,
+      art.filePath,
+      `artifact "${artifactId}"`,
+    );
+    const body = await readFile(safePath, "utf8");
     const contentType = art.filePath.endsWith(".json")
       ? "application/json"
       : art.filePath.endsWith(".md")

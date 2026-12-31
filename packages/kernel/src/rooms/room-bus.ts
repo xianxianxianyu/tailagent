@@ -152,6 +152,12 @@ export class RoomBus {
       throw new Error(`Room not found: ${input.roomId}`);
     }
     const { workspace, room } = found;
+    if (room.archivedAt !== null) {
+      const err = new Error(`Cannot post to archived room: ${room.id}`);
+      (err as Error & { statusCode?: number; code?: string }).statusCode = 409;
+      (err as Error & { statusCode?: number; code?: string }).code = "ROOM_ARCHIVED";
+      throw err;
+    }
     const mentions = extractMentions(input.body, input.mentions);
     const hopCount = input.hopCount ?? 0;
 
@@ -250,7 +256,10 @@ export class RoomBus {
     for (const target of targets) {
       const promptText = this.formatDeltaTurnPrompt(room, envelope, target);
       try {
-        const res = await this.processPool.prompt(target.id, promptText);
+        // B10: Propagate next hop count so any host-tool room_post during this turn preserves hopCount.
+        const res = await this.processPool.prompt(target.id, promptText, {
+          hopCount: envelope.hopCount + 1,
+        });
         if (isNoReply(res.assistantText)) {
           continue;
         }

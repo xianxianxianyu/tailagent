@@ -56,7 +56,9 @@ export const HARNESS_PROFILES: Record<AgentRole, HarnessProfile> = {
     thinkingLevel: "medium",
     mode: "rpc-ui",
     noUi: true,
-    tools: ["web_search", "read", "write"],
+    // B3 / INV-4: Built-in `write` is removed so researcher cannot escape its sandbox;
+    // all writes go through host-guarded `submit_research` / `write_research_artifact`.
+    tools: ["web_search", "read"],
     worktreeClone: false,
     tokenBudget: "unlimited",
     idleTtlMs: 0,

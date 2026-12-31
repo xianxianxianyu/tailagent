@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
@@ -23,6 +24,32 @@ export async function getCurrentBranch(repoPath: string): Promise<string> {
 
 export async function getGitStatusPorcelain(dir: string): Promise<string> {
   return (await runGit(["status", "--porcelain"], dir)).trim();
+}
+
+export interface GitTreeSnapshot {
+  head: string;
+  statusPorcelain: string;
+  stagedDiffSha256: string;
+  unstagedDiffSha256: string;
+}
+
+/**
+ * Captures HEAD commit, working tree status, and SHA-256 digests of staged & unstaged diffs
+ * so verifier zero-mutation enforcement (INV-4 / B6) catches both working-tree edits and `git commit`.
+ */
+export async function snapshotGitTreeState(dir: string): Promise<GitTreeSnapshot> {
+  const [head, statusPorcelain, stagedDiff, unstagedDiff] = await Promise.all([
+    getHeadCommit(dir),
+    getGitStatusPorcelain(dir),
+    runGit(["diff", "--cached"], dir),
+    runGit(["diff"], dir),
+  ]);
+  return {
+    head,
+    statusPorcelain,
+    stagedDiffSha256: createHash("sha256").update(stagedDiff, "utf8").digest("hex"),
+    unstagedDiffSha256: createHash("sha256").update(unstagedDiff, "utf8").digest("hex"),
+  };
 }
 
 export async function createGitWorktree(params: {

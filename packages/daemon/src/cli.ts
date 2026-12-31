@@ -1,6 +1,8 @@
 #!/usr/bin/env node
+import { realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { TailagentDaemon } from "./server.ts";
 
 interface CliArgs {
@@ -9,6 +11,7 @@ interface CliArgs {
   port: number;
   homeDir: string;
   url: string;
+  allowedOrigins: string[];
 }
 
 export function parseCliArgs(argv: string[]): CliArgs {
@@ -17,17 +20,23 @@ export function parseCliArgs(argv: string[]): CliArgs {
   let port = 7421;
   let homeDir = path.join(os.homedir(), ".tailagent-home");
   let explicitUrl: string | null = null;
+  const allowedOrigins: string[] = [];
 
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i]!;
-    if (arg === "--host" && argv[i + 1]) {
+    if (arg === "--host" && argv[i + 1] !== undefined) {
       host = argv[++i]!;
-    } else if (arg === "--port" && argv[i + 1]) {
-      port = Number(argv[++i]!) || 7421;
-    } else if (arg === "--home" && argv[i + 1]) {
+    } else if (arg === "--port" && argv[i + 1] !== undefined) {
+      const parsed = Number(argv[++i]!);
+      if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 65535) {
+        port = parsed;
+      }
+    } else if (arg === "--home" && argv[i + 1] !== undefined) {
       homeDir = argv[++i]!;
-    } else if (arg === "--url" && argv[i + 1]) {
+    } else if (arg === "--url" && argv[i + 1] !== undefined) {
       explicitUrl = argv[++i]!;
+    } else if (arg === "--allowed-origin" && argv[i + 1] !== undefined) {
+      allowedOrigins.push(argv[++i]!);
     }
   }
 
@@ -37,6 +46,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     port,
     homeDir,
     url: explicitUrl ?? `http://${host}:${port}`,
+    allowedOrigins,
   };
 }
 
@@ -52,13 +62,17 @@ export async function runCli(argv: string[]): Promise<number> {
       host: args.host,
       port: args.port,
       homeDir: args.homeDir,
+      allowedOrigins: args.allowedOrigins,
     });
     const info = await daemon.start();
     process.stdout.write(
       `tailagentd listening on ${info.baseUrl} (home=${daemon.homeDir})\n`,
     );
 
+    let shuttingDown = false;
     const shutdown = async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       process.stdout.write("\ntailagentd shutting down...\n");
       await daemon.stop();
       process.exit(0);
@@ -138,11 +152,22 @@ export async function runCli(argv: string[]): Promise<number> {
     return 0;
   }
 
-  process.stderr.write(`Usage: tailagent <up|ps|status> [--host 127.0.0.1] [--port 7421] [--home <dir>] [--url <url>]\n`);
+  process.stderr.write(
+    `Usage: tailagent <up|ps|status> [--host 127.0.0.1] [--port 7421] [--home <dir>] [--url <url>] [--allowed-origin <origin>]\n`,
+  );
   return 2;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+const isCliEntrypoint = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+})();
+
+if (isCliEntrypoint) {
   runCli(process.argv.slice(2))
     .then((code) => {
       if (code !== 0) process.exit(code);

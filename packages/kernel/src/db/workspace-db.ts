@@ -394,14 +394,31 @@ export class WorkspaceDb {
   }
 
   reconcilePhysicalStatesAfterRestart(): number {
-    const res = this.db
+    const now = Date.now();
+    const physRes = this.db
       .prepare(`
         UPDATE sessions
-        SET physical_state = 'hibernated'
+        SET physical_state = 'hibernated', last_active_at = ?
         WHERE physical_state IN ('spawning', 'running', 'idle', 'restoring')
       `)
-      .run();
-    return Number(res.changes ?? 0);
+      .run(now);
+    const waitRes = this.db
+      .prepare(`
+        UPDATE sessions
+        SET semantic_state = 'active', last_active_at = ?
+        WHERE semantic_state = 'waiting_human'
+      `)
+      .run(now);
+    // Any unresolved pending approvals/asks died with the previous daemon process;
+    // mark them resolved/cancelled so they never remain orphaned.
+    this.db
+      .prepare(`
+        UPDATE human_interventions
+        SET decision_json = ?, actor = 'system', resolved_at = ?, consumed_by_director_at = NULL
+        WHERE resolved_at IS NULL
+      `)
+      .run(JSON.stringify({ cancelled: true, reason: "daemon_restart" }), now);
+    return Number(physRes.changes ?? 0) + Number(waitRes.changes ?? 0);
   }
 
   private mapSession(r: Record<string, unknown>): SessionRecord {
@@ -701,15 +718,19 @@ export class WorkspaceDb {
 
   resolveHumanIntervention(id: string, decision: Record<string, unknown>, actor?: string): void {
     const now = Date.now();
+    // Always reset consumed_by_director_at = NULL so the resolved decision is
+    // guaranteed to be delivered on the director's next turn (B5).
     if (actor) {
       this.db
         .prepare(
-          "UPDATE human_interventions SET decision_json = ?, actor = ?, resolved_at = ? WHERE id = ?",
+          "UPDATE human_interventions SET decision_json = ?, actor = ?, resolved_at = ?, consumed_by_director_at = NULL WHERE id = ?",
         )
         .run(JSON.stringify(decision), actor, now, id);
     } else {
       this.db
-        .prepare("UPDATE human_interventions SET decision_json = ?, resolved_at = ? WHERE id = ?")
+        .prepare(
+          "UPDATE human_interventions SET decision_json = ?, resolved_at = ?, consumed_by_director_at = NULL WHERE id = ?",
+        )
         .run(JSON.stringify(decision), now, id);
     }
   }
@@ -726,7 +747,9 @@ export class WorkspaceDb {
       params.push(filter.sessionId);
     }
     if (filter?.unconsumedOnly) {
-      clauses.push("consumed_by_director_at IS NULL");
+      // Only resolved interventions are eligible for director consumption so
+      // pending approvals are never marked consumed before the human decides (B5).
+      clauses.push("consumed_by_director_at IS NULL AND resolved_at IS NOT NULL");
     }
     if (filter?.kind) {
       clauses.push("kind = ?");

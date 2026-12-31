@@ -222,6 +222,10 @@ export class OmpRpcClient {
 
   private exited = false;
   private exitSettled = false;
+  private exitInfo: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+  private readonly exitListeners = new Set<
+    (info: { code: number | null; signal: NodeJS.Signals | null }) => void
+  >();
   private readonly exitResolve: (info: {
     code: number | null;
     signal: NodeJS.Signals | null;
@@ -384,6 +388,30 @@ export class OmpRpcClient {
 
   onExtensionUiRequest(handler: (frame: RpcExtensionUiRequestFrame) => Promise<void> | void): void {
     this.extensionUiHandler = handler;
+  }
+
+  onExit(
+    handler: (info: { code: number | null; signal: NodeJS.Signals | null }) => void,
+  ): () => void {
+    if (this.exitSettled && this.exitInfo) {
+      const info = this.exitInfo;
+      queueMicrotask(() => {
+        try {
+          handler(info);
+        } catch {
+          // Isolate listener errors.
+        }
+      });
+      return () => {};
+    }
+    this.exitListeners.add(handler);
+    return () => {
+      this.exitListeners.delete(handler);
+    };
+  }
+
+  waitExit(): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+    return this.exitPromise;
   }
 
   sendRaw(payload: Record<string, unknown>): void {
@@ -1159,7 +1187,16 @@ export class OmpRpcClient {
   private settleExit(info: { code: number | null; signal: NodeJS.Signals | null }): void {
     if (this.exitSettled) return;
     this.exitSettled = true;
+    this.exitInfo = info;
     this.exitResolve(info);
+    for (const listener of this.exitListeners) {
+      try {
+        listener(info);
+      } catch {
+        // Isolate exit listener errors.
+      }
+    }
+    this.exitListeners.clear();
   }
 
   private failClient(err: Error): void {

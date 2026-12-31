@@ -97,6 +97,7 @@ export class TailAgentKernel {
   async unmountWorkspace(slug: string): Promise<boolean> {
     const ws = this.workspaceManager.getWorkspaceBySlug(slug);
     if (ws) {
+      this.triggerEngine.cleanupWorkspace(slug);
       for (const s of ws.db.listSessions()) {
         await this.processPool.hibernate(s.id, { force: true }).catch(() => {});
       }

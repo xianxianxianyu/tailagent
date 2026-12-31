@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
-import { access, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { WorkspaceDb } from "../db/workspace-db.ts";
@@ -13,7 +13,11 @@ import type {
   WorkdirLayout,
   WorkspaceConfigFile,
 } from "../types.ts";
-import { writeProcLocksSnapshot, writeProcSessionSnapshot } from "./proc-writer.ts";
+import {
+  purgeProcPendingApprovals,
+  writeProcLocksSnapshot,
+  writeProcSessionSnapshot,
+} from "./proc-writer.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -85,29 +89,135 @@ async function pathExists(p: string): Promise<boolean> {
   }
 }
 
-async function resolveGitDir(repoPath: string): Promise<string | null> {
-  const dotGit = path.join(repoPath, ".git");
-  if (!(await pathExists(dotGit))) return null;
-  const info = await stat(dotGit);
-  if (info.isDirectory()) return dotGit;
-  if (info.isFile()) {
-    const text = (await readFile(dotGit, "utf8")).trim();
-    const match = /^gitdir:\s*(.+)$/m.exec(text);
-    if (match?.[1]) {
-      return path.resolve(repoPath, match[1].trim());
-    }
+/**
+ * Verifies that `targetPath` resolves (via `realpath`) strictly within `baseDir` (via `realpath`).
+ * Prevents both lexical `..` traversal and symlink escapes (B7/B8).
+ */
+export async function assertPathContainedInDir(
+  baseDir: string,
+  targetPath: string,
+  label = "path",
+): Promise<string> {
+  const realBase = await realpath(baseDir);
+  const realTarget = await realpath(targetPath);
+  if (realTarget !== realBase && !realTarget.startsWith(realBase + path.sep)) {
+    const err = new Error(`Forbidden ${label}: target escapes allowed directory`);
+    (err as Error & { statusCode?: number; code?: string }).statusCode = 403;
+    (err as Error & { statusCode?: number; code?: string }).code = "PATH_CONTAINMENT_VIOLATION";
+    throw err;
   }
-  return null;
+  return realTarget;
 }
 
 /**
- * Idempotently appends `.tailagent/` and `.tailagent/state/` to `<repo>/.git/info/exclude`
- * without ever touching the project's `.gitignore`.
+ * Resolves a possibly-nonexistent target path under `baseDir`, checking that
+ * neither lexical traversal nor any existing symlink segment escapes `realpath(baseDir)`.
+ */
+export async function resolveConfinedTargetPath(
+  baseDir: string,
+  relativeOrTargetPath: string,
+  label = "path",
+): Promise<{ realBase: string; resolvedTarget: string }> {
+  if (relativeOrTargetPath.includes("\0")) {
+    const err = new Error(`Invalid ${label}: contains null byte`);
+    (err as Error & { statusCode?: number }).statusCode = 400;
+    throw err;
+  }
+  const realBase = await realpath(baseDir);
+  const resolvedTarget = path.resolve(realBase, relativeOrTargetPath);
+  if (resolvedTarget !== realBase && !resolvedTarget.startsWith(realBase + path.sep)) {
+    const err = new Error(`Forbidden ${label}: target escapes allowed directory`);
+    (err as Error & { statusCode?: number; code?: string }).statusCode = 403;
+    (err as Error & { statusCode?: number; code?: string }).code = "PATH_CONTAINMENT_VIOLATION";
+    throw err;
+  }
+
+  // Walk every existing path prefix from realBase down to resolvedTarget to reject symlinks escaping realBase.
+  const rel = path.relative(realBase, resolvedTarget);
+  if (rel && rel !== ".") {
+    const parts = rel.split(path.sep);
+    let current = realBase;
+    for (const part of parts) {
+      current = path.join(current, part);
+      try {
+        const lst = await lstat(current);
+        const realCur = await realpath(current);
+        if (realCur !== realBase && !realCur.startsWith(realBase + path.sep)) {
+          const err = new Error(`Forbidden ${label}: symlink escapes allowed directory`);
+          (err as Error & { statusCode?: number; code?: string }).statusCode = 403;
+          (err as Error & { statusCode?: number; code?: string }).code = "PATH_CONTAINMENT_VIOLATION";
+          throw err;
+        }
+        // Reject writing directly through a symlink leaf when target is a symlink.
+        if (lst.isSymbolicLink() && current === resolvedTarget) {
+          const err = new Error(`Forbidden ${label}: symlink target is not allowed`);
+          (err as Error & { statusCode?: number; code?: string }).statusCode = 403;
+          (err as Error & { statusCode?: number; code?: string }).code = "PATH_CONTAINMENT_VIOLATION";
+          throw err;
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+          break;
+        }
+        throw err;
+      }
+    }
+  }
+
+  return { realBase, resolvedTarget };
+}
+
+async function resolveCommonGitDir(repoPath: string): Promise<string | null> {
+  const dotGit = path.join(repoPath, ".git");
+  let gitDir: string | null = null;
+
+  if (await pathExists(dotGit)) {
+    const info = await stat(dotGit);
+    if (info.isDirectory()) {
+      gitDir = dotGit;
+    } else if (info.isFile()) {
+      const text = (await readFile(dotGit, "utf8")).trim();
+      const match = /^gitdir:\s*(.+)$/m.exec(text);
+      if (match?.[1]) {
+        gitDir = path.resolve(repoPath, match[1].trim());
+      }
+    }
+  }
+
+  if (gitDir) {
+    // Linked git worktrees store a `commondir` file inside their per-worktree gitdir
+    // pointing to the shared `.git` directory where Git reads `info/exclude` (B1).
+    const commondirFile = path.join(gitDir, "commondir");
+    if (await pathExists(commondirFile)) {
+      const commonRel = (await readFile(commondirFile, "utf8")).trim();
+      if (commonRel) {
+        return path.resolve(gitDir, commonRel);
+      }
+    }
+    return gitDir;
+  }
+
+  try {
+    const { stdout } = await execFileAsync(
+      "git",
+      ["rev-parse", "--git-common-dir"],
+      { cwd: repoPath },
+    );
+    const commonDir = stdout.trim();
+    return commonDir ? path.resolve(repoPath, commonDir) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Idempotently appends `.tailagent/` and `.tailagent/state/` to `<commonGitDir>/info/exclude`
+ * (working for both regular repos and linked git worktrees) without ever touching `.gitignore`.
  */
 export async function ensureGitInfoExclude(repoPath: string): Promise<boolean> {
-  const gitDir = await resolveGitDir(repoPath);
-  if (!gitDir) return false;
-  const infoDir = path.join(gitDir, "info");
+  const commonGitDir = await resolveCommonGitDir(repoPath);
+  if (!commonGitDir) return false;
+  const infoDir = path.join(commonGitDir, "info");
   await mkdir(infoDir, { recursive: true });
   const excludePath = path.join(infoDir, "exclude");
 
@@ -410,6 +520,12 @@ export class WorkspaceManager {
 
     const db = new WorkspaceDb(layout.workspaceDbPath);
     db.reconcilePhysicalStatesAfterRestart();
+    // Purge stale on-disk pending approvals from prior process lifetime and
+    // refresh /proc/sessions/*.json to match reconciled SQLite truth.
+    await purgeProcPendingApprovals(layout);
+    await Promise.all(
+      db.listSessions().map((s) => writeProcSessionSnapshot(layout, s)),
+    );
 
     const existingRow = db.getWorkspaceById(config.id) ?? db.getWorkspaceBySlug(config.slug);
     const now = Date.now();

@@ -33,15 +33,20 @@ import {
   writeProcLocksSnapshot,
   writeProcSessionSnapshot,
 } from "../workspace/proc-writer.ts";
-import type { MountedWorkspace, WorkspaceManager } from "../workspace/workspace-manager.ts";
+import {
+  resolveConfinedTargetPath,
+  type MountedWorkspace,
+  type WorkspaceManager,
+} from "../workspace/workspace-manager.ts";
 import {
   commitWorktreeChangesIfDirty,
   createGitWorktree,
-  getGitStatusPorcelain,
   getHeadCommit,
   getWorktreeDiff,
   mergeWorktreeBranch,
   removeGitWorktree,
+  snapshotGitTreeState,
+  type GitTreeSnapshot,
 } from "./git-worktree.ts";
 
 export interface ConfirmPlanInput {
@@ -204,10 +209,13 @@ export class PyramidOrchestrator {
         ...summaryLines,
         "",
       ].join("\n");
-      ws.db.markInterventionsConsumed(unreadInterventions.map((hi) => hi.id));
     }
 
     const res = await this.processPool.prompt(directorSessionId, prefix + message);
+    // B5: Mark interventions consumed ONLY after the director turn completes cleanly.
+    if (unreadInterventions.length > 0 && !ws.db.isClosed()) {
+      ws.db.markInterventionsConsumed(unreadInterventions.map((hi) => hi.id));
+    }
     return res.assistantText;
   }
 
@@ -282,7 +290,7 @@ export class PyramidOrchestrator {
         (err as Error & { code?: string }).code = "PLAN_NOT_APPROVED";
         throw err;
       }
-      if (input.planHash && input.planHash !== plan.planHash) {
+      if (input.planHash !== undefined && input.planHash !== plan.planHash) {
         const err = new Error(
           `plan_hash mismatch: expected ${plan.planHash}, got ${input.planHash}`,
         );
@@ -340,10 +348,11 @@ export class PyramidOrchestrator {
 
     this.sessionSubmissions.set(sessionId, {});
 
-    // For verifier, snapshot git status before execution to enforce zero repo mutation (INV-4).
-    let preVerifyStatus: string | null = null;
+    // For verifier, snapshot HEAD, git status, and staged/unstaged diff hashes before execution
+    // to enforce zero repo mutation (INV-4 / B6 — also catches `git commit`).
+    let preVerifySnapshot: GitTreeSnapshot | null = null;
     if (input.role === "verifier" && ws.workdir.repoPath) {
-      preVerifyStatus = await getGitStatusPorcelain(workdirPath).catch(() => "");
+      preVerifySnapshot = await snapshotGitTreeState(workdirPath).catch(() => null);
     }
 
     let assistantText: string | null = null;
@@ -413,19 +422,38 @@ export class PyramidOrchestrator {
         });
       }
 
-      // INV-4 Verifier zero-mutation enforcement.
-      if (input.role === "verifier" && preVerifyStatus !== null) {
-        const postVerifyStatus = await getGitStatusPorcelain(workdirPath).catch(() => "");
-        if (postVerifyStatus !== preVerifyStatus) {
+      // INV-4 / B6 Verifier zero-mutation enforcement (HEAD + status + staged/unstaged diffs).
+      if (input.role === "verifier" && preVerifySnapshot !== null) {
+        const postVerifySnapshot = await snapshotGitTreeState(workdirPath).catch(() => null);
+        const diffs: string[] = [];
+        if (!postVerifySnapshot) {
+          diffs.push("git tree state unreadable after verification");
+        } else {
+          if (postVerifySnapshot.head !== preVerifySnapshot.head) {
+            diffs.push(`HEAD changed: ${preVerifySnapshot.head} -> ${postVerifySnapshot.head}`);
+          }
+          if (postVerifySnapshot.statusPorcelain !== preVerifySnapshot.statusPorcelain) {
+            diffs.push(
+              `status changed: before="${preVerifySnapshot.statusPorcelain}", after="${postVerifySnapshot.statusPorcelain}"`,
+            );
+          }
+          if (postVerifySnapshot.stagedDiffSha256 !== preVerifySnapshot.stagedDiffSha256) {
+            diffs.push("staged diff changed");
+          }
+          if (postVerifySnapshot.unstagedDiffSha256 !== preVerifySnapshot.unstagedDiffSha256) {
+            diffs.push("unstaged diff changed");
+          }
+        }
+        if (diffs.length > 0) {
           const mutatedVerdict: VerifyVerdict = {
             verdict: "fail",
             checks: [
               ...(this.sessionSubmissions.get(sessionId)?.verify?.checks ?? []),
               {
-                criterion: "Verifier must not mutate repository files (INV-4)",
-                command: "git status --porcelain",
+                criterion: "Verifier must not mutate repository state or HEAD (INV-4)",
+                command: "git rev-parse HEAD && git status --porcelain && git diff",
                 exitCode: 1,
-                evidenceSummary: `Repository mutated during verification: before="${preVerifyStatus}", after="${postVerifyStatus}"`,
+                evidenceSummary: `Repository mutated during verification: ${diffs.join("; ")}`,
                 passed: false,
               },
             ],
@@ -440,7 +468,7 @@ export class PyramidOrchestrator {
             kind: "verify",
             filePath: verifyPath,
             content: raw,
-            summary: "FAILED: verifier mutated repository files (INV-4)",
+            summary: "FAILED: verifier mutated repository state (INV-4)",
           });
         }
       }
@@ -542,7 +570,7 @@ export class PyramidOrchestrator {
     if (!ws) throw new Error(`Plan not found: ${planId}`);
     const plan = ws.db.getPlan(planId)!;
 
-    if (input.expectedPlanHash && input.expectedPlanHash !== plan.planHash) {
+    if (input.expectedPlanHash !== undefined && input.expectedPlanHash !== plan.planHash) {
       const err = new Error(
         `plan_hash mismatch for plan ${planId}: expected ${plan.planHash}, got ${input.expectedPlanHash}`,
       );
@@ -865,6 +893,27 @@ export class PyramidOrchestrator {
       const mentions = Array.isArray(args.mentions)
         ? args.mentions.filter((m): m is string => typeof m === "string")
         : [];
+      // B10: Enforce participant membership, block chat from brain_to_brain rooms,
+      // and propagate current turn's hopCount so max_hops cannot be reset via room_post.
+      const foundRoom = this.roomBus.getRoom(roomId);
+      if (!foundRoom) {
+        return { text: `Room not found: ${roomId}`, isError: true };
+      }
+      if (foundRoom.room.kind === "brain_to_brain" && session.role === "chat") {
+        return {
+          text: `INV-7 violation: chat session "${session.id}" cannot post to brain_to_brain room "${roomId}"`,
+          isError: true,
+        };
+      }
+      const isParticipant = foundRoom.room.participants.some(
+        (p) => p.kind === "session" && p.id === session.id,
+      );
+      if (!isParticipant) {
+        return {
+          text: `INV-7 violation: session "${session.id}" is not an active participant of room "${roomId}"`,
+          isError: true,
+        };
+      }
       const res = await this.roomBus.postMessage({
         roomId,
         senderKind: "session",
@@ -872,12 +921,14 @@ export class PyramidOrchestrator {
         messageType: "chat",
         mentions,
         body,
+        hopCount: ctx.activeHopCount ?? 0,
       });
       return {
         text: JSON.stringify({
           messageId: res.envelope.id,
           seq: res.envelope.seq,
           wokenSessionIds: res.wokenSessionIds,
+          blockedByMaxHops: res.blockedByMaxHops,
         }),
       };
     }
@@ -1059,6 +1110,42 @@ export class PyramidOrchestrator {
           planId: planRec.id,
           planHash: planRec.planHash,
           artifactUri: art.uri,
+        }),
+      };
+    }
+
+    if (toolName === "write_research_artifact") {
+      if (session.role !== "researcher" || !session.runId) {
+        return {
+          text: "write_research_artifact is restricted to researcher sessions with an active runId",
+          isError: true,
+        };
+      }
+      const filename = typeof args.filename === "string" ? args.filename.trim() : "";
+      const content = typeof args.content === "string" ? args.content : "";
+      if (!filename || path.isAbsolute(filename)) {
+        return {
+          text: "write_research_artifact requires a non-empty relative filename",
+          isError: true,
+        };
+      }
+      const artDir = path.join(workspace.workdir.layout.runsDir, session.runId, "artifacts");
+      await mkdir(artDir, { recursive: true });
+      const { realBase, resolvedTarget } = await resolveConfinedTargetPath(
+        artDir,
+        filename,
+        "research artifact",
+      );
+      if (resolvedTarget === realBase) {
+        return { text: "Invalid research artifact filename", isError: true };
+      }
+      await mkdir(path.dirname(resolvedTarget), { recursive: true });
+      await writeFile(resolvedTarget, content, "utf8");
+      return {
+        text: JSON.stringify({
+          status: "written",
+          filePath: resolvedTarget,
+          bytes: Buffer.byteLength(content, "utf8"),
         }),
       };
     }

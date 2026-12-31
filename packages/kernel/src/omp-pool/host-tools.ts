@@ -363,6 +363,24 @@ export function getHostToolsForRole(role: AgentRole): RpcHostToolDefinition[] {
     case "researcher":
       return [
         {
+          name: "write_research_artifact",
+          label: "Write Research Artifact",
+          description:
+            "Write a scratch research file strictly inside this run's artifacts directory (relative path only).",
+          loadMode: "essential",
+          parameters: {
+            type: "object",
+            properties: {
+              filename: {
+                type: "string",
+                description: "Relative path under runs/<runId>/artifacts/",
+              },
+              content: { type: "string" },
+            },
+            required: ["filename", "content"],
+          },
+        },
+        {
           name: "submit_research",
           label: "Submit Research",
           description: "Persist the cited research report and structured sources into the run's artifact directory.",

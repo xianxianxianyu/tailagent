@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { watch, type FSWatcher } from "node:fs";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { realpathSync, watch, type FSWatcher } from "node:fs";
+import { mkdir, readdir, readFile, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { KernelEventBus } from "../events/event-bus.ts";
 import { sha256Hex } from "../omp-pool/host-tools.ts";
@@ -12,7 +12,25 @@ import type {
   TriggerRunRecord,
   TriggerSpec,
 } from "../types.ts";
-import type { MountedWorkspace, WorkspaceManager } from "../workspace/workspace-manager.ts";
+import {
+  resolveConfinedTargetPath,
+  type MountedWorkspace,
+  type WorkspaceManager,
+} from "../workspace/workspace-manager.ts";
+
+const AUTOMATION_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+function assertValidAutomationId(id: string): string {
+  if (!AUTOMATION_ID_RE.test(id)) {
+    const err = new Error(
+      `Invalid automation id "${id}": must match ${AUTOMATION_ID_RE.source}`,
+    );
+    (err as Error & { statusCode?: number; code?: string }).statusCode = 400;
+    (err as Error & { statusCode?: number; code?: string }).code = "INVALID_AUTOMATION_ID";
+    throw err;
+  }
+  return id;
+}
 
 /**
  * Minimal deterministic parser supporting `.json` and simple `.yml`/`.yaml` automation definitions
@@ -94,6 +112,7 @@ export class TriggerEngine {
   private readonly intervalTimers = new Map<string, NodeJS.Timeout>();
   private readonly fsWatchers = new Map<string, FSWatcher>();
   private readonly debounceTimers = new Map<string, NodeJS.Timeout>();
+  private readonly triggerWorkspaceSlugs = new Map<string, string>();
   private unsubscribeEvents: (() => void) | null = null;
 
   constructor(deps: {
@@ -124,6 +143,36 @@ export class TriggerEngine {
     }
   }
 
+  /**
+   * Stops and removes all active interval timers, fs watchers, and debounce timers
+   * registered by automations belonging to `workspaceSlug` (e.g. on unmountWorkspace).
+   */
+  cleanupWorkspace(workspaceSlug: string): void {
+    for (const [triggerId, slug] of this.triggerWorkspaceSlugs.entries()) {
+      if (slug !== workspaceSlug) continue;
+      this.clearTriggerListener(triggerId);
+    }
+  }
+
+  private clearTriggerListener(triggerId: string): void {
+    const timer = this.intervalTimers.get(triggerId);
+    if (timer) {
+      clearInterval(timer);
+      this.intervalTimers.delete(triggerId);
+    }
+    const watcher = this.fsWatchers.get(triggerId);
+    if (watcher) {
+      watcher.close();
+      this.fsWatchers.delete(triggerId);
+    }
+    const debounce = this.debounceTimers.get(triggerId);
+    if (debounce) {
+      clearTimeout(debounce);
+      this.debounceTimers.delete(triggerId);
+    }
+    this.triggerWorkspaceSlugs.delete(triggerId);
+  }
+
   private stopWatchers(): void {
     for (const timer of this.intervalTimers.values()) clearInterval(timer);
     this.intervalTimers.clear();
@@ -131,6 +180,7 @@ export class TriggerEngine {
     this.fsWatchers.clear();
     for (const timer of this.debounceTimers.values()) clearTimeout(timer);
     this.debounceTimers.clear();
+    this.triggerWorkspaceSlugs.clear();
   }
 
   async scanAllWorkspaces(): Promise<TriggerSpec[]> {
@@ -193,8 +243,11 @@ export class TriggerEngine {
         : this.workspaceManager.getHome();
     if (!ws) throw new Error(`Workspace not found: ${input.workspaceSlug}`);
 
+    // B7: Strict allowlist on automation ID and containment within automationsDir.
+    const specId = assertValidAutomationId(input.id ?? `trig_${randomUUID().slice(0, 10)}`);
+
     const spec: TriggerSpec = {
-      id: input.id ?? `trig_${randomUUID().slice(0, 10)}`,
+      id: specId,
       workdirId: ws.workdir.id,
       name: input.name,
       kind: input.kind,
@@ -206,8 +259,21 @@ export class TriggerEngine {
       maxHops: input.maxHops ?? 6,
     };
 
+    // B7: Validate fs.changed watchPath is strictly confined within realpath(workspace root) upfront.
+    if (spec.kind === "fs.changed" || spec.kind === "fswatch") {
+      const rawWatchPath = typeof spec.config.path === "string" ? spec.config.path : ".";
+      await resolveConfinedTargetPath(ws.workdir.layout.rootPath, rawWatchPath, "fs.changed watch path");
+    }
+
     await mkdir(ws.workdir.layout.automationsDir, { recursive: true });
-    const filePath = path.join(ws.workdir.layout.automationsDir, `${spec.id}.json`);
+    const realAutomationsDir = await realpath(ws.workdir.layout.automationsDir);
+    const filePath = path.resolve(realAutomationsDir, `${spec.id}.json`);
+    if (!filePath.startsWith(realAutomationsDir + path.sep)) {
+      const err = new Error("Automation path escapes automations directory");
+      (err as Error & { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+
     await writeFile(filePath, `${JSON.stringify(spec, null, 2)}\n`, "utf8");
     ws.db.upsertAutomation(spec);
     this.activateRuntimeListener(ws, spec);
@@ -388,17 +454,8 @@ export class TriggerEngine {
   }
 
   private activateRuntimeListener(ws: MountedWorkspace, spec: TriggerSpec): void {
-    // Clear previous listener for this trigger ID if re-registered.
-    const prevTimer = this.intervalTimers.get(spec.id);
-    if (prevTimer) {
-      clearInterval(prevTimer);
-      this.intervalTimers.delete(spec.id);
-    }
-    const prevWatcher = this.fsWatchers.get(spec.id);
-    if (prevWatcher) {
-      prevWatcher.close();
-      this.fsWatchers.delete(spec.id);
-    }
+    // Clear previous interval, fs watcher, AND pending debounce timer on re-registration.
+    this.clearTriggerListener(spec.id);
 
     if (!spec.enabled) return;
 
@@ -414,17 +471,28 @@ export class TriggerEngine {
         }, intervalMs);
         timer.unref?.();
         this.intervalTimers.set(spec.id, timer);
+        this.triggerWorkspaceSlugs.set(spec.id, ws.workdir.slug);
       }
       return;
     }
 
     if (spec.kind === "fs.changed" || spec.kind === "fswatch") {
-      const watchPath =
-        typeof spec.config.path === "string"
-          ? path.resolve(ws.workdir.layout.rootPath, spec.config.path)
-          : ws.workdir.layout.rootPath;
       const debounceMs = Math.max(50, Number(spec.config.debounceMs ?? 300));
       try {
+        // B7: Confine watchPath strictly within realpath(ws.workdir.layout.rootPath).
+        const realRoot = realpathSync(ws.workdir.layout.rootPath);
+        const candidateWatch =
+          typeof spec.config.path === "string"
+            ? path.resolve(realRoot, spec.config.path)
+            : realRoot;
+        if (candidateWatch !== realRoot && !candidateWatch.startsWith(realRoot + path.sep)) {
+          return;
+        }
+        const watchPath = realpathSync(candidateWatch);
+        if (watchPath !== realRoot && !watchPath.startsWith(realRoot + path.sep)) {
+          return;
+        }
+
         const watcher = watch(watchPath, { recursive: false }, (eventType, filename) => {
           if (filename && String(filename).includes(".tailagent")) return;
           clearTimeout(this.debounceTimers.get(spec.id));
@@ -440,8 +508,9 @@ export class TriggerEngine {
         });
         watcher.on("error", () => {});
         this.fsWatchers.set(spec.id, watcher);
+        this.triggerWorkspaceSlugs.set(spec.id, ws.workdir.slug);
       } catch {
-        // Ignore watch errors on nonexistent paths.
+        // Ignore watch errors on nonexistent or disallowed paths.
       }
     }
   }
@@ -497,7 +566,8 @@ export class TriggerEngine {
     ws: MountedWorkspace,
     fallbackId: string,
   ): TriggerSpec {
-    const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : fallbackId;
+    const rawId = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : fallbackId;
+    const id = assertValidAutomationId(rawId);
     const name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : id;
     const kind = (typeof raw.kind === "string" ? raw.kind : "manual") as TriggerKind;
     const enabled = raw.enabled !== false;

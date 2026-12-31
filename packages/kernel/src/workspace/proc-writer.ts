@@ -1,4 +1,4 @@
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type {
   PendingApproval,
@@ -101,4 +101,18 @@ export async function removeProcPendingApproval(
 ): Promise<void> {
   const filePath = path.join(layout.procApprovalsPendingDir, `${approvalId}.json`);
   await rm(filePath, { force: true });
+}
+
+export async function purgeProcPendingApprovals(layout: WorkdirLayout): Promise<void> {
+  let entries: string[];
+  try {
+    entries = await readdir(layout.procApprovalsPendingDir);
+  } catch {
+    return;
+  }
+  await Promise.all(
+    entries
+      .filter((name) => name.endsWith(".json"))
+      .map((name) => rm(path.join(layout.procApprovalsPendingDir, name), { force: true })),
+  );
 }

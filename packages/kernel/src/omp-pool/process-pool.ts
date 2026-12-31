@@ -37,6 +37,7 @@ export interface HostToolExecutionContext {
   workspace: MountedWorkspace;
   toolName: string;
   arguments: Record<string, unknown>;
+  activeHopCount?: number;
 }
 
 export type HostToolDispatcher = (
@@ -52,6 +53,10 @@ export interface OmpClientLike {
   ): void;
   onHostUriRequest(handler: (frame: RpcHostUriRequestFrame) => Promise<void> | void): void;
   onExtensionUiRequest(handler: (frame: RpcExtensionUiRequestFrame) => Promise<void> | void): void;
+  onExit?(
+    handler: (info: { code: number | null; signal: NodeJS.Signals | null }) => void,
+  ): () => void;
+  waitExit?(): Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
   negotiateProtocol(protocolVersion?: number): Promise<{ protocolVersion: number }>;
   setEventFilter(
     events: string[] | null,
@@ -135,8 +140,11 @@ interface PooledEntry {
   client: OmpClientLike;
   settled: boolean;
   busy: boolean;
+  intentionalClose: boolean;
+  activeHopCount: number | undefined;
   idleTimer: NodeJS.Timeout | null;
   unsubscribeFrame: () => void;
+  unsubscribeExit: () => void;
   pendingApprovalIds: Set<string>;
 }
 
@@ -289,6 +297,9 @@ export class OmpRpcProcessPool {
     sessionId: string,
     extra?: { runDir?: string; worktreePath?: string; planHash?: string },
   ): Promise<PooledEntry> {
+    if (this.shuttingDown) {
+      throw new Error(`OmpRpcProcessPool is shutting down; refusing to spawn ${sessionId}`);
+    }
     const found = this.workspaceManager.findSessionOwner(sessionId);
     if (!found) {
       throw new Error(`Cannot spawn unknown session: ${sessionId}`);
@@ -335,6 +346,12 @@ export class OmpRpcProcessPool {
       throw err;
     }
 
+    // B4: Check shuttingDown immediately after clientFactory resolves to avoid leaked child processes.
+    if (this.shuttingDown) {
+      await client.close(1_000).catch(() => {});
+      throw new Error(`OmpRpcProcessPool is shutting down; closed spawned client for ${session.id}`);
+    }
+
     try {
       await client.negotiateProtocol(2);
       await client.setEventFilter(null, "delta");
@@ -377,7 +394,10 @@ export class OmpRpcProcessPool {
           });
           return;
         }
-        const res = await this.uriProvider.resolve(frame.url, workspace.workdir.slug);
+        const res = await this.uriProvider.resolve(frame.url, workspace.workdir.slug, {
+          sessionId: session.id,
+          role: session.role,
+        });
         client.sendHostUriResult(frame.id, res);
       });
 
@@ -387,8 +407,11 @@ export class OmpRpcProcessPool {
         client,
         settled: true,
         busy: false,
+        intentionalClose: false,
+        activeHopCount: undefined,
         idleTimer: null,
         unsubscribeFrame: () => {},
+        unsubscribeExit: () => {},
         pendingApprovalIds: new Set(),
       };
 
@@ -399,6 +422,24 @@ export class OmpRpcProcessPool {
       entry.unsubscribeFrame = client.onFrame((frame) => {
         this.handleOutboundFrame(workspace, entry, frame);
       });
+
+      // B4: Check shuttingDown right before registering in entries map.
+      if (this.shuttingDown) {
+        entry.intentionalClose = true;
+        entry.unsubscribeFrame();
+        await client.close(1_000).catch(() => {});
+        throw new Error(`OmpRpcProcessPool is shutting down; aborted registering ${session.id}`);
+      }
+
+      if (typeof client.onExit === "function") {
+        entry.unsubscribeExit = client.onExit((info) => {
+          void this.handleUnexpectedChildExit(workspace, entry, info);
+        });
+      } else if (typeof client.waitExit === "function") {
+        void client.waitExit().then((info) => {
+          void this.handleUnexpectedChildExit(workspace, entry, info);
+        });
+      }
 
       this.entries.set(session.id, entry);
       await this.updateSessionAndEmit(workspace, session.id, {
@@ -422,6 +463,7 @@ export class OmpRpcProcessPool {
       runDir?: string;
       worktreePath?: string;
       planHash?: string;
+      hopCount?: number;
     },
   ): Promise<{ assistantText: string | null; settled: boolean }> {
     // Serialize concurrent turns per sessionId so a wake (e.g., human confirming a plan
@@ -450,6 +492,7 @@ export class OmpRpcProcessPool {
       runDir?: string;
       worktreePath?: string;
       planHash?: string;
+      hopCount?: number;
     },
   ): Promise<{ assistantText: string | null; settled: boolean }> {
     const found = this.workspaceManager.findSessionOwner(sessionId);
@@ -460,6 +503,7 @@ export class OmpRpcProcessPool {
     this.clearIdleTimer(entry);
     entry.busy = true;
     entry.settled = false;
+    entry.activeHopCount = options?.hopCount;
 
     await this.updateSessionAndEmit(workspace, sessionId, {
       physicalState: "running",
@@ -524,12 +568,24 @@ export class OmpRpcProcessPool {
       };
     } catch (err) {
       entry.busy = false;
+      // B4: Purge any lingering pending approvals if prompt timed out or errored.
+      const hadApprovals = entry.pendingApprovalIds.size > 0;
+      if (hadApprovals) {
+        await this.purgeEntryPendingApprovals(workspace, entry, "prompt_failed");
+      }
       if (!this.shuttingDown && !workspace.db.isClosed()) {
-        await this.updateSessionAndEmit(workspace, sessionId, {
-          physicalState: "idle",
-        });
+        // Only transition to idle if entry is still alive in the pool (was not evicted by crash).
+        if (this.entries.get(sessionId) === entry) {
+          const current = workspace.db.getSession(sessionId);
+          await this.updateSessionAndEmit(workspace, sessionId, {
+            physicalState: "idle",
+            ...(current?.semanticState === "waiting_human" ? { semanticState: "active" } : {}),
+          });
+        }
       }
       throw err;
+    } finally {
+      entry.activeHopCount = undefined;
     }
   }
 
@@ -567,15 +623,31 @@ export class OmpRpcProcessPool {
     timeoutMs = 60_000,
   ): Promise<{ answer: string; deltas: string[]; status: string }> {
     const entry = await this.ensureRunning(sessionId);
-    const res = await entry.client.btwAndWait(question, {
-      inject: false,
-      timeoutMs,
-    });
-    return {
-      answer: res.finalRecord.answer,
-      deltas: res.deltas,
-      status: res.finalRecord.status,
-    };
+    try {
+      const res = await entry.client.btwAndWait(question, {
+        inject: false,
+        timeoutMs,
+      });
+      return {
+        answer: res.finalRecord.answer,
+        deltas: res.deltas,
+        status: res.finalRecord.status,
+      };
+    } finally {
+      // NB: Reschedule idle hibernation TTL after btw() finishes when session is idle & settled.
+      if (
+        !this.shuttingDown &&
+        this.entries.get(sessionId) === entry &&
+        entry.settled &&
+        !entry.busy &&
+        entry.pendingApprovalIds.size === 0
+      ) {
+        const found = this.workspaceManager.findSessionOwner(sessionId);
+        if (found) {
+          this.scheduleIdleHibernation(found.workspace, entry);
+        }
+      }
+    }
   }
 
   async abort(sessionId: string, actor = "human"): Promise<{ aborted: boolean }> {
@@ -609,24 +681,33 @@ export class OmpRpcProcessPool {
         `Refusing to hibernate session ${sessionId} before session_settled (busy=${entry.busy}, settled=${entry.settled}, pendingApprovals=${entry.pendingApprovalIds.size})`,
       );
     }
+    entry.intentionalClose = true;
     this.clearIdleTimer(entry);
     entry.unsubscribeFrame();
+    entry.unsubscribeExit();
     this.entries.delete(sessionId);
 
-    for (const approvalId of entry.pendingApprovalIds) {
-      const pending = this.pendingApprovals.get(approvalId);
-      if (pending) {
-        this.pendingApprovals.delete(approvalId);
-        await removeProcPendingApproval(pending.workspace.workdir.layout, approvalId);
+    const found = this.workspaceManager.findSessionOwner(sessionId);
+    if (entry.pendingApprovalIds.size > 0 && found) {
+      await this.purgeEntryPendingApprovals(found.workspace, entry, "hibernated");
+    } else {
+      for (const approvalId of entry.pendingApprovalIds) {
+        const pending = this.pendingApprovals.get(approvalId);
+        if (pending) {
+          this.pendingApprovals.delete(approvalId);
+          await removeProcPendingApproval(pending.workspace.workdir.layout, approvalId).catch(() => {});
+        }
       }
+      entry.pendingApprovalIds.clear();
     }
 
     await entry.client.close(2_000).catch(() => {});
 
-    const found = this.workspaceManager.findSessionOwner(sessionId);
     if (found) {
+      const current = found.workspace.db.getSession(sessionId);
       await this.updateSessionAndEmit(found.workspace, sessionId, {
         physicalState: "hibernated",
+        ...(current?.semanticState === "waiting_human" ? { semanticState: "active" } : {}),
       });
     }
     return true;
@@ -684,6 +765,10 @@ export class OmpRpcProcessPool {
 
   async shutdownAll(): Promise<void> {
     this.shuttingDown = true;
+    // B4: Await all in-flight spawns so they observe shuttingDown and close their clients cleanly.
+    if (this.spawnInFlight.size > 0) {
+      await Promise.allSettled(this.spawnInFlight.values());
+    }
     const ids = Array.from(this.entries.keys());
     await Promise.all(ids.map((id) => this.hibernate(id, { force: true }).catch(() => {})));
     const pendingQueues = Array.from(this.promptQueues.values());
@@ -693,6 +778,65 @@ export class OmpRpcProcessPool {
       timer.unref?.();
       await Promise.race([Promise.allSettled(pendingQueues), timeout.promise]);
       clearTimeout(timer);
+    }
+  }
+
+  private async handleUnexpectedChildExit(
+    workspace: MountedWorkspace,
+    entry: PooledEntry,
+    info: { code: number | null; signal: NodeJS.Signals | null },
+  ): Promise<void> {
+    if (entry.intentionalClose || this.entries.get(entry.sessionId) !== entry) {
+      return;
+    }
+    this.clearIdleTimer(entry);
+    entry.unsubscribeFrame();
+    entry.unsubscribeExit();
+    this.entries.delete(entry.sessionId);
+    entry.busy = false;
+    entry.settled = true;
+
+    await this.purgeEntryPendingApprovals(
+      workspace,
+      entry,
+      `child_exited(code=${String(info.code)},signal=${String(info.signal)})`,
+    );
+
+    if (!this.shuttingDown && !workspace.db.isClosed()) {
+      const current = workspace.db.getSession(entry.sessionId);
+      await this.updateSessionAndEmit(workspace, entry.sessionId, {
+        physicalState: "crashed",
+        ...(current?.semanticState === "waiting_human" ? { semanticState: "active" } : {}),
+      });
+    }
+  }
+
+  private async purgeEntryPendingApprovals(
+    workspace: MountedWorkspace,
+    entry: PooledEntry,
+    reason: string,
+  ): Promise<void> {
+    const ids = Array.from(entry.pendingApprovalIds);
+    entry.pendingApprovalIds.clear();
+    for (const approvalId of ids) {
+      const pending = this.pendingApprovals.get(approvalId);
+      this.pendingApprovals.delete(approvalId);
+      const targetWs = pending?.workspace ?? workspace;
+      await removeProcPendingApproval(targetWs.workdir.layout, approvalId).catch(() => {});
+      if (!targetWs.db.isClosed()) {
+        targetWs.db.resolveHumanIntervention(
+          approvalId,
+          { cancelled: true, reason },
+          "system",
+        );
+      }
+      this.eventBus.emit({
+        type: "approval_resolved",
+        approvalId,
+        sessionId: entry.sessionId,
+        decision: { cancelled: true, actor: "system" },
+        timestamp: Date.now(),
+      });
     }
   }
 
@@ -710,11 +854,13 @@ export class OmpRpcProcessPool {
       return;
     }
     try {
+      const entry = this.entries.get(sessionId);
       const result = await this.hostToolDispatcher({
         session,
         workspace,
         toolName: frame.toolName,
         arguments: frame.arguments ?? {},
+        activeHopCount: entry?.activeHopCount,
       });
       client.sendHostToolResult(frame.id, result.text, {
         isError: result.isError,
@@ -768,6 +914,17 @@ export class OmpRpcProcessPool {
     });
 
     await writeProcPendingApproval(workspace.workdir.layout, approval);
+    // If the approval was already resolved, timed out, or purged by child exit while writing to disk,
+    // remove the just-written proc file and skip transitioning back to waiting_human.
+    if (
+      this.shuttingDown ||
+      this.entries.get(entry.sessionId) !== entry ||
+      !entry.pendingApprovalIds.has(approvalId)
+    ) {
+      await removeProcPendingApproval(workspace.workdir.layout, approvalId).catch(() => {});
+      return;
+    }
+
     await this.updateSessionAndEmit(workspace, entry.sessionId, {
       semanticState: "waiting_human",
     });
