@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { api } from "../api/client.ts";
 import type {
   ArchiveEntryWithWorkspace,
+  Room,
   SettingsTab,
   TriggerKind,
   TriggerSpec,
@@ -14,6 +15,7 @@ import { MiddleTruncate } from "./MiddleTruncate.tsx";
 interface SettingsModalProps {
   initialTab: SettingsTab;
   workspaces: WorkspaceListItem[];
+  rooms: Room[];
   automations: TriggerSpec[];
   onClose: () => void;
   onSync: () => Promise<void>;
@@ -34,6 +36,7 @@ const TRIGGER_KINDS: TriggerKind[] = [
 export function SettingsModal({
   initialTab,
   workspaces,
+  rooms,
   automations,
   onClose,
   onSync,
@@ -55,7 +58,12 @@ export function SettingsModal({
   const [autoWorkspaceSlug, setAutoWorkspaceSlug] = useState("home");
   const [autoBoundRole, setAutoBoundRole] = useState<"director" | "chat">("director");
   const [autoTargetMode, setAutoTargetMode] = useState<"fresh" | "existing">("fresh");
+  const [autoTargetRoomId, setAutoTargetRoomId] = useState("");
   const [autoBusy, setAutoBusy] = useState(false);
+  const activeRooms = rooms.filter((r) => r.archivedAt === null);
+  const effectiveTargetRoomId = activeRooms.some((r) => r.id === autoTargetRoomId)
+    ? autoTargetRoomId
+    : (activeRooms[0]?.id ?? "");
   const [firingId, setFiringId] = useState<string | null>(null);
 
   // Archive search
@@ -83,7 +91,10 @@ export function SettingsModal({
       api
         .searchArchive(archiveQuery.trim(), 30)
         .then((res) => {
-          if (!cancelled) setArchiveResults(res.results);
+          if (!cancelled) {
+            setArchiveResults(res.results);
+            setError(null);
+          }
         })
         .catch((err) => {
           if (!cancelled) setError(err instanceof Error ? err.message : String(err));
@@ -137,6 +148,7 @@ export function SettingsModal({
 
   const handleCreateAutomation = async () => {
     if (!autoName.trim() || autoBusy) return;
+    if (autoTargetMode === "existing" && !effectiveTargetRoomId) return;
     setAutoBusy(true);
     setError(null);
     setNotice(null);
@@ -147,6 +159,9 @@ export function SettingsModal({
         workspaceSlug: autoWorkspaceSlug,
         boundRole: autoBoundRole,
         targetRoomMode: autoTargetMode,
+        ...(autoTargetMode === "existing" && effectiveTargetRoomId
+          ? { targetRoomId: effectiveTargetRoomId }
+          : {}),
       });
       onAutomationCreated(res.automation);
       setAutoName("");
@@ -388,10 +403,28 @@ export function SettingsModal({
                     <option value="fresh">fresh room</option>
                     <option value="existing">existing room</option>
                   </select>
+                  {autoTargetMode === "existing" ? (
+                    <select
+                      className="field-select field-grow"
+                      aria-label="Target room"
+                      value={effectiveTargetRoomId}
+                      onChange={(e) => setAutoTargetRoomId(e.target.value)}
+                    >
+                      {activeRooms.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : null}
                   <button
                     type="button"
                     className="btn-primary btn-sm"
-                    disabled={!autoName.trim() || autoBusy}
+                    disabled={
+                      !autoName.trim() ||
+                      autoBusy ||
+                      (autoTargetMode === "existing" && !effectiveTargetRoomId)
+                    }
                     onClick={() => void handleCreateAutomation()}
                   >
                     <Zap size={13} strokeWidth={1.75} />

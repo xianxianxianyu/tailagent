@@ -12,6 +12,7 @@ import type {
 } from "../api/types.ts";
 import {
   classifyRoom,
+  extractTriggerEventFields,
   formatClockTime,
   getParticipantDisplayName,
   roomCategoryLabel,
@@ -28,6 +29,8 @@ interface ChatColumnProps {
   resolvedPlans: Record<string, PlanRecord>;
   pendingApprovals: PendingApproval[];
   loading: boolean;
+  error: string | null;
+  sseConnected: boolean;
   onOpenSession: (sessionId: string) => void;
   onActionCompleted: () => void;
 }
@@ -47,6 +50,8 @@ export function ChatColumn({
   resolvedPlans,
   pendingApprovals,
   loading,
+  error,
+  sseConnected,
   onOpenSession,
   onActionCompleted,
 }: ChatColumnProps) {
@@ -57,6 +62,11 @@ export function ChatColumn({
   const [mentionIdx, setMentionIdx] = useState(0);
   const endRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const hadSseConnectionRef = useRef(false);
+  if (sseConnected) {
+    hadSseConnectionRef.current = true;
+  }
+  const showSseReconnecting = !sseConnected && hadSseConnectionRef.current;
 
   const roomWorkspaceIds = useMemo(() => {
     if (!room) return new Set<string>();
@@ -138,9 +148,8 @@ export function ChatColumn({
     const cursor = el?.selectionStart ?? draft.length;
     const before = draft.slice(0, cursor);
     const after = draft.slice(cursor);
-    const replaced = before.replace(/(?:^|\s)@([a-zA-Z0-9._:-]*)$/, (full) => {
-      const prefix = full.startsWith(" ") ? " " : "";
-      return `${prefix}@${handle} `;
+    const replaced = before.replace(/(^|\s)@([a-zA-Z0-9._:-]*)$/, (_full, lead: string) => {
+      return `${lead}@${handle} `;
     });
     const next = replaced + after;
     setDraft(next);
@@ -155,13 +164,13 @@ export function ChatColumn({
 
   const handleSend = async () => {
     if (!room || !draft.trim() || sending || room.archivedAt !== null) return;
+    const body = draft.trim();
     setSending(true);
     setSendError(null);
     try {
-      const body = draft.trim();
+      await api.postRoomMessage(room.id, { body });
       setDraft("");
       setMentionQuery(null);
-      await api.postRoomMessage(room.id, { body });
     } catch (err) {
       setSendError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -213,6 +222,16 @@ export function ChatColumn({
       {/* Scrollable centered timeline */}
       <div className="chat-scroll">
         <div className="chat-column">
+          {error ? (
+            <div className="inline-error chat-status-banner" role="alert" data-testid="connection-banner">
+              Unable to reach daemon: {error}
+            </div>
+          ) : showSseReconnecting ? (
+            <div className="inline-warning chat-status-banner" role="status" data-testid="connection-banner">
+              Live event stream disconnected — reconnecting…
+            </div>
+          ) : null}
+
           {loading ? (
             <div className="single-skeleton">
               <div className="skeleton-bar" />
@@ -238,6 +257,10 @@ export function ChatColumn({
                   const payloadPlanId =
                     payload && typeof payload.planId === "string" ? payload.planId : null;
                   const resolvedPlan = payloadPlanId ? resolvedPlans[payloadPlanId] : undefined;
+                  const triggerFields =
+                    msg.messageType === "trigger_event"
+                      ? extractTriggerEventFields(payload)
+                      : null;
 
                   return (
                     <article
@@ -265,16 +288,16 @@ export function ChatColumn({
                         <MarkdownView content={msg.body} />
                       </div>
 
-                      {payload && msg.messageType === "trigger_event" ? (
-                        <div className="envelope-payload mono">
-                          {typeof payload.triggerName === "string" ? (
-                            <span>trigger={payload.triggerName}</span>
+                      {triggerFields ? (
+                        <div className="envelope-payload mono" data-testid={`trigger-payload-${msg.id}`}>
+                          {triggerFields.triggerName ? (
+                            <span>trigger={triggerFields.triggerName}</span>
                           ) : null}
-                          {typeof payload.triggerKind === "string" ? (
-                            <span>kind={payload.triggerKind}</span>
+                          {triggerFields.triggerKind ? (
+                            <span>kind={triggerFields.triggerKind}</span>
                           ) : null}
-                          {typeof payload.dedupeKey === "string" ? (
-                            <span>key={payload.dedupeKey}</span>
+                          {triggerFields.dedupeKey ? (
+                            <span>key={triggerFields.dedupeKey}</span>
                           ) : null}
                         </div>
                       ) : null}

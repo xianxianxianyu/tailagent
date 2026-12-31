@@ -84,6 +84,8 @@ export function App() {
         resolvedPlans={state.resolvedPlans}
         pendingApprovals={state.pendingApprovals}
         loading={state.loading}
+        error={state.error}
+        sseConnected={state.sseConnected}
         onOpenSession={openSession}
         onActionCompleted={() => {
           void syncAfterAction();
@@ -123,6 +125,7 @@ export function App() {
         <SettingsModal
           initialTab={overlay.tab}
           workspaces={state.workspaces}
+          rooms={state.rooms}
           automations={state.automations}
           onClose={closeOverlay}
           onSync={syncAfterAction}

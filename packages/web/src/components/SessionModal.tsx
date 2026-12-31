@@ -136,6 +136,19 @@ export function SessionModal({
   const [ctrlError, setCtrlError] = useState<string | null>(null);
   const [ctrlBusy, setCtrlBusy] = useState(false);
   const streamScrollRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
+  const detailReqIdRef = useRef(0);
+  const msgReqIdRef = useRef(0);
+  const initialRunVersionRef = useRef(runVersion);
+  const prevPhysicalStateRef = useRef<string | null>(null);
+  const prevLiveDeltaRef = useRef(liveDelta);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const panelEntry = useMemo(
     () => allSessions.find((s) => s.sessionId === sessionId) ?? null,
@@ -147,52 +160,105 @@ export function SessionModal({
     [pendingApprovals, sessionId],
   );
 
-  const loadSessionData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [det, msgRes] = await Promise.all([
-        api.getSessionDetail(sessionId),
-        api.getSessionMessages(sessionId, 100),
-      ]);
-      setDetail(det);
-      setMessages(msgRes.messages);
-
-      if (det.session.runId) {
-        const manRes = await api.getRunManifest(det.session.runId).catch(() => null);
-        setManifest(manRes?.manifest ?? null);
-      } else {
-        setManifest(null);
+  const loadSessionData = useCallback(
+    async (silent = false) => {
+      const reqId = ++detailReqIdRef.current;
+      if (!silent) {
+        setLoading(true);
       }
-    } catch (err) {
-      setCtrlError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
+      try {
+        const [det, msgRes] = await Promise.all([
+          api.getSessionDetail(sessionId),
+          api.getSessionMessages(sessionId, 100),
+        ]);
+        if (!mountedRef.current || reqId !== detailReqIdRef.current) return;
+        setDetail(det);
+        setMessages(msgRes.messages);
+
+        if (det.session.runId) {
+          const manRes = await api.getRunManifest(det.session.runId).catch(() => null);
+          if (!mountedRef.current || reqId !== detailReqIdRef.current) return;
+          setManifest(manRes?.manifest ?? null);
+        } else {
+          setManifest(null);
+        }
+      } catch (err) {
+        if (!mountedRef.current || reqId !== detailReqIdRef.current) return;
+        if (!silent) {
+          setCtrlError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (!silent && mountedRef.current && reqId === detailReqIdRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [sessionId],
+  );
+
+  const refreshMessagesSilently = useCallback(async () => {
+    const reqId = ++msgReqIdRef.current;
+    const expectedDetailReq = detailReqIdRef.current;
+    try {
+      const msgRes = await api.getSessionMessages(sessionId, 100);
+      if (
+        !mountedRef.current ||
+        reqId !== msgReqIdRef.current ||
+        expectedDetailReq !== detailReqIdRef.current
+      ) {
+        return;
+      }
+      setMessages(msgRes.messages);
+    } catch {
+      // Silent refresh failure ignored; next event or action will retry.
     }
   }, [sessionId]);
 
+  // Reset modal-local state ONLY when switching to a different sessionId
   useEffect(() => {
+    setManifest(null);
     setSelectedArtifactId(null);
     setArtifactContent(null);
     setBtwResult(null);
     setSteerNotice(null);
     setCtrlError(null);
-    void loadSessionData();
-  }, [loadSessionData, runVersion]);
+    prevPhysicalStateRef.current = null;
+    prevLiveDeltaRef.current = "";
+    void loadSessionData(false);
+  }, [loadSessionData]);
 
-  // Auto-select first artifact when switching to artifacts tab
+  // On runVersion updates, silently refresh detail/manifest without wiping local UI state
   useEffect(() => {
-    if (tab !== "artifacts" || !manifest || manifest.artifacts.length === 0) return;
-    const targetId = selectedArtifactId ?? manifest.artifacts[0]!.id;
-    if (artifactContent?.artifact.id === targetId) return;
+    if (runVersion === initialRunVersionRef.current) return;
+    initialRunVersionRef.current = runVersion;
+    void loadSessionData(true);
+  }, [runVersion, loadSessionData]);
 
-    setSelectedArtifactId(targetId);
+  const effectiveArtifactId =
+    selectedArtifactId ?? manifest?.artifacts[0]?.id ?? null;
+
+  // Fetch selected (or first) artifact with cancellation guard against stale responses
+  useEffect(() => {
+    if (tab !== "artifacts" || !effectiveArtifactId) return;
+
+    let cancelled = false;
     setArtifactLoading(true);
     api
-      .getArtifact(targetId)
-      .then((res) => setArtifactContent(res))
-      .catch((err) => setCtrlError(err instanceof Error ? err.message : String(err)))
-      .finally(() => setArtifactLoading(false));
-  }, [tab, manifest, selectedArtifactId, artifactContent?.artifact.id]);
+      .getArtifact(effectiveArtifactId)
+      .then((res) => {
+        if (cancelled) return;
+        setArtifactContent(res);
+        setArtifactLoading(false);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setCtrlError(err instanceof Error ? err.message : String(err));
+        setArtifactLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, effectiveArtifactId]);
 
   useEffect(() => {
     if (btwResult || liveDelta || steerNotice) {
@@ -224,6 +290,19 @@ export function SessionModal({
     extractMessageModel(messages) ??
     (session ? defaultModelForRole(session.role) : "google-ai-ultra/gemini-4-neon");
 
+  // When a running turn finishes or liveDelta clears, silently reload persisted messages
+  useEffect(() => {
+    const prevPhys = prevPhysicalStateRef.current;
+    const prevDelta = prevLiveDeltaRef.current;
+    const leftRunning = prevPhys === "running" && physicalState !== "running";
+    const deltaCleared = prevDelta.length > 0 && liveDelta.length === 0;
+    prevPhysicalStateRef.current = physicalState;
+    prevLiveDeltaRef.current = liveDelta;
+    if (leftRunning || deltaCleared) {
+      void refreshMessagesSilently();
+    }
+  }, [physicalState, liveDelta, refreshMessagesSilently]);
+
   const siblingSessions = useMemo(() => {
     const runId = session?.runId ?? panelEntry?.runId;
     if (!runId) return [];
@@ -244,7 +323,7 @@ export function SessionModal({
           ? "Steer delivered to live session."
           : "Steer logged to audit & queued for next wake.",
       );
-      void loadSessionData();
+      void loadSessionData(true);
       onActionCompleted();
     } catch (err) {
       setCtrlError(err instanceof Error ? err.message : String(err));
@@ -275,7 +354,7 @@ export function SessionModal({
     try {
       await api.abortSession(sessionId);
       setSteerNotice("Abort signal recorded.");
-      void loadSessionData();
+      void loadSessionData(true);
       onActionCompleted();
     } catch (err) {
       setCtrlError(err instanceof Error ? err.message : String(err));
@@ -290,7 +369,7 @@ export function SessionModal({
     try {
       await api.hibernateSession(sessionId, true);
       setSteerNotice("Session hibernated.");
-      void loadSessionData();
+      void loadSessionData(true);
       onActionCompleted();
     } catch (err) {
       setCtrlError(err instanceof Error ? err.message : String(err));
@@ -642,7 +721,7 @@ export function SessionModal({
                     ) : (
                       manifest.artifacts.map((art) => {
                         const fileName = art.filePath.split("/").at(-1) ?? art.kind;
-                        const active = selectedArtifactId === art.id;
+                        const active = effectiveArtifactId === art.id;
                         return (
                           <button
                             key={art.id}

@@ -66,7 +66,6 @@ export function CommandPalette({
         searchText: `${s.title} ${s.role} ${s.workspaceSlug} ${s.sessionId} ${s.semanticState} ${s.physicalState}`.toLowerCase(),
         action: () => {
           onSelectSession(s.sessionId);
-          onClose();
         },
       });
     }
@@ -82,10 +81,10 @@ export function CommandPalette({
         action: () => {
           if (directRoom) {
             onSelectRoom(directRoom.id);
+            onClose();
           } else {
             onOpenSettings("workspaces");
           }
-          onClose();
         },
       });
     }
@@ -104,7 +103,6 @@ export function CommandPalette({
         searchText: `${s.title} ${s.sub} settings`.toLowerCase(),
         action: () => {
           onOpenSettings(s.tab);
-          onClose();
         },
       });
     }

@@ -423,11 +423,11 @@
   flex-shrink: 0;
 }
 
-/* Concentric inner button radius: outer 12px - padding 8px = 4px (using 6px circle/rounded-sm) */
+/* Concentric inner button radius: outer 12px (--r-lg) - padding 8px (--sp-2) = 4px (--r-xs) */
 .composer-send-btn {
   width: 30px;
   height: 30px;
-  border-radius: var(--r-sm);
+  border-radius: var(--r-xs);
   border: none;
   background: var(--cta-bg);
   color: var(--cta-fg);
@@ -1177,6 +1177,19 @@
   background: var(--sem-green-bg);
   color: var(--sem-green-ink);
   font-size: 12px;
+}
+
+.inline-warning {
+  padding: 6px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--sem-amber-border);
+  background: var(--sem-amber-bg);
+  color: var(--sem-amber-ink);
+  font-size: 12px;
+}
+
+.chat-status-banner {
+  margin-bottom: var(--sp-3);
 }
 
 .empty-state,
@@ -1997,7 +2010,7 @@
   width: 100%;
   border: none;
   background: transparent;
-  border-radius: var(--r-sm);
+  border-radius: var(--r-xs);
   padding: 8px 10px;
   display: grid;
   grid-template-columns: 18px minmax(0, 1fr) auto;

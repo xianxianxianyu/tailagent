@@ -143,3 +143,34 @@ export function defaultModelForRole(role: AgentRole): string {
   if (role === "chat") return "deepseek/deepseek-flash";
   return "google-ai-ultra/gemini-4-neon";
 }
+
+export interface TriggerEventDisplayFields {
+  triggerName?: string;
+  triggerKind?: string;
+  dedupeKey?: string;
+}
+
+export function extractTriggerEventFields(
+  payload: Record<string, unknown> | null | undefined,
+): TriggerEventDisplayFields | null {
+  if (!payload || typeof payload !== "object") return null;
+  const trig = (
+    payload.triggerEvent && typeof payload.triggerEvent === "object"
+      ? payload.triggerEvent
+      : payload
+  ) as Record<string, unknown>;
+  const triggerName =
+    typeof trig.triggerName === "string" && trig.triggerName.trim().length > 0
+      ? trig.triggerName.trim()
+      : undefined;
+  const triggerKind =
+    typeof trig.triggerKind === "string" && trig.triggerKind.trim().length > 0
+      ? trig.triggerKind.trim()
+      : undefined;
+  const dedupeKey =
+    typeof trig.dedupeKey === "string" && trig.dedupeKey.trim().length > 0
+      ? trig.dedupeKey.trim()
+      : undefined;
+  if (!triggerName && !triggerKind && !dedupeKey) return null;
+  return { triggerName, triggerKind, dedupeKey };
+}

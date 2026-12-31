@@ -45,7 +45,6 @@ export interface TailAgentStoreState {
   pendingApprovals: PendingApproval[];
   awaitingPlans: PlanWithWorkspace[];
   resolvedPlans: Record<string, PlanRecord>;
-  resolvedApprovalLabels: Record<string, string>;
   totals: PanelTotals;
   automations: TriggerSpec[];
   sessionDeltas: Record<string, string>;
@@ -68,6 +67,20 @@ function computeTotals(sessions: PanelSessionEntry[]): PanelTotals {
     tokenIn: sessions.reduce((acc, s) => acc + s.tokenIn, 0),
     tokenOut: sessions.reduce((acc, s) => acc + s.tokenOut, 0),
   };
+}
+
+function mergeRoomMessages(
+  existing: RoomEnvelope[],
+  incoming: RoomEnvelope[],
+): RoomEnvelope[] {
+  const byId = new Map<string, RoomEnvelope>();
+  for (const msg of existing) byId.set(msg.id, msg);
+  for (const msg of incoming) byId.set(msg.id, msg);
+  return Array.from(byId.values()).sort((a, b) => {
+    if (a.seq !== b.seq) return a.seq - b.seq;
+    if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+    return a.id.localeCompare(b.id);
+  });
 }
 
 function pickInitialRoomId(rooms: Room[]): string | null {
@@ -103,7 +116,6 @@ export function useTailAgentStore() {
     pendingApprovals: [],
     awaitingPlans: [],
     resolvedPlans: {},
-    resolvedApprovalLabels: {},
     totals: INITIAL_TOTALS,
     automations: [],
     sessionDeltas: {},
@@ -112,7 +124,13 @@ export function useTailAgentStore() {
 
   const activeRoomIdRef = useRef<string | null>(null);
   activeRoomIdRef.current = state.activeRoomId;
+  const knownRoomIdsRef = useRef<Set<string>>(new Set());
+  knownRoomIdsRef.current = new Set(state.rooms.map((r) => r.id));
+  const knownSessionIdsRef = useRef<Set<string>>(new Set());
+  knownSessionIdsRef.current = new Set(state.sessions.map((s) => s.sessionId));
   const hadConnectionRef = useRef(false);
+  const snapshotLoadedRef = useRef(false);
+  const roomMsgReqSeqRef = useRef<Record<string, number>>({});
 
   const loadSnapshot = useCallback(async (isInitial = false) => {
     try {
@@ -122,6 +140,10 @@ export function useTailAgentStore() {
         api.getPanel(),
         api.getAutomations(),
       ]);
+
+      snapshotLoadedRef.current = true;
+      knownRoomIdsRef.current = new Set(roomsRes.rooms.map((r) => r.id));
+      knownSessionIdsRef.current = new Set(panelRes.sessions.map((s) => s.sessionId));
 
       setState((prev) => {
         const rooms = roomsRes.rooms;
@@ -146,7 +168,7 @@ export function useTailAgentStore() {
         };
       });
     } catch (err) {
-      if (isInitial) {
+      if (isInitial || !snapshotLoadedRef.current) {
         setState((prev) => ({
           ...prev,
           loading: false,
@@ -159,6 +181,7 @@ export function useTailAgentStore() {
   const refreshPanel = useCallback(async () => {
     try {
       const panelRes = await api.getPanel();
+      knownSessionIdsRef.current = new Set(panelRes.sessions.map((s) => s.sessionId));
       setState((prev) => ({
         ...prev,
         sessions: panelRes.sessions,
@@ -174,6 +197,7 @@ export function useTailAgentStore() {
   const refreshRooms = useCallback(async () => {
     try {
       const roomsRes = await api.getRooms();
+      knownRoomIdsRef.current = new Set(roomsRes.rooms.map((r) => r.id));
       setState((prev) => ({
         ...prev,
         rooms: roomsRes.rooms,
@@ -184,13 +208,16 @@ export function useTailAgentStore() {
   }, []);
 
   const loadRoomMessages = useCallback(async (roomId: string) => {
+    const reqSeq = (roomMsgReqSeqRef.current[roomId] ?? 0) + 1;
+    roomMsgReqSeqRef.current[roomId] = reqSeq;
     try {
       const res = await api.getRoomMessages(roomId, 120);
+      if (roomMsgReqSeqRef.current[roomId] !== reqSeq) return;
       setState((prev) => ({
         ...prev,
         roomMessages: {
           ...prev.roomMessages,
-          [roomId]: res.messages,
+          [roomId]: mergeRoomMessages(prev.roomMessages[roomId] ?? [], res.messages),
         },
       }));
     } catch {
@@ -215,14 +242,15 @@ export function useTailAgentStore() {
 
     const onEvent = (rawType: string, dataStr: string) => {
       if (rawType === "connected") {
+        const shouldReload = hadConnectionRef.current || !snapshotLoadedRef.current;
+        hadConnectionRef.current = true;
         setState((prev) => ({ ...prev, sseConnected: true }));
-        if (hadConnectionRef.current) {
+        if (shouldReload) {
           void loadSnapshot(false);
           if (activeRoomIdRef.current) {
             void loadRoomMessages(activeRoomIdRef.current);
           }
         }
-        hadConnectionRef.current = true;
         return;
       }
 
@@ -236,11 +264,13 @@ export function useTailAgentStore() {
       switch (evt.type) {
         case "room_message": {
           const { roomId, envelope } = evt;
-          let needsRoomFetch = false;
+          const isUnknownRoom = !knownRoomIdsRef.current.has(roomId);
           setState((prev) => {
             const existing = prev.roomMessages[roomId] ?? [];
             const alreadyPresent = existing.some((m) => m.id === envelope.id);
-            const nextMsgs = alreadyPresent ? existing : [...existing, envelope];
+            const nextMsgs = alreadyPresent
+              ? existing
+              : mergeRoomMessages(existing, [envelope]);
             const isCurrent = prev.activeRoomId === roomId;
             const nextUnread = isCurrent
               ? prev.unreadByRoom
@@ -248,9 +278,6 @@ export function useTailAgentStore() {
                   ...prev.unreadByRoom,
                   [roomId]: (prev.unreadByRoom[roomId] ?? 0) + (alreadyPresent ? 0 : 1),
                 };
-            if (!prev.rooms.some((r) => r.id === roomId)) {
-              needsRoomFetch = true;
-            }
             return {
               ...prev,
               roomMessages: {
@@ -260,7 +287,7 @@ export function useTailAgentStore() {
               unreadByRoom: nextUnread,
             };
           });
-          if (needsRoomFetch) {
+          if (isUnknownRoom) {
             void refreshRooms();
           }
           break;
@@ -344,9 +371,6 @@ export function useTailAgentStore() {
             const countForSession = nextApprovals.filter(
               (a) => a.sessionId === evt.sessionId,
             ).length;
-            const label = evt.decision.cancelled
-              ? "Denied"
-              : evt.decision.value || "Approved";
             const nextSessions = prev.sessions.map((s) =>
               s.sessionId === evt.sessionId
                 ? {
@@ -363,10 +387,6 @@ export function useTailAgentStore() {
             return {
               ...prev,
               pendingApprovals: nextApprovals,
-              resolvedApprovalLabels: {
-                ...prev.resolvedApprovalLabels,
-                [evt.approvalId]: label,
-              },
               sessions: nextSessions,
             };
           });
@@ -404,11 +424,9 @@ export function useTailAgentStore() {
         }
 
         case "session_state": {
-          let unknownSession = false;
+          const isUnknownSession = !knownSessionIdsRef.current.has(evt.sessionId);
           setState((prev) => {
-            const found = prev.sessions.some((s) => s.sessionId === evt.sessionId);
-            if (!found) {
-              unknownSession = true;
+            if (!prev.sessions.some((s) => s.sessionId === evt.sessionId)) {
               return prev;
             }
             const nextSessions = prev.sessions.map((s) =>
@@ -432,7 +450,7 @@ export function useTailAgentStore() {
               sessionDeltas: nextDeltas,
             };
           });
-          if (unknownSession) {
+          if (isUnknownSession) {
             void refreshPanel();
           }
           break;
@@ -514,6 +532,7 @@ export function useTailAgentStore() {
   }, []);
 
   const addCreatedRoom = useCallback((room: Room) => {
+    knownRoomIdsRef.current.add(room.id);
     setState((prev) => {
       const exists = prev.rooms.some((r) => r.id === room.id);
       return {
