@@ -8,6 +8,7 @@
     "node": ">=24.0.0"
   },
   "scripts": {
+    "build": "pnpm -r --if-present run build",
     "typecheck": "pnpm -r run typecheck",
     "test": "node --test tests/*.test.mjs",
     "test:probes": "node --test tests/phase0-omp-probes.test.mjs"

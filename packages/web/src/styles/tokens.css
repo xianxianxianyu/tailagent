@@ -1,0 +1,130 @@
+:root {
+  /* Palette — 95% neutral paper/ink, 5% restrained semantic accents */
+  --bg-canvas: #ffffff;
+  --bg-panel: #f9f9f7;
+  --bg-subtle: #f3f3ef;
+  --bg-hover: #eeeeea;
+  --bg-active: #e7e7e2;
+
+  --ink-primary: #141413;
+  --ink-secondary: #52524d;
+  --ink-muted: #86867f;
+
+  --border-hairline: #e6e6e1;
+  --border-strong: #d1d1ca;
+
+  /* Single high-contrast monochrome primary CTA */
+  --cta-bg: #141413;
+  --cta-bg-hover: #2c2c29;
+  --cta-fg: #ffffff;
+
+  /* Semantic accents — strictly 4 meanings */
+  --sem-amber-ink: #92400e;
+  --sem-amber-bg: #fef5e7;
+  --sem-amber-border: #f3d098;
+  --sem-amber-dot: #d97706;
+
+  --sem-green-ink: #166534;
+  --sem-green-bg: #eefaf2;
+  --sem-green-border: #b7e4c7;
+  --sem-green-dot: #16a34a;
+
+  --sem-red-ink: #b91c1c;
+  --sem-red-bg: #fef2f2;
+  --sem-red-border: #fecaca;
+  --sem-red-dot: #dc2626;
+
+  --sem-blue-ink: #1d4ed8;
+  --sem-blue-bg: #eff6ff;
+  --sem-blue-border: #bfdbfe;
+
+  /* Spacing scale — strict 4px grid */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+
+  /* Concentric radii */
+  --r-xs: 4px;
+  --r-sm: 6px;
+  --r-md: 8px;
+  --r-lg: 12px;
+  --r-full: 9999px;
+
+  /* Typography */
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Layout metrics */
+  --topbar-h: 52px;
+  --panel-w: 384px;
+  --chat-max-w: 800px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+button,
+input,
+textarea,
+select {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+code,
+pre,
+.mono {
+  font-family: var(--font-mono);
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom subtle scrollbars for vertical lists */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(20, 20, 19, 0.14);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(20, 20, 19, 0.26);
+}

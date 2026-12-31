@@ -1,0 +1,433 @@
+import { ArrowUp, AtSign, Users } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { api } from "../api/client.ts";
+import type {
+  PendingApproval,
+  PlanRecord,
+  PlanWithWorkspace,
+  Room,
+  RoomEnvelope,
+  RoomMessageType,
+  WorkspaceListItem,
+} from "../api/types.ts";
+import {
+  classifyRoom,
+  formatClockTime,
+  getParticipantDisplayName,
+  roomCategoryLabel,
+  shortPlanHash,
+} from "../utils/format.ts";
+import { ApprovalCard, PlanConfirmCard } from "./InlineCards.tsx";
+import { MarkdownView } from "./MarkdownView.tsx";
+
+interface ChatColumnProps {
+  room: Room | null;
+  messages: RoomEnvelope[];
+  workspaces: WorkspaceListItem[];
+  awaitingPlans: PlanWithWorkspace[];
+  resolvedPlans: Record<string, PlanRecord>;
+  pendingApprovals: PendingApproval[];
+  loading: boolean;
+  onOpenSession: (sessionId: string) => void;
+  onActionCompleted: () => void;
+}
+
+const ENVELOPE_BADGE_TYPES: Partial<Record<RoomMessageType, true>> = {
+  trigger_event: true,
+  intent: true,
+  artifact_ref: true,
+  verdict: true,
+};
+
+export function ChatColumn({
+  room,
+  messages,
+  workspaces,
+  awaitingPlans,
+  resolvedPlans,
+  pendingApprovals,
+  loading,
+  onOpenSession,
+  onActionCompleted,
+}: ChatColumnProps) {
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [mentionIdx, setMentionIdx] = useState(0);
+  const endRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const roomWorkspaceIds = useMemo(() => {
+    if (!room) return new Set<string>();
+    const ids = new Set<string>([room.ownerWorkdirId]);
+    for (const p of room.participants) {
+      if (p.workdirSlug) {
+        const ws = workspaces.find((w) => w.slug === p.workdirSlug);
+        if (ws) ids.add(ws.id);
+      }
+    }
+    return ids;
+  }, [room, workspaces]);
+
+  const ownerWs = useMemo(
+    () => (room ? workspaces.find((w) => w.id === room.ownerWorkdirId) ?? null : null),
+    [room, workspaces],
+  );
+
+  // Show awaiting plans & approvals relevant to the active room (or all if viewing Home room)
+  const relevantPlans = useMemo(() => {
+    if (!room) return [];
+    if (ownerWs?.kind === "home") return awaitingPlans;
+    return awaitingPlans.filter((p) => roomWorkspaceIds.has(p.workdirId));
+  }, [room, ownerWs, awaitingPlans, roomWorkspaceIds]);
+
+  const relevantApprovals = useMemo(() => {
+    if (!room) return [];
+    if (ownerWs?.kind === "home") return pendingApprovals;
+    return pendingApprovals.filter((a) => roomWorkspaceIds.has(a.workdirId));
+  }, [room, ownerWs, pendingApprovals, roomWorkspaceIds]);
+
+  const mentionCandidates = useMemo(() => {
+    if (!room) return [];
+    return room.participants
+      .filter((p) => p.kind === "session")
+      .map((p) => {
+        const handle =
+          p.workdirSlug && p.role
+            ? `${p.workdirSlug}.${p.role}`
+            : p.workdirSlug || p.role || p.id;
+        return {
+          id: p.id,
+          handle,
+          label: getParticipantDisplayName(p),
+          role: p.role ?? "session",
+        };
+      });
+  }, [room]);
+
+  const filteredMentions = useMemo(() => {
+    if (mentionQuery === null) return [];
+    const q = mentionQuery.toLowerCase();
+    return mentionCandidates.filter(
+      (c) =>
+        c.handle.toLowerCase().includes(q) ||
+        c.label.toLowerCase().includes(q) ||
+        c.role.toLowerCase().includes(q),
+    );
+  }, [mentionCandidates, mentionQuery]);
+
+  // Auto-scroll when room or message count changes
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [room?.id, messages.length, relevantPlans.length, relevantApprovals.length]);
+
+  const updateMentionTrigger = (value: string, cursor: number) => {
+    const before = value.slice(0, cursor);
+    const match = /(?:^|\s)@([a-zA-Z0-9._:-]*)$/.exec(before);
+    if (match) {
+      setMentionQuery(match[1] ?? "");
+      setMentionIdx(0);
+    } else {
+      setMentionQuery(null);
+    }
+  };
+
+  const insertMention = (handle: string) => {
+    const el = textareaRef.current;
+    const cursor = el?.selectionStart ?? draft.length;
+    const before = draft.slice(0, cursor);
+    const after = draft.slice(cursor);
+    const replaced = before.replace(/(?:^|\s)@([a-zA-Z0-9._:-]*)$/, (full) => {
+      const prefix = full.startsWith(" ") ? " " : "";
+      return `${prefix}@${handle} `;
+    });
+    const next = replaced + after;
+    setDraft(next);
+    setMentionQuery(null);
+    requestAnimationFrame(() => {
+      if (el) {
+        el.focus();
+        el.setSelectionRange(replaced.length, replaced.length);
+      }
+    });
+  };
+
+  const handleSend = async () => {
+    if (!room || !draft.trim() || sending || room.archivedAt !== null) return;
+    setSending(true);
+    setSendError(null);
+    try {
+      const body = draft.trim();
+      setDraft("");
+      setMentionQuery(null);
+      await api.postRoomMessage(room.id, { body });
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const resolveSenderName = (msg: RoomEnvelope): string => {
+    if (msg.senderKind === "human") return "You";
+    if (msg.senderKind === "trigger") return `trigger:${msg.senderId}`;
+    if (msg.senderKind === "system") return "system";
+    const found = room?.participants.find((p) => p.id === msg.senderId);
+    if (found) return getParticipantDisplayName(found);
+    return msg.senderId;
+  };
+
+  const category = room ? classifyRoom(room) : null;
+  const participantCount = room?.participants.length ?? 0;
+
+  return (
+    <main className="chat-area">
+      {/* Minimal top bar: ONLY active Room name, subtle kind tag, participant count */}
+      <header className="chat-topbar">
+        <div className="chat-topbar-inner">
+          {room ? (
+            <>
+              <div className="chat-topbar-left">
+                <h1 className="chat-room-title">{room.name}</h1>
+                {category ? (
+                  <span className="room-kind-tag">{roomCategoryLabel(category)}</span>
+                ) : null}
+                {room.archivedAt !== null ? (
+                  <span className="room-kind-tag">Archived</span>
+                ) : null}
+              </div>
+              <div className="chat-topbar-right tabular" title="Participants">
+                <Users size={13} strokeWidth={1.75} />
+                <span>{participantCount}</span>
+              </div>
+            </>
+          ) : (
+            <div className="chat-topbar-left">
+              <h1 className="chat-room-title">{loading ? "Loading…" : "TailAgent"}</h1>
+            </div>
+          )}
+        </div>
+      </header>
+
+      {/* Scrollable centered timeline */}
+      <div className="chat-scroll">
+        <div className="chat-column">
+          {loading ? (
+            <div className="single-skeleton">
+              <div className="skeleton-bar" />
+            </div>
+          ) : !room ? (
+            <div className="empty-state">Select a room to begin.</div>
+          ) : (
+            <>
+              {messages.length === 0 &&
+              relevantPlans.length === 0 &&
+              relevantApprovals.length === 0 ? (
+                <div className="empty-state">
+                  No messages yet. Mention a participant with{" "}
+                  <span className="mono">@</span> or send a prompt.
+                </div>
+              ) : null}
+
+              <div className="message-stream">
+                {messages.map((msg) => {
+                  const isHuman = msg.senderKind === "human";
+                  const showEnvelopeBadge = Boolean(ENVELOPE_BADGE_TYPES[msg.messageType]);
+                  const payload = msg.structuredPayload;
+                  const payloadPlanId =
+                    payload && typeof payload.planId === "string" ? payload.planId : null;
+                  const resolvedPlan = payloadPlanId ? resolvedPlans[payloadPlanId] : undefined;
+
+                  return (
+                    <article
+                      key={msg.id}
+                      className={`msg-row ${isHuman ? "msg-human" : "msg-agent"}`}
+                    >
+                      <div className="msg-meta">
+                        <span className="msg-sender">{resolveSenderName(msg)}</span>
+                        {showEnvelopeBadge ? (
+                          <span
+                            className={`envelope-badge envelope-${msg.messageType} mono`}
+                          >
+                            {msg.messageType}
+                          </span>
+                        ) : null}
+                        {msg.hopCount > 0 ? (
+                          <span className="msg-hop mono">hop {msg.hopCount}</span>
+                        ) : null}
+                        <span className="msg-time tabular">
+                          {formatClockTime(msg.createdAt)}
+                        </span>
+                      </div>
+
+                      <div className="msg-body">
+                        <MarkdownView content={msg.body} />
+                      </div>
+
+                      {payload && msg.messageType === "trigger_event" ? (
+                        <div className="envelope-payload mono">
+                          {typeof payload.triggerName === "string" ? (
+                            <span>trigger={payload.triggerName}</span>
+                          ) : null}
+                          {typeof payload.triggerKind === "string" ? (
+                            <span>kind={payload.triggerKind}</span>
+                          ) : null}
+                          {typeof payload.dedupeKey === "string" ? (
+                            <span>key={payload.dedupeKey}</span>
+                          ) : null}
+                        </div>
+                      ) : null}
+
+                      {resolvedPlan ? (
+                        <div className="resolved-inline-note mono">
+                          Plan {shortPlanHash(resolvedPlan.planHash)} · {resolvedPlan.status}
+                        </div>
+                      ) : null}
+                    </article>
+                  );
+                })}
+              </div>
+
+              {/* Inline actionable decision cards */}
+              {relevantPlans.length > 0 || relevantApprovals.length > 0 ? (
+                <div className="inline-decisions">
+                  {relevantApprovals.map((appr) => (
+                    <ApprovalCard
+                      key={appr.id}
+                      approval={appr}
+                      onOpenSession={onOpenSession}
+                      onResolved={onActionCompleted}
+                    />
+                  ))}
+                  {relevantPlans.map((plan) => (
+                    <PlanConfirmCard
+                      key={plan.id}
+                      plan={plan}
+                      onResolved={onActionCompleted}
+                    />
+                  ))}
+                </div>
+              ) : null}
+
+              <div ref={endRef} />
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Composer */}
+      {room ? (
+        <div className="composer-dock">
+          <div className="chat-column">
+            {sendError ? <div className="inline-error">{sendError}</div> : null}
+
+            <div className="composer-shell">
+              {filteredMentions.length > 0 ? (
+                <div className="mention-popover" role="listbox" aria-label="Mention participant">
+                  {filteredMentions.map((cand, idx) => (
+                    <button
+                      key={cand.id}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === mentionIdx}
+                      className={`mention-option ${idx === mentionIdx ? "is-selected" : ""}`}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        insertMention(cand.handle);
+                      }}
+                    >
+                      <span className="mono">@{cand.handle}</span>
+                      <span className="mention-role">{cand.role}</span>
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+
+              <textarea
+                ref={textareaRef}
+                className="composer-input"
+                rows={1}
+                placeholder={
+                  room.archivedAt !== null
+                    ? "Room is archived"
+                    : `Message ${room.name}… (type @ to mention)`
+                }
+                disabled={room.archivedAt !== null || sending}
+                value={draft}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setDraft(val);
+                  updateMentionTrigger(val, e.target.selectionStart);
+                }}
+                onKeyDown={(e) => {
+                  if (filteredMentions.length > 0) {
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      setMentionIdx((i) => (i + 1) % filteredMentions.length);
+                      return;
+                    }
+                    if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      setMentionIdx(
+                        (i) => (i - 1 + filteredMentions.length) % filteredMentions.length,
+                      );
+                      return;
+                    }
+                    if (e.key === "Enter" || e.key === "Tab") {
+                      e.preventDefault();
+                      const chosen = filteredMentions[mentionIdx];
+                      if (chosen) insertMention(chosen.handle);
+                      return;
+                    }
+                    if (e.key === "Escape") {
+                      setMentionQuery(null);
+                      return;
+                    }
+                  }
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void handleSend();
+                  }
+                }}
+              />
+
+              <div className="composer-controls">
+                {mentionCandidates.length > 0 ? (
+                  <button
+                    type="button"
+                    className="icon-btn-subtle"
+                    title="Insert @mention"
+                    disabled={room.archivedAt !== null}
+                    onClick={() => {
+                      const next =
+                        draft.length > 0 && !draft.endsWith(" ")
+                          ? `${draft} @`
+                          : `${draft}@`;
+                      setDraft(next);
+                      setMentionQuery("");
+                      setMentionIdx(0);
+                      textareaRef.current?.focus();
+                    }}
+                  >
+                    <AtSign size={14} strokeWidth={1.75} />
+                  </button>
+                ) : null}
+
+                <button
+                  type="button"
+                  className="composer-send-btn"
+                  aria-label="Send message"
+                  disabled={!draft.trim() || sending || room.archivedAt !== null}
+                  onClick={() => void handleSend()}
+                >
+                  <ArrowUp size={15} strokeWidth={2} />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </main>
+  );
+}
