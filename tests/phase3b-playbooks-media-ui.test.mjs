@@ -10,11 +10,15 @@ import { promisify } from "node:util";
 import { deflateSync } from "node:zlib";
 import { TailagentDaemon } from "../packages/daemon/src/index.ts";
 import {
+  buildHarnessSpawnOptions,
   countAddedWords,
+  DEFAULT_BRAIN_HAND_MODEL,
+  DEFAULT_CHAT_MODEL,
   getHostToolsForRole,
   parseSlashCommand,
   renderKetchupVideo,
   resolveMediaBinaries,
+  resolveModelForRole,
   seedBuiltinHomePlaybooks,
   TailAgentKernel,
 } from "../packages/kernel/src/index.ts";
@@ -1078,6 +1082,330 @@ describe("Phase 3B: Built-in Playbooks, Slash Routing, Ketchup MP4 Renderer & Ra
       assert.deepEqual(statuses, [200, 409]);
     } finally {
       await daemon.stop();
+      await rm(rootTmp, { recursive: true, force: true });
+    }
+  });
+
+  it("Phase 3C regressions: env model overrides, single-call autonomous tool approval, setWidget filtering, artifact indexing, and mediaBrief enrichment", async () => {
+    // 1) Env override precedence in harnesses.ts
+    const fakeEnv = {
+      TAILAGENT_CHAT_MODEL: "deepseek/custom-chat",
+      TAILAGENT_BRAIN_MODEL: "google-ai-ultra/custom-brain",
+      TAILAGENT_HAND_MODEL: "google-ai-ultra/custom-hand",
+    };
+    assert.equal(resolveModelForRole("chat", undefined, fakeEnv), "deepseek/custom-chat");
+    assert.equal(resolveModelForRole("director", undefined, fakeEnv), "google-ai-ultra/custom-brain");
+    assert.equal(resolveModelForRole("coder", undefined, fakeEnv), "google-ai-ultra/custom-hand");
+    assert.equal(
+      resolveModelForRole("coder", "openai-codex/explicit-override", fakeEnv),
+      "openai-codex/explicit-override",
+    );
+    assert.equal(resolveModelForRole("chat", undefined, {}), DEFAULT_CHAT_MODEL);
+    assert.equal(resolveModelForRole("coder", undefined, {}), DEFAULT_BRAIN_HAND_MODEL);
+    const spawnOpts = buildHarnessSpawnOptions({
+      role: "media",
+      cwd: "/tmp",
+      sessionDir: "/tmp/s",
+      securityOverlayPath: "/tmp/sec.yml",
+      systemPrompt: "sys",
+      env: fakeEnv,
+    });
+    assert.equal(spawnOpts.model, "google-ai-ultra/custom-hand");
+
+    // 2) Full kernel regressions using lightweight fake RPC client (no real omp required here)
+    const rootTmp = await mkdtemp(path.join(os.tmpdir(), "tailagent-p3c-reg-"));
+    const homeDir = path.join(rootTmp, "home");
+    const repoDir = path.join(rootTmp, "repo");
+    await mkdir(homeDir, { recursive: true });
+    await mkdir(repoDir, { recursive: true });
+    await writeFile(path.join(repoDir, "README.md"), "# Mini Repo\n", "utf8");
+    await execFileAsync("git", ["init", "-b", "main"], { cwd: repoDir });
+    await execFileAsync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+    await execFileAsync("git", ["config", "user.email", "test@local"], { cwd: repoDir });
+    await execFileAsync("git", ["add", "-A"], { cwd: repoDir });
+    await execFileAsync("git", ["commit", "-m", "init"], { cwd: repoDir });
+
+    const uiResponses = [];
+    let activeToolCall = null;
+    const kernel = new TailAgentKernel({
+      homeDir,
+      clientFactory: async (_opts, session) => {
+        const toolHandlers = new Map();
+        let uiHandler = null;
+        return {
+          pid: 99999,
+          onFrame: () => () => {},
+          onHostToolCall: (name, h) => toolHandlers.set(name, h),
+          onHostUriRequest: () => {},
+          onExtensionUiRequest: (h) => {
+            uiHandler = h;
+          },
+          negotiateProtocol: async () => ({ protocolVersion: 2 }),
+          setEventFilter: async () => ({ events: null }),
+          openSession: async () => ({ cancelled: false, resumed: false }),
+          setHostTools: async (tools) => ({ toolNames: tools.map((t) => t.name) }),
+          setHostUriSchemes: async (schemes) => ({ schemes: schemes.map((s) => s.scheme) }),
+          promptAndWait: async () => {
+            if (session.role === "coder" && uiHandler) {
+              // Non-interactive TUI widget frame MUST be ignored (zero pending approvals, no waiting_human)
+              await uiHandler({
+                type: "extension_ui_request",
+                id: "req_widget",
+                method: "setWidget",
+                title: "todo widget",
+              });
+              // Reversible bash check under overnight autonomy_policy MUST auto-approve single-call ("Approve")
+              await uiHandler({
+                type: "extension_ui_request",
+                id: "req_bash_test",
+                method: "select",
+                approval: true,
+                title: "Allow tool: bash\nCommand: node --test test/calc.test.mjs",
+                options: ["Approve", "Approve for this session", "Deny"],
+              });
+              // Kernel-validated submit_delivery mentioning "merge to main" in summary MUST auto-approve
+              await uiHandler({
+                type: "extension_ui_request",
+                id: "req_submit_delivery",
+                method: "select",
+                approval: true,
+                title: 'Allow tool: submit_delivery\nArguments: {"summary":"Prepared for morning merge to main sign-off"}',
+                options: ["Approve", "Approve for this session", "Deny"],
+              });
+              // Irreversible git push MUST fail closed and park as pending approval
+              await uiHandler({
+                type: "extension_ui_request",
+                id: "req_git_push",
+                method: "select",
+                approval: true,
+                title: "Allow tool: bash\nCommand: git push origin main",
+                options: ["Approve", "Approve for this session", "Deny"],
+              });
+              // Write real PNG artifact into runs/<runId>/artifacts/ and call submit_delivery
+              const ws = kernel.workspaceManager.getWorkspaceBySlug("mini-repo");
+              const artDir = path.join(ws.workdir.layout.runsDir, session.runId, "artifacts");
+              await mkdir(artDir, { recursive: true });
+              await writeFile(path.join(artDir, "preview.png"), createSyntheticPng(64, 48));
+              const deliverHandler = toolHandlers.get("submit_delivery");
+              if (deliverHandler) {
+                await deliverHandler({
+                  type: "host_tool_call",
+                  id: "tc_deliver",
+                  toolCallId: "tc_deliver",
+                  toolName: "submit_delivery",
+                  arguments: {
+                    summary: "Fixed bug and captured preview.png",
+                    changedFiles: ["README.md"],
+                    checksRun: ["node --test"],
+                  },
+                });
+              }
+            }
+            if (activeToolCall && toolHandlers.has(activeToolCall.toolName)) {
+              const call = activeToolCall;
+              activeToolCall = null;
+              await toolHandlers.get(call.toolName)({
+                type: "host_tool_call",
+                id: "tc_custom",
+                toolCallId: "tc_custom",
+                toolName: call.toolName,
+                arguments: call.arguments,
+              });
+            }
+            return { assistantText: "done", settled: true, events: [] };
+          },
+          btwAndWait: async () => ({
+            deltas: [],
+            finalRecord: { id: "btw1", question: "", answer: "", status: "complete" },
+          }),
+          steer: async () => ({}),
+          abort: async () => {},
+          getSessionStats: async () => ({ tokens: { input: 10, output: 10 }, cost: 0 }),
+          sendHostToolResult: () => {},
+          sendHostUriResult: () => {},
+          sendExtensionUiResponse: (payload) => {
+            uiResponses.push(payload);
+          },
+          close: async () => ({ code: 0, signal: null }),
+        };
+      },
+    });
+
+    try {
+      await kernel.boot();
+      const ws = await kernel.mountWorkspace(repoDir, { slug: "mini-repo", name: "Mini Repo" });
+      const { run } = await kernel.orchestrator.createDirectorRun({
+        workspaceSlug: "mini-repo",
+        title: "Autonomous test run",
+        intent: "Verify autonomous policy gate",
+        playbookId: "overnight-autopilot",
+        creatorSessionId: ws.workdir.directorSessionId,
+      });
+
+      // Bug #6 regression: reversible plan mentioning "parking `merge_to_main` into `pending_decisions`"
+      // auto-approves, while a plan proposing to actually merge into main STILL fails closed.
+      const parkedMentionPlan = {
+        id: "plan_parked_mention",
+        runId: run.id,
+        workdirId: ws.workdir.id,
+        plannerSessionId: "sess_planner_reg",
+        specMd: "# Plan\nFix calc.mjs in worktree; parking `merge_to_main` into `pending_decisions`.",
+        plan: {
+          goal: "Fix src/calc.mjs in worktree",
+          nonGoals: ["Directly merging to main"],
+          assumptions: [],
+          affectedFiles: ["src/calc.mjs"],
+          steps: [
+            "Edit src/calc.mjs and run node --test",
+            "Complete verification while parking `merge_to_main` into `pending_decisions`",
+          ],
+          acceptanceCriteria: ["node --test passes 100%"],
+          risks: [],
+          estimatedComplexity: "low",
+        },
+        planHash: "h_parked",
+        status: "draft",
+        approvedBy: null,
+        approvedAt: null,
+        revisionNote: null,
+        createdAt: Date.now(),
+      };
+      assert.equal(kernel.autonomyGate.canAutoApprovePlan(run.autonomyPolicy, parkedMentionPlan), true);
+      const actualMergePlan = {
+        ...parkedMentionPlan,
+        id: "plan_actual_merge",
+        plan: {
+          ...parkedMentionPlan.plan,
+          steps: ["Edit src/calc.mjs", "Merge feature branch into main"],
+        },
+      };
+      assert.equal(kernel.autonomyGate.canAutoApprovePlan(run.autonomyPolicy, actualMergePlan), false);
+
+      // Evaluate verifier edit block & interactive (null policy) fail-closed directly
+      assert.equal(
+        kernel.autonomyGate.evaluateToolApproval(null, {
+          role: "coder",
+          frame: { type: "extension_ui_request", id: "x", method: "select", approval: true, title: "Allow tool: read" },
+        }).allow,
+        false,
+      );
+      assert.equal(
+        kernel.autonomyGate.evaluateToolApproval(run.autonomyPolicy, {
+          role: "verifier",
+          frame: { type: "extension_ui_request", id: "x", method: "select", approval: true, title: "Allow tool: edit" },
+        }).allow,
+        false,
+      );
+
+      // Seed an approved plan so coder can spawn
+      const planRec = {
+        id: "plan_reg_1",
+        runId: run.id,
+        workdirId: ws.workdir.id,
+        plannerSessionId: "sess_planner_reg",
+        specMd: "# Plan",
+        plan: {
+          goal: "Test",
+          nonGoals: [],
+          assumptions: [],
+          affectedFiles: ["README.md"],
+          steps: ["Step 1"],
+          acceptanceCriteria: ["Passes"],
+          risks: [],
+          estimatedComplexity: "low",
+        },
+        planHash: "abc123",
+        status: "approved",
+        approvedBy: "autonomy_policy",
+        approvedAt: Date.now(),
+        revisionNote: null,
+        createdAt: Date.now(),
+      };
+      ws.db.upsertPlan(planRec);
+      ws.db.patchRun(run.id, { activePlanId: planRec.id, activePlanHash: planRec.planHash });
+
+      await kernel.orchestrator.spawnRoleSession({
+        workspaceSlug: "mini-repo",
+        runId: run.id,
+        role: "coder",
+        prompt: "Run checks and deliver",
+        planId: planRec.id,
+        planHash: planRec.planHash,
+      });
+
+      // Verify single-call auto-approval responses: bash + submit_delivery approved once, NOT session-cached, NOT git push, NOT setWidget
+      assert.deepEqual(uiResponses, [
+        { id: "req_bash_test", value: "Approve" },
+        { id: "req_submit_delivery", value: "Approve" },
+      ]);
+      // Only req_git_push should remain as a pending human approval (setWidget was ignored!)
+      const pending = kernel.processPool.listPendingApprovals("mini-repo");
+      assert.equal(pending.length, 1);
+      assert.equal(pending[0].rpcRequestId, "req_git_push");
+
+      // Verify submit_delivery automatically indexed preview.png so queryActivity surfaces it
+      const digest = await kernel.queryActivity({ since: "1h", scope: "fleet" });
+      const runEntry = digest.runs.find((r) => r.runId === run.id);
+      assert.ok(runEntry, "Expected run in fleet activity digest");
+      const pngArt = runEntry.artifacts.find((a) => a.uri.endsWith("/artifacts/preview.png"));
+      assert.ok(pngArt, "Expected submit_delivery to auto-index preview.png for query_activity");
+      assert.equal(pngArt.kind, "media");
+
+      // Verify message(to: "chat:home") auto-enriches structuredPayload.mediaBrief from ketchup-manifest.json
+      const home = kernel.workspaceManager.getHome();
+      const { run: mediaRun } = await kernel.orchestrator.createDirectorRun({
+        workspaceSlug: "home",
+        title: "Morning Brief",
+        intent: "Render brief",
+        playbookId: "morning-ketchup-video",
+        creatorSessionId: home.workdir.directorSessionId,
+      });
+      const mediaArtDir = path.join(home.workdir.layout.runsDir, mediaRun.id, "artifacts");
+      await mkdir(mediaArtDir, { recursive: true });
+      await writeFile(
+        path.join(mediaArtDir, "ketchup-manifest.json"),
+        JSON.stringify({
+          title: "Morning Ketchup — Verified",
+          videoUri: `tailagent://run/${mediaRun.id}/artifacts/ketchup.mp4`,
+          videoFilename: "ketchup.mp4",
+          durationSec: 24.5,
+          expectedDurationSec: 24.4,
+          width: 1280,
+          height: 720,
+          codec: "h264",
+          slides: [
+            { id: "s1", headline: "Slide 1", visualKind: "summary", previewUri: `tailagent://run/${mediaRun.id}/artifacts/slide-01.png`, previewFilename: "slide-01.png", addedWords: 12, holdSec: 5, subtitle: "Sub 1" },
+            { id: "s2", headline: "Slide 2", visualKind: "decision", previewUri: `tailagent://run/${mediaRun.id}/artifacts/slide-02.png`, previewFilename: "slide-02.png", addedWords: 12, holdSec: 5, subtitle: "Sub 2" },
+          ],
+          verified: true,
+          fallback: false,
+        }),
+        "utf8",
+      );
+
+      activeToolCall = {
+        toolName: "message",
+        arguments: {
+          to: "chat:home",
+          kind: "artifact_ref",
+          body: `Morning brief ready: \`tailagent://run/${mediaRun.id}/artifacts/ketchup.mp4\``,
+        },
+      };
+      await kernel.orchestrator.wakeDirector(home, "Post morning brief");
+      const homeMsgs = kernel.roomBus.getMessages("room_direct_home");
+      const postedBrief = homeMsgs.find((m) => m.body.includes(`${mediaRun.id}/artifacts/ketchup.mp4`));
+      assert.ok(postedBrief, "Expected morning brief posted to room_direct_home");
+      const extracted = extractMediaBrief(postedBrief, "home");
+      assert.ok(extracted, "Expected extractMediaBrief to parse auto-enriched structuredPayload");
+      assert.equal(extracted.title, "Morning Ketchup — Verified");
+      assert.equal(extracted.durationSec, 24.5);
+      assert.equal(extracted.slideCount, 2);
+      assert.equal(extracted.verified, true);
+      assert.equal(extracted.fallback, false);
+      assert.equal(extracted.videoUrl, `/api/runs/_auto/${mediaRun.id}/artifacts/ketchup.mp4`);
+      assert.equal(extracted.slidePreviewUrls.length, 2);
+    } finally {
+      await kernel.shutdown();
       await rm(rootTmp, { recursive: true, force: true });
     }
   });

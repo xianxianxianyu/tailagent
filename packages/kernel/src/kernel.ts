@@ -84,6 +84,16 @@ export class TailAgentKernel {
       eventBus: this.eventBus,
     });
 
+    this.processPool.setExtensionUiAutoApprover(({ workspace, session, frame }) => {
+      if (!session.runId) return null;
+      const run = workspace.db.getRun(session.runId);
+      if (!run?.autonomyPolicy) return null;
+      return this.autonomyGate.evaluateToolApproval(run.autonomyPolicy, {
+        role: session.role,
+        frame,
+      });
+    });
+
     this.activityLedger = new ActivityLedger({
       workspaceManager: this.workspaceManager,
     });

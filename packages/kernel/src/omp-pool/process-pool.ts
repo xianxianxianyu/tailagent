@@ -28,6 +28,7 @@ import type { MountedWorkspace, WorkspaceManager } from "../workspace/workspace-
 import {
   buildHarnessSpawnOptions,
   HARNESS_PROFILES,
+  resolveModelForRole,
   splitModelSelector,
 } from "./harnesses.ts";
 import { getHostToolsForRole } from "./host-tools.ts";
@@ -43,6 +44,12 @@ export interface HostToolExecutionContext {
 export type HostToolDispatcher = (
   ctx: HostToolExecutionContext,
 ) => Promise<{ text: string; isError?: boolean; details?: Record<string, unknown> }>;
+
+export type ExtensionUiAutoApprover = (ctx: {
+  workspace: MountedWorkspace;
+  session: SessionRecord;
+  frame: RpcExtensionUiRequestFrame;
+}) => { allow: boolean; reason: string } | null;
 
 export interface OmpClientLike {
   readonly pid: number | undefined;
@@ -235,6 +242,7 @@ export class OmpRpcProcessPool {
     { approval: PendingApproval; workspace: MountedWorkspace }
   >();
   private hostToolDispatcher: HostToolDispatcher | null = null;
+  private extensionUiAutoApprover: ExtensionUiAutoApprover | null = null;
   private shuttingDown = false;
 
   constructor(options: OmpRpcProcessPoolOptions) {
@@ -253,6 +261,10 @@ export class OmpRpcProcessPool {
 
   setHostToolDispatcher(dispatcher: HostToolDispatcher): void {
     this.hostToolDispatcher = dispatcher;
+  }
+
+  setExtensionUiAutoApprover(approver: ExtensionUiAutoApprover | null): void {
+    this.extensionUiAutoApprover = approver;
   }
 
   isRunning(sessionId: string): boolean {
@@ -361,7 +373,7 @@ export class OmpRpcProcessPool {
 
       if (resuming) {
         const { provider, modelId } = splitModelSelector(
-          modelOverride ?? profile.defaultModel,
+          resolveModelForRole(session.role, modelOverride),
         );
         await client.openSession({
           sessionDir: session.ompSessionPath,
@@ -513,7 +525,7 @@ export class OmpRpcProcessPool {
     });
 
     try {
-      const defaultTimeoutMs = found.session.role === "director" ? 480_000 : 240_000;
+      const defaultTimeoutMs = found.session.role === "director" ? 900_000 : 360_000;
       const result = await entry.client.promptAndWait(message, {
         timeoutMs: options?.timeoutMs ?? defaultTimeoutMs,
         waitForSettled: true,
@@ -883,7 +895,57 @@ export class OmpRpcProcessPool {
     entry: PooledEntry,
     frame: RpcExtensionUiRequestFrame,
   ): Promise<void> {
+    // Ignore fire-and-forget TUI notification frames (e.g. setWidget, setStatus, notify, setTitle)
+    // that omp emits in rpc-ui mode; only interactive blocking dialogs require approval/response.
+    if (frame.approval !== true && !Object.hasOwn(INTERACTIVE_EXTENSION_UI_METHODS, frame.method)) {
+      return;
+    }
+
     const session = workspace.db.getSession(entry.sessionId);
+    if (session && this.extensionUiAutoApprover) {
+      const decision = this.extensionUiAutoApprover({ workspace, session, frame });
+      if (decision?.allow) {
+        const opts = Array.isArray(frame.options) ? frame.options : [];
+        // Always choose single-call approval (never session-cached) so every subsequent
+        // bash/write call is still individually evaluated against irreversible guards.
+        const onceOpt =
+          opts.find(
+            (o) =>
+              /\b(approve|allow)\b/i.test(o) &&
+              !/session|always|remember|all/i.test(o),
+          ) ??
+          opts.find((o) => /\bonce\b/i.test(o)) ??
+          opts.find((o) => /\b(approve|allow|yes)\b/i.test(o)) ??
+          opts[0] ??
+          "Approve";
+        const payload: Record<string, unknown> =
+          frame.method === "confirm"
+            ? { id: frame.id, confirmed: true }
+            : { id: frame.id, value: onceOpt };
+        entry.client.sendExtensionUiResponse(payload);
+
+        const now = Date.now();
+        workspace.db.insertHumanIntervention({
+          id: `appr_auto_${randomUUID().slice(0, 10)}`,
+          sessionId: entry.sessionId,
+          kind: "approval",
+          payload: {
+            rpcRequestId: frame.id,
+            method: frame.method,
+            title: frame.title ?? frame.message ?? "",
+            autoApproved: true,
+            reason: decision.reason,
+          },
+          decision: { value: onceOpt, autoApproved: true },
+          actor: "autonomy_policy",
+          createdAt: now,
+          resolvedAt: now,
+          consumedByDirectorAt: now,
+        });
+        return;
+      }
+    }
+
     const approvalId = `appr_${randomUUID().slice(0, 12)}`;
     const approval: PendingApproval = {
       id: approvalId,
@@ -1034,6 +1096,21 @@ export class OmpRpcProcessPool {
     });
   }
 }
+
+/**
+ * Blocking interactive `extension_ui_request` methods in omp rpc-ui mode that
+ * expect an `extension_ui_response`. Non-interactive display notifications
+ * (such as `setWidget`, `setStatus`, `notify`, `setTitle`, `setWorkingMessage`)
+ * are ignored so they never create bogus PendingApprovals or stall sessions.
+ */
+const INTERACTIVE_EXTENSION_UI_METHODS: Record<string, true> = {
+  select: true,
+  confirm: true,
+  input: true,
+  editor: true,
+  ask: true,
+  custom: true,
+};
 
 function normalizeTodos(raw: unknown): TodoItem[] {
   if (!Array.isArray(raw)) return [];

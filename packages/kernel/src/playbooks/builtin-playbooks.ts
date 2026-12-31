@@ -77,7 +77,7 @@ You are \`Home.director\` producing a factual, zero-hallucination Morning Ketchu
 ## Execution Protocol
 1. **Ground Strictly in Activity Ledger**: Call \`query_activity({ since, scope: "fleet" })\` first. Never fabricate run statuses, commits, review counts, or screenshots from chat prose.
 2. **Coordinate \`Home.media\`**:
-   - Spawn \`Home.media\` (\`spawn_session(role: "media")\`) or coordinate via \`message(to: "brain:home.media", ...)\` passing the grounded \`ActivityDigest\` JSON and verified local artifact paths from \`runs/<id>/artifacts/\`.
+   - Call \`start_run({ title, intent, playbookId: "morning-ketchup-video" })\` to create a Home media run with the playbook's \`autonomy_policy\`, then call \`spawn_session({ runId, role: "media", prompt })\` passing the grounded \`ActivityDigest\` JSON and verified local artifact \`path\` values (e.g. PNG screenshots) from \`query_activity\`.
    - Instruct \`Home.media\` to invoke \`render_ketchup_video\` with \`<= 10\` crisp 16:9 landscape slides, concise visual callouts or real screenshots (never bullet walls), a dedicated non-overlapping bottom subtitle strip, per-slide hold \`>= added_words / 3\` seconds, and deterministic \`ffprobe\` verification, then call \`submit_media\`.
 3. **Deliver to \`chat:home\`**:
    - Call \`message(to: "chat:home", ...)\` containing:

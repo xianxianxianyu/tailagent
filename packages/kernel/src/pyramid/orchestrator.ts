@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { ActivityLedger } from "../activity/activity-ledger.ts";
 import {
@@ -49,6 +49,7 @@ import {
   writeProcSessionSnapshot,
 } from "../workspace/proc-writer.ts";
 import {
+  assertPathContainedInDir,
   resolveConfinedTargetPath,
   type MountedWorkspace,
   type WorkspaceManager,
@@ -1522,6 +1523,7 @@ export class PyramidOrchestrator {
         if (aclErr) {
           return { text: aclErr, isError: true };
         }
+        const mediaBrief = await this.extractMediaBriefPayloadFromBody(body);
         const res = await this.roomBus.postMessage({
           roomId,
           senderKind: "session",
@@ -1530,6 +1532,7 @@ export class PyramidOrchestrator {
           mentions,
           body,
           replyTo,
+          ...(mediaBrief ? { structuredPayload: { mediaBrief } } : {}),
           hopCount,
         });
         return {
@@ -1616,6 +1619,7 @@ export class PyramidOrchestrator {
           return { text: `Workspace not found for chat target: ${targetSlug}`, isError: true };
         }
         const directRoomId = `room_direct_${targetWs.workdir.slug}`;
+        const mediaBrief = await this.extractMediaBriefPayloadFromBody(body);
         const res = await this.roomBus.postMessage({
           roomId: directRoomId,
           senderKind: "session",
@@ -1624,6 +1628,7 @@ export class PyramidOrchestrator {
           mentions,
           body,
           replyTo,
+          ...(mediaBrief ? { structuredPayload: { mediaBrief } } : {}),
           hopCount,
         });
         return {
@@ -2144,6 +2149,16 @@ export class PyramidOrchestrator {
       const delivery = validateDeliveryPayload(args);
       const runDir = path.join(workspace.workdir.layout.runsDir, session.runId);
       await mkdir(runDir, { recursive: true });
+
+      // Index any real proof files (PNG/JPG/WEBP/SVG/MP4/logs) placed in runs/<runId>/artifacts/
+      // into SQLite artifacts so ActivityLedger.queryActivity exposes their real paths & URIs.
+      const indexedArtifacts = await this.indexRunArtifactFiles(workspace, session.runId, session.id);
+      for (const indexed of indexedArtifacts) {
+        if (!delivery.artifactUris.includes(indexed.uri)) {
+          delivery.artifactUris.push(indexed.uri);
+        }
+      }
+
       const deliveryPath = path.join(runDir, "delivery.json");
       const rawJson = JSON.stringify(delivery, null, 2);
       await writeFile(deliveryPath, rawJson, "utf8");
@@ -2156,7 +2171,18 @@ export class PyramidOrchestrator {
         summary: delivery.summary,
       });
       this.ensureSubmissionSlot(session.id).delivery = delivery;
-      return { text: JSON.stringify({ status: "accepted", artifactUri: art.uri }) };
+      return {
+        text: JSON.stringify({
+          status: "accepted",
+          artifactUri: art.uri,
+          indexedArtifacts: indexedArtifacts.map((a) => ({
+            id: a.id,
+            uri: a.uri,
+            path: a.filePath,
+            kind: a.kind,
+          })),
+        }),
+      };
     }
 
     if (toolName === "render_ketchup_video") {
@@ -2227,15 +2253,15 @@ export class PyramidOrchestrator {
     }
 
     if (toolName === "submit_media") {
-      if (!session.runId) return { text: "submit_media requires an active runId", isError: true };
+      const targetRunId = session.runId ?? "shared-media-artifacts";
       const media = validateMediaPayload(args);
-      const runDir = path.join(workspace.workdir.layout.runsDir, session.runId);
+      const runDir = path.join(workspace.workdir.layout.runsDir, targetRunId);
       await mkdir(runDir, { recursive: true });
       const mediaPath = path.join(runDir, "media.json");
       const rawJson = JSON.stringify(media, null, 2);
       await writeFile(mediaPath, rawJson, "utf8");
       const art = await this.recordArtifact(workspace, {
-        runId: session.runId,
+        runId: targetRunId,
         sessionId: session.id,
         kind: "media",
         filePath: mediaPath,
@@ -2257,6 +2283,64 @@ export class PyramidOrchestrator {
     return { text: `Unknown host tool: ${toolName}`, isError: true };
   }
 
+  /**
+   * When a director posts a message referencing a rendered Ketchup MP4 or manifest URI
+   * (`tailagent://run/<runId>/artifacts/<file>.mp4`), loads `ketchup-manifest.json` from
+   * that run's confined artifacts directory to populate `structuredPayload.mediaBrief`
+   * so the Web UI renders verified duration, slide count, badge, and fallback thumbnails.
+   */
+  private async extractMediaBriefPayloadFromBody(
+    body: string,
+  ): Promise<Record<string, unknown> | null> {
+    const match =
+      /tailagent:\/\/run\/([a-zA-Z0-9._-]+)\/artifacts\/([^\s)"'`<>]+(?:\.mp4|ketchup-manifest\.json))/i.exec(
+        body,
+      );
+    if (!match?.[1]) return null;
+    const runId = match[1];
+    const ws = this.workspaceManager.findRunOwner(runId) ?? this.workspaceManager.getHome();
+    const manifestCandidate = path.join(
+      ws.workdir.layout.runsDir,
+      runId,
+      "artifacts",
+      "ketchup-manifest.json",
+    );
+    try {
+      const safePath = await assertPathContainedInDir(
+        ws.workdir.layout.runsDir,
+        manifestCandidate,
+        "ketchup-manifest.json",
+      );
+      const parsed = JSON.parse(await readFile(safePath, "utf8")) as {
+        title?: string;
+        videoUri?: string | null;
+        durationSec?: number | null;
+        slides?: Array<{ previewUri?: string | null }>;
+        verified?: boolean;
+        fallback?: boolean;
+        fallbackReason?: string;
+      };
+      const slidePreviewUris = Array.isArray(parsed.slides)
+        ? parsed.slides
+            .map((s) => (typeof s?.previewUri === "string" ? s.previewUri : ""))
+            .filter(Boolean)
+        : [];
+      return {
+        workspaceSlug: ws.workdir.slug,
+        title: parsed.title ?? "Morning Ketchup Brief",
+        videoUri: parsed.videoUri ?? null,
+        durationSec: typeof parsed.durationSec === "number" ? parsed.durationSec : null,
+        slideCount: Array.isArray(parsed.slides) ? parsed.slides.length : slidePreviewUris.length,
+        verified: Boolean(parsed.verified),
+        fallback: Boolean(parsed.fallback),
+        ...(parsed.fallbackReason ? { fallbackReason: parsed.fallbackReason } : {}),
+        slidePreviewUris,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   private ensureSubmissionSlot(sessionId: string) {
     let slot = this.sessionSubmissions.get(sessionId);
     if (!slot) {
@@ -2264,6 +2348,73 @@ export class PyramidOrchestrator {
       this.sessionSubmissions.set(sessionId, slot);
     }
     return slot;
+  }
+
+  /**
+   * Scans `runs/<runId>/artifacts/` and indexes any unregistered proof files (PNG, JPG, WEBP,
+   * SVG, MP4, logs, reports) into SQLite `artifacts` with canonical `tailagent://run/<id>/artifacts/...`
+   * URIs so `ActivityLedger.queryActivity` always surfaces real coder-captured screenshots.
+   */
+  private async indexRunArtifactFiles(
+    ws: MountedWorkspace,
+    runId: string,
+    sessionId: string,
+  ): Promise<ArtifactRecord[]> {
+    const artDir = path.join(ws.workdir.layout.runsDir, runId, "artifacts");
+    const existing = ws.db.listArtifacts({ runId });
+    const knownPaths = new Set(existing.map((a) => path.resolve(a.filePath)));
+    const newlyIndexed: ArtifactRecord[] = [];
+
+    const walk = async (dir: string, depth: number): Promise<void> => {
+      if (depth > 3) return;
+      let entries;
+      try {
+        entries = await readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (ent.name.startsWith(".")) continue;
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) {
+          await walk(full, depth + 1);
+          continue;
+        }
+        if (!ent.isFile()) continue;
+        const resolved = path.resolve(full);
+        if (knownPaths.has(resolved)) continue;
+        if (/^diff-\d+\.patch$/i.test(ent.name)) continue;
+
+        const st = await stat(resolved).catch(() => null);
+        if (!st || !st.isFile() || st.size === 0 || st.size > 50 * 1024 * 1024) continue;
+
+        const relPosix = path.relative(artDir, resolved).split(path.sep).join("/");
+        const ext = path.extname(ent.name).toLowerCase();
+        const kind: ArtifactKind =
+          ext === ".mp4" || ext === ".webm"
+            ? "media_video"
+            : ext === ".png" || ext === ".jpg" || ext === ".jpeg" || ext === ".webp" || ext === ".svg"
+              ? "media"
+              : ext === ".log"
+                ? "log"
+                : "report";
+        const content = await readFile(resolved);
+        const rec = await this.recordArtifact(ws, {
+          runId,
+          sessionId,
+          kind,
+          uri: `tailagent://run/${runId}/artifacts/${relPosix}`,
+          filePath: resolved,
+          content,
+          summary: `Captured ${relPosix} (${st.size} bytes)`,
+        });
+        knownPaths.add(resolved);
+        newlyIndexed.push(rec);
+      }
+    };
+
+    await walk(artDir, 0);
+    return newlyIndexed;
   }
 
   private async recordArtifact(

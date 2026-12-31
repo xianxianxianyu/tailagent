@@ -129,6 +129,27 @@ export const HARNESS_PROFILES: Record<AgentRole, HarnessProfile> = {
   },
 };
 
+export function resolveModelForRole(
+  role: AgentRole,
+  modelOverride?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const explicit = modelOverride?.trim();
+  if (explicit) return explicit;
+
+  const profile = HARNESS_PROFILES[role];
+  const envKey =
+    profile.layer === "mouth"
+      ? "TAILAGENT_CHAT_MODEL"
+      : profile.layer === "brain"
+        ? "TAILAGENT_BRAIN_MODEL"
+        : "TAILAGENT_HAND_MODEL";
+  const fromEnv = env[envKey]?.trim();
+  if (fromEnv) return fromEnv;
+
+  return profile.defaultModel;
+}
+
 export function splitModelSelector(selector: string): { provider: string; modelId: string } {
   const slash = selector.indexOf("/");
   if (slash === -1) {
@@ -151,12 +172,14 @@ export interface BuildSpawnOptionsInput {
   ompBin?: string;
   extraConfigPaths?: string[];
   startupTimeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
 }
 
 export function buildHarnessSpawnOptions(input: BuildSpawnOptionsInput): OmpRpcSpawnOptions {
   const profile = HARNESS_PROFILES[input.role];
   const configPaths = [input.securityOverlayPath, ...(input.extraConfigPaths ?? [])];
   const extraArgs: string[] = ["--no-title", "--system-prompt", input.systemPrompt];
+  const resolvedModel = resolveModelForRole(input.role, input.modelOverride, input.env);
 
   return {
     ...(input.ompBin ? { ompBin: input.ompBin } : {}),
@@ -171,7 +194,7 @@ export function buildHarnessSpawnOptions(input: BuildSpawnOptionsInput): OmpRpcS
     ...(profile.noTools ? { noTools: true } : {}),
     tools: [...profile.tools],
     sessionDir: input.sessionDir,
-    model: input.modelOverride ?? profile.defaultModel,
+    model: resolvedModel,
     thinking: input.thinkingOverride ?? profile.thinkingLevel,
     ...(profile.approvalMode ? { approvalMode: profile.approvalMode } : {}),
     configPaths,

@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { KernelEventBus } from "../events/event-bus.ts";
 import type { RoomBus } from "../rooms/room-bus.ts";
+import type { RpcExtensionUiRequestFrame } from "../omp-rpc-client.ts";
 import type {
+  AgentRole,
   AutonomyPolicy,
   DecisionKind,
   ParkedDecisionResult,
@@ -20,6 +22,15 @@ export const IRREVERSIBLE_ACTION_TO_DECISION_KIND: Record<string, DecisionKind> 
   external_action: "external_action",
   retry_exhausted: "retry_exhausted",
 };
+
+/**
+ * Matches explicit non-execution / safety-gate references to `merge_to_main`
+ * (e.g. "parking `merge_to_main` into `pending_decisions`", "do not merge to main")
+ * so reversible overnight plans that mention the merge gate do not false-positive
+ * while actual merge/push/deploy plans still fail closed.
+ */
+const DEFERRED_MERGE_CLAUSE_RE =
+  /\b(?:park(?:ing|ed)?|defer(?:ring|red)?|pause(?:d|ing)?|gate(?:d|ing)?|block(?:ed|ing)?|forbid(?:s|ding|den)?|avoid(?:s|ing)?|skip(?:s|ping|ped)?|do\s+not|don't|never|without|await(?:s|ing)?\s+(?:human\s+|morning\s+)?(?:sign-off|approval)\s+(?:for|on|before))\s+["'`*()]{0,6}(?:directly\s+)?(?:merge_to_main|merg(?:e|ing)\s+(?:to|into)\s+(?:the\s+)?(?:main|master))\b/gi;
 
 const IRREVERSIBLE_PLAN_PATTERNS: RegExp[] = [
   /\bgit\s+push\b/i,
@@ -101,11 +112,75 @@ export function mergeAutonomyPolicies(policies: Array<Partial<AutonomyPolicy> | 
   };
 }
 
+const READONLY_BUILTIN_TOOLS: Record<string, true> = {
+  read: true,
+  glob: true,
+  grep: true,
+  find: true,
+  lsp: true,
+  todo: true,
+  ast_grep: true,
+};
+
+/**
+ * TailAgent host-validated submission & confined media/research tools.
+ * Checked before shell-oriented irreversible text regexes because delivery/review
+ * summaries legitimately mention phrases like "ready for morning merge to main".
+ */
+const HOST_VALIDATED_TOOLS: Record<string, true> = {
+  submit_plan: true,
+  submit_delivery: true,
+  submit_review: true,
+  submit_verify: true,
+  submit_research: true,
+  submit_media: true,
+  render_ketchup_video: true,
+  write_research_artifact: true,
+  read_message: true,
+  list_workspaces: true,
+  list_playbooks: true,
+  load_playbook: true,
+  query_caselaw: true,
+  query_activity: true,
+};
+
+const EDIT_BUILTIN_TOOLS: Record<string, true> = {
+  edit: true,
+  write: true,
+  ast_edit: true,
+};
+
+const EXEC_BUILTIN_TOOLS: Record<string, true> = {
+  bash: true,
+  eval: true,
+};
+
+const IRREVERSIBLE_TOOL_PATTERNS: RegExp[] = [
+  ...IRREVERSIBLE_PLAN_PATTERNS,
+  /\bgit\s+(?:checkout|switch)\s+(?:main|master)\b/i,
+  /\bgit\s+reset\s+--hard\b/i,
+  /\bgit\s+clean\s+-[a-z]*f/i,
+  /\bgh\s+(?:pr\s+merge|release\s+create|repo\s+delete)\b/i,
+];
+
+const REVERSIBLE_WORK_POLICIES: Record<string, true> = {
+  worktree_commit: true,
+  local_tests: true,
+  capture_artifacts: true,
+  render_media: true,
+};
+
 export interface ActionGateEvaluation {
   allowed: boolean;
   parkRequired: boolean;
   reason: string;
   decisionKind: DecisionKind;
+}
+
+export interface ToolApprovalEvaluation {
+  allow: boolean;
+  reason: string;
+  toolName: string | null;
 }
 
 export interface ParkDecisionInput {
@@ -174,7 +249,7 @@ export class AutonomyPolicyGate {
     if (policy.mustPause.includes("plan_confirm")) return false;
     if (!policy.autoApprove.includes("plan_confirm")) return false;
 
-    const corpus = [
+    const rawCorpus = [
       plan.plan.goal,
       ...plan.plan.steps,
       ...plan.plan.risks,
@@ -183,6 +258,7 @@ export class AutonomyPolicyGate {
       ...plan.plan.affectedFiles,
       plan.specMd,
     ].join("\n");
+    const corpus = rawCorpus.replace(DEFERRED_MERGE_CLAUSE_RE, "[deferred-merge-gate]");
     for (const pattern of IRREVERSIBLE_PLAN_PATTERNS) {
       if (pattern.test(corpus)) {
         return false;
@@ -200,6 +276,111 @@ export class AutonomyPolicyGate {
       }
     }
     return true;
+  }
+
+  /**
+   * Evaluates whether an omp `extension_ui_request` tool approval prompt can be
+   * safely auto-approved (single-call ONLY, never session-cached) under a run's
+   * active `AutonomyPolicy`. Fails closed on any missing policy, `ask` form,
+   * unknown tool, or irreversible/must_pause command pattern.
+   */
+  evaluateToolApproval(
+    policy: AutonomyPolicy | null | undefined,
+    input: { role: AgentRole; frame: RpcExtensionUiRequestFrame },
+  ): ToolApprovalEvaluation {
+    if (!policy || policy.autoApprove.length === 0) {
+      return { allow: false, reason: "No autonomous auto_approve policy active", toolName: null };
+    }
+    if (input.frame.method === "ask" || input.frame.approval === false) {
+      return { allow: false, reason: "Interactive UI prompt requires human response", toolName: null };
+    }
+
+    const title = typeof input.frame.title === "string" ? input.frame.title : "";
+    const message = typeof input.frame.message === "string" ? input.frame.message : "";
+    const combined = `${title}\n${message}`.trim();
+    const match = /Allow tool:\s*([a-z0-9_-]+)/i.exec(combined);
+    const toolName = match?.[1]?.toLowerCase() ?? null;
+
+    if (!toolName) {
+      return { allow: false, reason: "Unable to identify tool name from approval prompt", toolName: null };
+    }
+
+    // Read-only built-in tools and kernel-validated host tools are safe under any active autonomous policy.
+    if (Object.hasOwn(READONLY_BUILTIN_TOOLS, toolName)) {
+      return {
+        allow: true,
+        reason: `Auto-approved read-only tool "${toolName}" under autonomy_policy`,
+        toolName,
+      };
+    }
+    if (Object.hasOwn(HOST_VALIDATED_TOOLS, toolName)) {
+      return {
+        allow: true,
+        reason: `Auto-approved kernel-validated host tool "${toolName}" under autonomy_policy`,
+        toolName,
+      };
+    }
+
+    // Hard fail-closed guard on irreversible / destructive commands or arguments.
+    for (const pattern of IRREVERSIBLE_TOOL_PATTERNS) {
+      if (pattern.test(combined)) {
+        return {
+          allow: false,
+          reason: `Blocked auto-approval for "${toolName}": matched irreversible pattern ${pattern.source}`,
+          toolName,
+        };
+      }
+    }
+    for (const pausedAction of policy.mustPause) {
+      const normalized = pausedAction.trim();
+      if (!normalized || normalized === "plan_confirm") continue;
+      const rawRe = new RegExp(`\\b${escapeRegExp(normalized)}\\b`, "i");
+      const spacedRe = new RegExp(`\\b${normalized.replaceAll("_", "\\s+")}\\b`, "i");
+      if (rawRe.test(combined) || spacedRe.test(combined)) {
+        return {
+          allow: false,
+          reason: `Blocked auto-approval for "${toolName}": matched must_pause action "${normalized}"`,
+          toolName,
+        };
+      }
+    }
+
+    const hasReversibleWorkApproval = policy.autoApprove.some((a) =>
+      Object.hasOwn(REVERSIBLE_WORK_POLICIES, a),
+    );
+    if (Object.hasOwn(EDIT_BUILTIN_TOOLS, toolName)) {
+      if (input.role === "verifier") {
+        return { allow: false, reason: "INV-4: verifier cannot auto-approve edit/write tools", toolName };
+      }
+      if (hasReversibleWorkApproval) {
+        return {
+          allow: true,
+          reason: `Auto-approved reversible edit tool "${toolName}" under autonomy_policy`,
+          toolName,
+        };
+      }
+      return { allow: false, reason: `Autonomy policy does not authorize "${toolName}"`, toolName };
+    }
+
+    if (Object.hasOwn(EXEC_BUILTIN_TOOLS, toolName)) {
+      const allowedForRole =
+        hasReversibleWorkApproval ||
+        (input.role === "verifier" && policy.autoApprove.includes("blind_review"));
+      if (allowedForRole) {
+        return {
+          allow: true,
+          reason: `Auto-approved single-call "${toolName}" under autonomy_policy`,
+          toolName,
+        };
+      }
+      return { allow: false, reason: `Autonomy policy does not authorize "${toolName}"`, toolName };
+    }
+
+    return {
+      allow: false,
+      reason: `Unrecognized tool "${toolName}" requires human approval`,
+      toolName,
+    };
   }
 
   evaluateFixRound(
