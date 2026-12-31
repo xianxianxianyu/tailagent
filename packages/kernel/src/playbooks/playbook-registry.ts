@@ -11,14 +11,61 @@ import type {
   PlaybookDefinition,
   PlaybookScope,
 } from "../types.ts";
-import type { MountedWorkspace, WorkspaceManager } from "../workspace/workspace-manager.ts";
+import {
+  assertPathContainedInDir,
+  type MountedWorkspace,
+  type WorkspaceManager,
+} from "../workspace/workspace-manager.ts";
 
 export const PLAYBOOK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const PLAYBOOK_MAX_DEPTH = 5;
 export const PLAYBOOK_MAX_CASELAW = 10;
 
+/**
+ * Strips an unquoted trailing YAML comment (`# ...`) from a line or value segment.
+ * Preserves `#` inside single-quoted or double-quoted strings.
+ */
+function stripInlineYamlComment(raw: string): string {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (inDouble) {
+      if (ch === "\\" && i + 1 < raw.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(raw[i - 1]!))) {
+      return raw.slice(0, i).trimEnd();
+    }
+  }
+  return raw;
+}
+
+function makeFrontmatterError(message: string): Error {
+  const err = new Error(message);
+  (err as Error & { statusCode?: number; code?: string }).statusCode = 400;
+  (err as Error & { statusCode?: number; code?: string }).code = "INVALID_PLAYBOOK_FRONTMATTER";
+  return err;
+}
+
 function parseYamlScalar(raw: string): unknown {
-  const trimmed = raw.trim();
+  const trimmed = stripInlineYamlComment(raw).trim();
   if (
     (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
     (trimmed.startsWith("'") && trimmed.endsWith("'"))
@@ -60,19 +107,21 @@ export function parsePlaybookFrontmatter(content: string): {
   bodyMd: string;
 } {
   const normalized = content.replace(/\r\n/g, "\n");
-  if (!normalized.startsWith("---\n") && normalized !== "---") {
+  const openMatch = /^---[ \t]*(?:\n|$)/.exec(normalized);
+  if (!openMatch) {
     return { meta: {}, bodyMd: normalized.trim() };
   }
 
-  const endIdx = normalized.indexOf("\n---", 3);
-  if (endIdx === -1) {
-    return { meta: {}, bodyMd: normalized.trim() };
+  const afterOpen = normalized.slice(openMatch[0].length);
+  const closeMatch = /^---[ \t]*(?:\n|$)/m.exec(afterOpen);
+  if (!closeMatch) {
+    throw makeFrontmatterError(
+      "INVALID_PLAYBOOK_FRONTMATTER: frontmatter starts with '---' but has no valid closing '---' delimiter",
+    );
   }
 
-  const yamlText = normalized.slice(4, endIdx);
-  let bodyStart = endIdx + 4;
-  if (normalized[bodyStart] === "\n") bodyStart += 1;
-  const bodyMd = normalized.slice(bodyStart).trim();
+  const yamlText = afterOpen.slice(0, closeMatch.index);
+  const bodyMd = afterOpen.slice(closeMatch.index + closeMatch[0].length).trim();
 
   const meta: Record<string, unknown> = {};
   const lines = yamlText.split("\n");
@@ -83,10 +132,9 @@ export function parsePlaybookFrontmatter(content: string): {
     null;
 
   for (let i = 0; i < lines.length; i++) {
-    const rawLine = lines[i]!;
-    // Strip trailing comments outside quotes.
+    const rawLine = stripInlineYamlComment(lines[i]!);
     const trimmed = rawLine.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (!trimmed) continue;
 
     const indent = rawLine.search(/\S/);
 
@@ -172,21 +220,31 @@ function toStringList(value: unknown): string[] {
 }
 
 function parseAutonomyPolicy(raw: unknown): AutonomyPolicy {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+  if (raw === undefined) {
     return {
       autoApprove: [],
       mustPause: [],
       maxFixRounds: DEFAULT_MAX_FIX_ROUNDS,
     };
   }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw makeFrontmatterError(
+      "INVALID_PLAYBOOK_FRONTMATTER: autonomy_policy must be a YAML mapping object",
+    );
+  }
   const obj = raw as Record<string, unknown>;
   const autoApprove = toStringList(obj.auto_approve ?? obj.autoApprove);
   const mustPause = toStringList(obj.must_pause ?? obj.mustPause);
   const rawMax = obj.max_fix_rounds ?? obj.maxFixRounds;
-  const maxFixRounds =
-    typeof rawMax === "number" && Number.isFinite(rawMax) && rawMax > 0
-      ? Math.floor(rawMax)
-      : DEFAULT_MAX_FIX_ROUNDS;
+  let maxFixRounds = DEFAULT_MAX_FIX_ROUNDS;
+  if (rawMax !== undefined) {
+    if (typeof rawMax !== "number" || !Number.isFinite(rawMax) || rawMax <= 0 || !Number.isInteger(rawMax)) {
+      throw makeFrontmatterError(
+        `INVALID_PLAYBOOK_FRONTMATTER: autonomy_policy.max_fix_rounds must be a positive integer, got ${JSON.stringify(rawMax)}`,
+      );
+    }
+    maxFixRounds = rawMax;
+  }
 
   // Enforce single-playbook consistency: mustPause overrides autoApprove.
   const mustPauseSet = new Set(mustPause);
@@ -216,7 +274,13 @@ export function parsePlaybookMarkdown(input: {
   }
 
   const rawScope = typeof meta.scope === "string" ? meta.scope.trim() : input.defaultScope;
-  const scope: PlaybookScope = rawScope === "home" ? "home" : "workspace";
+  // Workspace playbooks may NEVER forge scope: "home" (B6).
+  const scope: PlaybookScope =
+    input.defaultScope === "workspace"
+      ? "workspace"
+      : rawScope === "home"
+        ? "home"
+        : "workspace";
 
   return {
     id,
@@ -261,17 +325,18 @@ export class PlaybookRegistry {
       if (!file.endsWith(".md")) continue;
       const filePath = path.join(dir, file);
       try {
-        const content = await readFile(filePath, "utf8");
+        const safePath = await assertPathContainedInDir(dir, filePath, `playbook "${file}"`);
+        const content = await readFile(safePath, "utf8");
         results.push(
           parsePlaybookMarkdown({
             content,
-            filePath,
+            filePath: safePath,
             workspaceSlug: ws.workdir.slug,
             defaultScope,
           }),
         );
       } catch {
-        // Skip invalid/malformed playbook files during directory listing.
+        // Skip invalid/malformed/escaped playbook files during directory listing.
       }
     }
     return results;
@@ -323,14 +388,16 @@ export class PlaybookRegistry {
       throw err;
     }
 
+    const pbKey = (pb: PlaybookDefinition): string => `${pb.workspaceSlug}:${pb.id}`;
     const visiting = new Set<string>();
     const resolvedOrder: PlaybookDefinition[] = [];
     const seen = new Set<string>();
 
     const walk = async (pb: PlaybookDefinition, depth: number, chain: string[]): Promise<void> => {
+      const key = pbKey(pb);
       if (depth > PLAYBOOK_MAX_DEPTH) {
         const err = new Error(
-          `PLAYBOOK_MAX_DEPTH_EXCEEDED: exceeded max composition depth (${PLAYBOOK_MAX_DEPTH}) at ${[...chain, pb.id].join(" -> ")}`,
+          `PLAYBOOK_MAX_DEPTH_EXCEEDED: exceeded max composition depth (${PLAYBOOK_MAX_DEPTH}) at ${[...chain, key].join(" -> ")}`,
         );
         (err as Error & { statusCode?: number; code?: string }).statusCode = 409;
         (err as Error & { statusCode?: number; code?: string }).code =
@@ -338,16 +405,16 @@ export class PlaybookRegistry {
         throw err;
       }
 
-      if (visiting.has(pb.id)) {
-        const cyclePath = [...chain, pb.id].join(" -> ");
+      if (visiting.has(key)) {
+        const cyclePath = [...chain, key].join(" -> ");
         const err = new Error(`PLAYBOOK_CYCLE_DETECTED: ${cyclePath}`);
         (err as Error & { statusCode?: number; code?: string }).statusCode = 409;
         (err as Error & { statusCode?: number; code?: string }).code = "PLAYBOOK_CYCLE_DETECTED";
         throw err;
       }
 
-      visiting.add(pb.id);
-      const nextChain = [...chain, pb.id];
+      visiting.add(key);
+      const nextChain = [...chain, key];
 
       for (const depRef of pb.uses) {
         const dep = await this.resolveSinglePlaybook(depRef, workspaceSlug);
@@ -360,21 +427,22 @@ export class PlaybookRegistry {
             "PLAYBOOK_DEPENDENCY_NOT_FOUND";
           throw err;
         }
-        if (visiting.has(dep.id)) {
-          const cyclePath = [...nextChain, dep.id].join(" -> ");
+        const depKey = pbKey(dep);
+        if (visiting.has(depKey)) {
+          const cyclePath = [...nextChain, depKey].join(" -> ");
           const err = new Error(`PLAYBOOK_CYCLE_DETECTED: ${cyclePath}`);
           (err as Error & { statusCode?: number; code?: string }).statusCode = 409;
           (err as Error & { statusCode?: number; code?: string }).code = "PLAYBOOK_CYCLE_DETECTED";
           throw err;
         }
-        if (!seen.has(dep.id)) {
+        if (!seen.has(depKey)) {
           await walk(dep, depth + 1, nextChain);
         }
       }
 
-      visiting.delete(pb.id);
-      if (!seen.has(pb.id)) {
-        seen.add(pb.id);
+      visiting.delete(key);
+      if (!seen.has(key)) {
+        seen.add(key);
         resolvedOrder.push(pb);
       }
     };
@@ -382,7 +450,8 @@ export class PlaybookRegistry {
     await walk(rootPlaybook, 0, []);
 
     // resolvedOrder has dependencies first, rootPlaybook last.
-    const deps = resolvedOrder.filter((p) => p.id !== rootPlaybook.id);
+    const rootKey = pbKey(rootPlaybook);
+    const deps = resolvedOrder.filter((p) => pbKey(p) !== rootKey);
     const effectiveAutonomyPolicy = mergeAutonomyPolicies([
       rootPlaybook.autonomyPolicy,
       ...deps.map((d) => d.autonomyPolicy),
@@ -411,6 +480,34 @@ export class PlaybookRegistry {
     };
   }
 
+  private async tryParseDirectPlaybookFile(
+    ws: MountedWorkspace,
+    bareId: string,
+  ): Promise<void> {
+    if (!PLAYBOOK_ID_RE.test(bareId)) return;
+    const dir = ws.workdir.layout.playbooksDir;
+    const candidate = path.join(dir, `${bareId}.md`);
+    let safePath: string;
+    try {
+      safePath = await assertPathContainedInDir(dir, candidate, `playbook "${bareId}"`);
+    } catch {
+      return;
+    }
+    let content: string;
+    try {
+      content = await readFile(safePath, "utf8");
+    } catch {
+      return;
+    }
+    // Intentionally rethrows INVALID_PLAYBOOK_FRONTMATTER / INVALID_PLAYBOOK_ID so direct loads fail closed.
+    parsePlaybookMarkdown({
+      content,
+      filePath: safePath,
+      workspaceSlug: ws.workdir.slug,
+      defaultScope: ws.workdir.kind === "home" ? "home" : "workspace",
+    });
+  }
+
   private async resolveSinglePlaybook(
     rawRef: string,
     workspaceSlug?: string,
@@ -421,22 +518,46 @@ export class PlaybookRegistry {
     // Explicit Home scope: `home/<id>`
     if (trimmed.startsWith("home/")) {
       const bareId = trimmed.slice("home/".length);
-      const homeList = await this.readPlaybooksFromWorkspace(this.workspaceManager.getHome());
-      return homeList.find((p) => p.id === bareId) ?? null;
+      const home = this.workspaceManager.getHome();
+      const homeList = await this.readPlaybooksFromWorkspace(home);
+      const found = homeList.find((p) => p.id === bareId) ?? null;
+      if (!found) await this.tryParseDirectPlaybookFile(home, bareId);
+      return found;
     }
 
     // Explicit Workspace scope: `workspace:<slug>/<id>`
     const wsScoped = /^workspace:([^/]+)\/(.+)$/.exec(trimmed);
     if (wsScoped?.[1] && wsScoped[2]) {
-      const targetWs = this.workspaceManager.getWorkspaceBySlug(wsScoped[1]);
+      const targetSlug = wsScoped[1];
+      const bareId = wsScoped[2];
+      // INV-7: non-Home callers cannot reference foreign workspace playbooks directly OR via transitive uses[].
+      if (workspaceSlug && workspaceSlug !== "home" && targetSlug !== workspaceSlug) {
+        const err = new Error(
+          `INV-7 violation: workspace "${workspaceSlug}" cannot load playbook "${trimmed}" from foreign workspace "${targetSlug}"`,
+        );
+        (err as Error & { statusCode?: number; code?: string }).statusCode = 403;
+        (err as Error & { statusCode?: number; code?: string }).code = "INV7_VIOLATION";
+        throw err;
+      }
+      const targetWs = this.workspaceManager.getWorkspaceBySlug(targetSlug);
       if (!targetWs) return null;
       const list = await this.readPlaybooksFromWorkspace(targetWs);
-      return list.find((p) => p.id === wsScoped[2]) ?? null;
+      const found = list.find((p) => p.id === bareId) ?? null;
+      if (!found) await this.tryParseDirectPlaybookFile(targetWs, bareId);
+      return found;
     }
 
     // Default bare ID resolution (respects Home-scope non-hijacking rule).
     const merged = await this.listPlaybooks(workspaceSlug);
-    return merged.find((p) => p.id === trimmed) ?? null;
+    const found = merged.find((p) => p.id === trimmed) ?? null;
+    if (!found) {
+      if (workspaceSlug && workspaceSlug !== "home") {
+        const ws = this.workspaceManager.getWorkspaceBySlug(workspaceSlug);
+        if (ws) await this.tryParseDirectPlaybookFile(ws, trimmed);
+      }
+      await this.tryParseDirectPlaybookFile(this.workspaceManager.getHome(), trimmed);
+    }
+    return found;
   }
 
   private collectMatchingCaseLaw(

@@ -7,7 +7,11 @@ import type {
   ReviewVerdict,
   VerifyVerdict,
 } from "../types.ts";
-import type { MountedWorkspace, WorkspaceManager } from "../workspace/workspace-manager.ts";
+import {
+  assertPathContainedInDir,
+  type MountedWorkspace,
+  type WorkspaceManager,
+} from "../workspace/workspace-manager.ts";
 
 export interface QueryActivityInput {
   since: string | number;
@@ -42,9 +46,10 @@ export function parseSinceTimestamp(raw: string | number): { sinceMs: number; si
   return { sinceMs: parsed, sinceIso: new Date(parsed).toISOString() };
 }
 
-async function safeReadJson<T>(filePath: string): Promise<T | null> {
+async function safeReadJson<T>(allowedBaseDir: string, filePath: string): Promise<T | null> {
   try {
-    const text = await readFile(filePath, "utf8");
+    const safePath = await assertPathContainedInDir(allowedBaseDir, filePath, "run artifact");
+    const text = await readFile(safePath, "utf8");
     return JSON.parse(text) as T;
   } catch {
     return null;
@@ -128,9 +133,10 @@ export class ActivityLedger {
         const runArts = artifactsByRun.get(run.id) ?? [];
         artifactsCount += runArts.length;
 
+        const runsDir = ws.workdir.layout.runsDir;
         const latestDeliveryArt = runArts.filter((a) => a.kind === "delivery").at(-1);
         const delivery = latestDeliveryArt
-          ? await safeReadJson<DeliveryReport>(latestDeliveryArt.filePath)
+          ? await safeReadJson<DeliveryReport>(runsDir, latestDeliveryArt.filePath)
           : null;
 
         const runReviews = reviewsByRun.get(run.id) ?? [];
@@ -138,7 +144,7 @@ export class ActivityLedger {
         let blockingIssuesFixed = 0;
         let priorBlockingCaught = 0;
         for (const revArt of runReviews) {
-          const parsed = await safeReadJson<ReviewVerdict>(revArt.filePath);
+          const parsed = await safeReadJson<ReviewVerdict>(runsDir, revArt.filePath);
           if (!parsed) continue;
           reviewVerdict = parsed.verdict;
           if (parsed.verdict === "request_changes") {
@@ -153,7 +159,7 @@ export class ActivityLedger {
 
         const latestVerifyArt = runArts.filter((a) => a.kind === "verify").at(-1);
         const verify = latestVerifyArt
-          ? await safeReadJson<VerifyVerdict>(latestVerifyArt.filePath)
+          ? await safeReadJson<VerifyVerdict>(runsDir, latestVerifyArt.filePath)
           : null;
 
         runsOut.push({

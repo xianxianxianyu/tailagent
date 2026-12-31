@@ -60,6 +60,22 @@ import {
   type GitTreeSnapshot,
 } from "./git-worktree.ts";
 
+const VALID_DECISION_KINDS: Record<DecisionKind, true> = {
+  plan_confirm: true,
+  merge_to_main: true,
+  git_push: true,
+  deploy: true,
+  delete_data: true,
+  external_action: true,
+  retry_exhausted: true,
+  product_choice: true,
+};
+
+const APPROVING_MERGE_OPTIONS: Record<string, true> = {
+  "Approve merge": true,
+  Approve: true,
+};
+
 export interface ConfirmPlanInput {
   decision: "approve" | "revise" | "reject";
   expectedPlanHash?: string;
@@ -236,6 +252,73 @@ export class PyramidOrchestrator {
       });
     }
     return { run, directorPromise };
+  }
+
+  /**
+   * Creates a new Run directly inside `workspaceSlug` (without recursively waking `director`)
+   * and optionally attaches a Playbook + its merged `effectiveAutonomyPolicy`.
+   * Used by `director`'s `start_run` host tool (e.g. Trigger-woken `overnight-autopilot`).
+   */
+  async createDirectorRun(params: {
+    workspaceSlug: string;
+    title: string;
+    intent: string;
+    roomId?: string;
+    playbookId?: string;
+    creatorSessionId: string;
+  }): Promise<{ run: RunRecord; effectiveAutonomyPolicy: AutonomyPolicy | null }> {
+    const ws = this.requireWorkspace(params.workspaceSlug);
+    const now = Date.now();
+    const runId = `run_${randomUUID().slice(0, 10)}`;
+    const runDir = path.join(ws.workdir.layout.runsDir, runId);
+    await mkdir(path.join(runDir, "artifacts"), { recursive: true });
+    await mkdir(path.join(runDir, "sessions"), { recursive: true });
+
+    const intentPath = path.join(runDir, "intent.md");
+    const intentMd = `# ${params.title}\n\n${params.intent}\n`;
+    await writeFile(intentPath, intentMd, "utf8");
+
+    let resolvedPolicy: AutonomyPolicy | null = null;
+    let resolvedPlaybookId: string | null = null;
+    if (params.playbookId) {
+      const loaded = await this.playbookRegistry.loadPlaybook(
+        params.playbookId,
+        ws.workdir.slug,
+      );
+      resolvedPolicy = loaded.effectiveAutonomyPolicy;
+      resolvedPlaybookId = loaded.playbook.id;
+    }
+
+    const run: RunRecord = {
+      id: runId,
+      workdirId: ws.workdir.id,
+      title: params.title,
+      intent: params.intent,
+      status: "open",
+      chatRoomId: params.roomId ?? `room_direct_${ws.workdir.slug}`,
+      playbookId: resolvedPlaybookId,
+      autonomyPolicy: resolvedPolicy,
+      fixRounds: 0,
+      activePlanId: null,
+      activePlanHash: null,
+      worktreeId: null,
+      coderSessionId: null,
+      reviewerSessionId: null,
+      verifierSessionId: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    ws.db.upsertRun(run);
+    await this.recordArtifact(ws, {
+      runId,
+      sessionId: params.creatorSessionId,
+      kind: "intent",
+      filePath: intentPath,
+      content: intentMd,
+      summary: params.title,
+    });
+    this.emitRunUpdated(ws, run);
+    return { run, effectiveAutonomyPolicy: resolvedPolicy };
   }
 
   /**
@@ -635,6 +718,19 @@ export class PyramidOrchestrator {
         const nextRound = (run.fixRounds ?? 0) + 1;
         const gate = this.autonomyGate.evaluateFixRound(run.autonomyPolicy, nextRound);
         if (gate.exceeded) {
+          // B5: Dedupe open retry_exhausted decisions per run idempotently.
+          const existingOpen = found.workspace.db
+            .listDecisions({ status: "open", runId: run.id })
+            .find((d) => d.kind === "retry_exhausted");
+          if (existingOpen) {
+            return {
+              ok: true,
+              parked: true,
+              status: "parked_for_human",
+              decisionId: existingOpen.id,
+              decision: existingOpen,
+            };
+          }
           const artifacts = found.workspace.db.listArtifacts({ runId: run.id });
           return this.autonomyGate.parkDecision({
             workspace: found.workspace,
@@ -884,28 +980,52 @@ export class PyramidOrchestrator {
       throw new Error(`Cannot merge run ${run.id}: verifier verdict is "${verifyJson.verdict}"`);
     }
 
-    // Kernel-Enforced Autonomy Policy Gate: hard-block irreversible merge_to_main and park cleanly.
+    // Kernel-Enforced Autonomy Policy Gate: hard-block irreversible merge_to_main unless explicitly approved by human decision (B5).
     const mergeGate = this.autonomyGate.evaluateAction(run.autonomyPolicy, "merge_to_main");
     if (!mergeGate.allowed) {
-      const wt = run.worktreeId ? ws.db.getWorktree(run.worktreeId) : null;
-      const evidence = [
-        `review: pass (${reviewArtifact.uri})`,
-        `verify: pass (${verifyArtifact.uri})`,
-        ...(wt ? [`branch: ${wt.branch}`, `worktree: ${wt.path}`] : []),
-      ];
-      return this.autonomyGate.parkDecision({
-        workspace: ws,
-        runId: run.id,
-        roomId: run.chatRoomId,
-        playbookId: run.playbookId ?? null,
-        kind: "merge_to_main",
-        title: `Approve merge to ${ws.workdir.defaultBranch ?? "main"}: ${run.title}`,
-        summary: params.summary,
-        pick: "Approve merge",
-        evidence,
-        risk: `Irreversible merge into ${ws.workdir.defaultBranch ?? "main"} (blocked by autonomy_policy.must_pause)`,
-        options: ["Approve merge", "Keep branch for manual review", "Discard branch"],
-      });
+      const mergeDecisions = ws.db
+        .listDecisions({ status: "all", runId: run.id })
+        .filter((d) => d.kind === "merge_to_main");
+
+      const approvedDecision = mergeDecisions.find(
+        (d) =>
+          d.status === "resolved" &&
+          d.chosenOption !== null &&
+          Boolean(APPROVING_MERGE_OPTIONS[d.chosenOption]),
+      );
+
+      if (!approvedDecision) {
+        const existingOpen = mergeDecisions.find((d) => d.status === "open");
+        if (existingOpen) {
+          return {
+            ok: true,
+            parked: true,
+            status: "parked_for_human",
+            decisionId: existingOpen.id,
+            decision: existingOpen,
+          };
+        }
+
+        const wt = run.worktreeId ? ws.db.getWorktree(run.worktreeId) : null;
+        const evidence = [
+          `review: pass (${reviewArtifact.uri})`,
+          `verify: pass (${verifyArtifact.uri})`,
+          ...(wt ? [`branch: ${wt.branch}`, `worktree: ${wt.path}`] : []),
+        ];
+        return this.autonomyGate.parkDecision({
+          workspace: ws,
+          runId: run.id,
+          roomId: run.chatRoomId,
+          playbookId: run.playbookId ?? null,
+          kind: "merge_to_main",
+          title: `Approve merge to ${ws.workdir.defaultBranch ?? "main"}: ${run.title}`,
+          summary: params.summary,
+          pick: "Approve merge",
+          evidence,
+          risk: `Irreversible merge into ${ws.workdir.defaultBranch ?? "main"} (blocked by autonomy_policy.must_pause)`,
+          options: ["Approve merge", "Keep branch for manual review", "Discard branch"],
+        });
+      }
     }
 
     let mergeCommit: string | null = null;
@@ -1053,95 +1173,139 @@ export class PyramidOrchestrator {
     return record;
   }
 
-  private resolveParticipantSpec(raw: string): RoomParticipant | null {
+  private resolveParticipantSpec(
+    raw: string,
+    options?: { allowBrain?: boolean },
+  ): { participant: RoomParticipant | null; error?: string } {
     const trimmed = raw.trim();
-    if (!trimmed) return null;
+    if (!trimmed) return { participant: null };
     if (trimmed === "human") {
-      return { kind: "human", id: "human" };
+      return { participant: { kind: "human", id: "human" } };
     }
     if (trimmed.startsWith("chat:")) {
       const slug = trimmed.slice("chat:".length).trim();
       const ws = this.workspaceManager.getWorkspaceBySlug(slug);
-      if (!ws) return null;
+      if (!ws) return { participant: null, error: `Chat workspace not found: ${slug}` };
       return {
-        kind: "session",
-        id: ws.workdir.chatSessionId,
-        workdirSlug: ws.workdir.slug,
-        role: "chat",
+        participant: {
+          kind: "session",
+          id: ws.workdir.chatSessionId,
+          workdirSlug: ws.workdir.slug,
+          role: "chat",
+        },
       };
     }
     if (trimmed.startsWith("brain:")) {
+      if (options?.allowBrain === false) {
+        return {
+          participant: null,
+          error: `INV-7 violation: chat/human rooms cannot invite brain participant "${trimmed}"`,
+        };
+      }
       const resolved = this.resolveOrCreateBrainTarget(trimmed.slice("brain:".length));
-      if (!resolved) return null;
+      if (!resolved.ok) {
+        return { participant: null, error: resolved.error };
+      }
       return {
-        kind: "session",
-        id: resolved.session.id,
-        workdirSlug: resolved.workspace.workdir.slug,
-        role: resolved.session.role,
+        participant: {
+          kind: "session",
+          id: resolved.session.id,
+          workdirSlug: resolved.workspace.workdir.slug,
+          role: resolved.session.role,
+        },
       };
     }
     const found = this.workspaceManager.findSessionOwner(trimmed);
     if (found) {
+      if (options?.allowBrain === false && found.session.role !== "chat") {
+        return {
+          participant: null,
+          error: `INV-7 violation: chat/human rooms cannot invite non-chat session "${trimmed}" (role="${found.session.role}")`,
+        };
+      }
       return {
-        kind: "session",
-        id: found.session.id,
-        workdirSlug: found.workspace.workdir.slug,
-        role: found.session.role,
+        participant: {
+          kind: "session",
+          id: found.session.id,
+          workdirSlug: found.workspace.workdir.slug,
+          role: found.session.role,
+        },
       };
     }
-    return { kind: "session", id: trimmed };
+    if (options?.allowBrain === false) {
+      return {
+        participant: null,
+        error: `INV-7 violation: chat/human rooms may only invite known chat sessions or "human", got "${trimmed}"`,
+      };
+    }
+    return { participant: { kind: "session", id: trimmed } };
   }
 
   /**
-   * Resolves a typed `brain:<workspaceSlug>.<role>` target to a concrete session.
-   * For `director` / `chat`, resolves the workspace's persistent session;
-   * for specialist roles (e.g. `home.researcher`, `home.media`), finds an existing
-   * active session or materializes a logical workspace-scoped session record.
+   * Resolves a typed `brain:<workspaceSlug>.<role>` target strictly to routable brain/service roles (B1):
+   * - `"director"` on any mounted workspace
+   * - `"researcher"` / `"media"` ONLY on `"home"` (confined to sandbox/artifact dirs, never live repo root)
+   * Explicitly rejects `"coder"`, `"reviewer"`, `"verifier"`, `"planner"`, `"writer"`, and non-Home specialists
+   * to preserve INV-3 (worktree lock), INV-5 (blind fresh sessions), and INV-7 (workspace isolation).
    */
   private resolveOrCreateBrainTarget(
     spec: string,
-  ): { workspace: MountedWorkspace; session: SessionRecord } | null {
+  ):
+    | { ok: true; workspace: MountedWorkspace; session: SessionRecord }
+    | { ok: false; error: string } {
     const dot = spec.indexOf(".");
-    if (dot <= 0 || dot === spec.length - 1) return null;
+    if (dot <= 0 || dot === spec.length - 1) {
+      return {
+        ok: false,
+        error: `Invalid brain target "brain:${spec}": expected "brain:<workspaceSlug>.<role>"`,
+      };
+    }
     const slug = spec.slice(0, dot).trim();
     const role = spec.slice(dot + 1).trim() as AgentRole;
     const ws = this.workspaceManager.getWorkspaceBySlug(slug);
-    if (!ws) return null;
+    if (!ws) {
+      return { ok: false, error: `Brain target workspace not found: ${slug}` };
+    }
 
-    if (role === "director" && ws.workdir.directorSessionId) {
+    if (role === "director") {
+      if (!ws.workdir.directorSessionId) {
+        return { ok: false, error: `Workspace "${slug}" has no director session` };
+      }
       const sess = ws.db.getSession(ws.workdir.directorSessionId);
-      if (sess) return { workspace: ws, session: sess };
-    }
-    if (role === "chat") {
-      const sess = ws.db.getSession(ws.workdir.chatSessionId);
-      if (sess) return { workspace: ws, session: sess };
+      if (!sess) {
+        return { ok: false, error: `Director session missing for workspace "${slug}"` };
+      }
+      return { ok: true, workspace: ws, session: sess };
     }
 
-    const allowedRoles: Partial<Record<AgentRole, true>> = {
-      director: true,
-      planner: true,
-      researcher: true,
-      reviewer: true,
-      verifier: true,
-      coder: true,
-      writer: true,
-      media: true,
-    };
-    if (!allowedRoles[role]) return null;
+    // Only Home-scoped shared service brains (`researcher`, `media`) are addressable via `brain:`.
+    const isHomeSharedService =
+      ws.workdir.slug === "home" && (role === "researcher" || role === "media");
+    if (!isHomeSharedService) {
+      return {
+        ok: false,
+        error: `INV-3/INV-5/INV-7 violation: role "${role}" on "${slug}" is not addressable via brain:; only "<ws>.director", "home.researcher", and "home.media" may be addressed via brain: (use spawn_session for run workers)`,
+      };
+    }
 
     const existing = ws.db
       .listSessions({ workdirId: ws.workdir.id, role })
       .find((s) => s.semanticState !== "archived" && s.semanticState !== "abandoned");
     if (existing) {
-      return { workspace: ws, session: existing };
+      return { ok: true, workspace: ws, session: existing };
     }
 
     const now = Date.now();
     const sessionId = `sess_${role}_${ws.workdir.slug}`;
     const already = ws.db.getSession(sessionId);
     if (already) {
-      return { workspace: ws, session: already };
+      return { ok: true, workspace: ws, session: already };
     }
+
+    const confinedWorkdirPath =
+      role === "researcher"
+        ? path.join(ws.workdir.layout.runsDir, "shared-research-sandbox")
+        : path.join(ws.workdir.layout.runsDir, "shared-media-artifacts");
 
     const created: SessionRecord = {
       id: sessionId,
@@ -1150,10 +1314,7 @@ export class PyramidOrchestrator {
       parentSessionId: ws.workdir.directorSessionId,
       role,
       layer: roleToLayer(role),
-      workdirPath:
-        role === "researcher"
-          ? path.join(ws.workdir.layout.runsDir, "shared-research-sandbox")
-          : ws.workdir.layout.rootPath,
+      workdirPath: confinedWorkdirPath,
       ompSessionPath: path.join(ws.workdir.layout.chatDir, role),
       semanticState: "active",
       physicalState: "cold",
@@ -1167,7 +1328,7 @@ export class PyramidOrchestrator {
       createdAt: now,
     };
     ws.db.upsertSession(created);
-    return { workspace: ws, session: created };
+    return { ok: true, workspace: ws, session: created };
   }
 
   private assertRoomAccess(
@@ -1264,6 +1425,19 @@ export class PyramidOrchestrator {
         };
       }
       const roomKind: RoomKind = rawKind === "multi_workspace" ? "human" : rawKind;
+
+      // B2: Validate and clamp maxHops to finite integer in [1, 20].
+      let clampedMaxHops: number | undefined;
+      if (args.maxHops !== undefined) {
+        if (typeof args.maxHops !== "number" || !Number.isFinite(args.maxHops)) {
+          return {
+            text: `Invalid maxHops: expected finite number in [1, 20]`,
+            isError: true,
+          };
+        }
+        clampedMaxHops = Math.max(1, Math.min(20, Math.floor(args.maxHops)));
+      }
+
       const rawParticipants = Array.isArray(args.participants)
         ? args.participants.filter((p): p is string => typeof p === "string")
         : [];
@@ -1277,10 +1451,18 @@ export class PyramidOrchestrator {
       if (roomKind === "human") {
         participantsMap.set("human", { kind: "human", id: "human" });
       }
+
+      // B2: chat sessions and human/multi_workspace rooms cannot invite brain:* or non-chat sessions.
+      const allowBrainParticipants = session.role !== "chat" && roomKind !== "human";
       for (const spec of rawParticipants) {
-        const resolved = this.resolveParticipantSpec(spec);
-        if (resolved) {
-          participantsMap.set(resolved.id, resolved);
+        const resolved = this.resolveParticipantSpec(spec, {
+          allowBrain: allowBrainParticipants,
+        });
+        if (resolved.error) {
+          return { text: resolved.error, isError: true };
+        }
+        if (resolved.participant) {
+          participantsMap.set(resolved.participant.id, resolved.participant);
         }
       }
       const ownerSlug =
@@ -1292,7 +1474,7 @@ export class PyramidOrchestrator {
         kind: roomKind,
         ownerWorkspaceSlug: ownerSlug,
         participants: Array.from(participantsMap.values()),
-        maxHops: typeof args.maxHops === "number" ? args.maxHops : undefined,
+        maxHops: clampedMaxHops,
       });
       return {
         text: JSON.stringify({
@@ -1363,8 +1545,8 @@ export class PyramidOrchestrator {
         }
         const spec = to.slice("brain:".length).trim();
         const target = this.resolveOrCreateBrainTarget(spec);
-        if (!target) {
-          return { text: `Brain target not found: ${to}`, isError: true };
+        if (!target.ok) {
+          return { text: target.error, isError: true };
         }
         const runId = typeof args.runId === "string" && args.runId.trim() ? args.runId.trim() : undefined;
         const { room, reused } = this.roomBus.findOrCreateBrainRoom({
@@ -1604,10 +1786,64 @@ export class PyramidOrchestrator {
     }
 
     // --- Group 4: Lifecycle & Human Decisions (director) ---
+    if (toolName === "start_run") {
+      const title = String(args.title ?? "").trim();
+      const intent = String(args.intent ?? "").trim();
+      if (!title || !intent) {
+        return { text: "start_run requires non-empty title and intent", isError: true };
+      }
+      let roomId: string | undefined;
+      if (typeof args.roomId === "string" && args.roomId.trim()) {
+        const candidateRoomId = args.roomId.trim();
+        const foundRoom = this.roomBus.getRoom(candidateRoomId);
+        if (!foundRoom) {
+          return { text: `Room not found: ${candidateRoomId}`, isError: true };
+        }
+        const aclErr = this.assertRoomAccess(session, workspace, foundRoom, "message");
+        if (aclErr) {
+          return { text: aclErr, isError: true };
+        }
+        roomId = candidateRoomId;
+      }
+      const playbookId =
+        typeof args.playbookId === "string" && args.playbookId.trim()
+          ? args.playbookId.trim()
+          : undefined;
+      const { run, effectiveAutonomyPolicy } = await this.createDirectorRun({
+        workspaceSlug: workspace.workdir.slug,
+        title,
+        intent,
+        roomId,
+        playbookId,
+        creatorSessionId: session.id,
+      });
+      return {
+        text: JSON.stringify({
+          runId: run.id,
+          workspaceSlug: workspace.workdir.slug,
+          playbookId: run.playbookId ?? null,
+          effectiveAutonomyPolicy,
+          manifestUri: `tailagent://run/${run.id}/manifest`,
+        }),
+      };
+    }
+
     if (toolName === "spawn_session") {
       const runId = String(args.runId ?? "");
       const role = args.role as SpawnSessionInput["role"];
       const prompt = String(args.prompt ?? "");
+      if (typeof args.playbookId === "string" && args.playbookId.trim()) {
+        const existingRun = workspace.db.getRun(runId);
+        if (!existingRun) {
+          return {
+            text: `INV-7 violation: run "${runId}" not found in workspace "${workspace.workdir.slug}"`,
+            isError: true,
+          };
+        }
+        if (!existingRun.playbookId) {
+          await this.attachPlaybookToRun(runId, args.playbookId.trim());
+        }
+      }
       const res = await this.spawnRoleSession({
         workspaceSlug: workspace.workdir.slug,
         runId,
@@ -1652,7 +1888,13 @@ export class PyramidOrchestrator {
     }
 
     if (toolName === "request_decision") {
-      const kind = String(args.kind ?? "product_choice") as DecisionKind;
+      const rawKind = String(args.kind ?? "product_choice").trim() as DecisionKind;
+      if (!VALID_DECISION_KINDS[rawKind]) {
+        return {
+          text: `Invalid decision kind "${rawKind}": expected one of ${Object.keys(VALID_DECISION_KINDS).join(", ")}`,
+          isError: true,
+        };
+      }
       const title = String(args.title ?? "").trim();
       const summary = String(args.summary ?? "").trim();
       const options = Array.isArray(args.options)
@@ -1661,12 +1903,42 @@ export class PyramidOrchestrator {
       if (!title || !summary) {
         return { text: "request_decision requires non-empty title and summary", isError: true };
       }
+
+      // B9: Enforce room access ACL when roomId is provided.
+      let validatedRoomId: string | null = null;
+      if (typeof args.roomId === "string" && args.roomId.trim()) {
+        const candidateRoomId = args.roomId.trim();
+        const foundRoom = this.roomBus.getRoom(candidateRoomId);
+        if (!foundRoom) {
+          return { text: `Room not found: ${candidateRoomId}`, isError: true };
+        }
+        const aclErr = this.assertRoomAccess(session, workspace, foundRoom, "message");
+        if (aclErr) {
+          return { text: aclErr, isError: true };
+        }
+        validatedRoomId = candidateRoomId;
+      }
+
+      // B9: Verify runId belongs to the caller's workspace when supplied.
+      let validatedRunId: string | null = null;
+      if (typeof args.runId === "string" && args.runId.trim()) {
+        const candidateRunId = args.runId.trim();
+        const existingRun = workspace.db.getRun(candidateRunId);
+        if (!existingRun) {
+          return {
+            text: `INV-7 violation: run "${candidateRunId}" not found in workspace "${workspace.workdir.slug}"`,
+            isError: true,
+          };
+        }
+        validatedRunId = candidateRunId;
+      }
+
       const parked = await this.autonomyGate.parkDecision({
         workspace,
-        runId: typeof args.runId === "string" ? args.runId : null,
-        roomId: typeof args.roomId === "string" ? args.roomId : null,
+        runId: validatedRunId,
+        roomId: validatedRoomId,
         playbookId: typeof args.playbookId === "string" ? args.playbookId : null,
-        kind,
+        kind: rawKind,
         title,
         summary,
         pick: typeof args.pick === "string" ? args.pick : null,

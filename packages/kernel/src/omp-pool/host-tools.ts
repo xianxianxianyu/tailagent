@@ -439,6 +439,23 @@ export function getHostToolsForRole(role: AgentRole): RpcHostToolDefinition[] {
         },
         // --- Group 4: Lifecycle & Human Decisions ---
         {
+          name: "start_run",
+          label: "Start Run",
+          description:
+            "Create a new Run in this workspace and optionally attach a Playbook (persisting its merged effective autonomy_policy onto the Run).",
+          loadMode: "essential",
+          parameters: {
+            type: "object",
+            properties: {
+              title: { type: "string" },
+              intent: { type: "string" },
+              playbookId: { type: "string", description: "Optional Playbook ID to load and bind autonomy_policy" },
+              roomId: { type: "string", description: "Optional originating Room ID" },
+            },
+            required: ["title", "intent"],
+          },
+        },
+        {
           name: "spawn_session",
           label: "Spawn Session",
           description:
@@ -456,6 +473,7 @@ export function getHostToolsForRole(role: AgentRole): RpcHostToolDefinition[] {
               prompt: { type: "string", description: "Scoped instructions and acceptance criteria" },
               planId: { type: "string", description: "Required for coder/reviewer/verifier" },
               planHash: { type: "string", description: "Required approved plan_hash for coder" },
+              playbookId: { type: "string", description: "Optional Playbook ID to attach if run has none yet" },
             },
             required: ["runId", "role", "prompt"],
           },

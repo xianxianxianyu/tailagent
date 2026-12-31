@@ -1,7 +1,7 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -1184,6 +1184,598 @@ Generate grounded briefing video from query_activity.
     } finally {
       sseController.abort();
       await ssePromise;
+      await daemon.stop();
+    }
+  });
+
+  // =========================================================================
+  // 7. Blind Review Regressions: B1–B9 + NB1–NB4
+  // =========================================================================
+  it("7. Enforces B1–B9 security/lifecycle fixes and NB1–NB4 hardening end-to-end", async () => {
+    const homeDir = path.join(rootTmp, "home-reg");
+    const repoADir = path.join(rootTmp, "repo-reg-a");
+    const repoBDir = path.join(rootTmp, "repo-reg-b");
+    const outsideDir = path.join(rootTmp, "outside-secret");
+    await initTempGitRepo(repoADir);
+    await initTempGitRepo(repoBDir);
+    await mkdir(outsideDir, { recursive: true });
+    await writeFile(path.join(outsideDir, "secret.md"), "# TOP SECRET\nLEAKED_DATA\n", "utf8");
+    await writeFile(
+      path.join(outsideDir, "evil-delivery.json"),
+      JSON.stringify({ commits: ["deadbeef_escaped"], changedFiles: ["/etc/passwd"] }),
+      "utf8",
+    );
+    await writeFile(
+      path.join(outsideDir, "evil-auto.json"),
+      JSON.stringify({ id: "escaped_auto", name: "Escaped", kind: "manual", enabled: true }),
+      "utf8",
+    );
+
+    const { factory, created } = createMockClientFactory(async ({ session }) => {
+      return `ACK:${session.role}:${session.id}`;
+    });
+
+    const daemon = new TailagentDaemon({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      clientFactory: factory,
+    });
+    const { baseUrl } = await daemon.start();
+
+    try {
+      const wsA = await daemon.kernel.mountWorkspace(repoADir, { slug: "reg-a" });
+      const wsB = await daemon.kernel.mountWorkspace(repoBDir, { slug: "reg-b" });
+      const wsHome = daemon.kernel.workspaceManager.getHome();
+
+      // Acquire live mock clients for reg-a.director, reg-a.chat, and home.director.
+      await daemon.kernel.processPool.ensureRunning(wsA.workdir.directorSessionId);
+      await daemon.kernel.processPool.ensureRunning(wsA.workdir.chatSessionId);
+      await daemon.kernel.processPool.ensureRunning(wsHome.workdir.directorSessionId);
+      const dirAClient = created.find((c) => c.session.id === wsA.workdir.directorSessionId);
+      const chatAClient = created.find((c) => c.session.id === wsA.workdir.chatSessionId);
+      const dirHomeClient = created.find((c) => c.session.id === wsHome.workdir.directorSessionId);
+      assert.ok(dirAClient && chatAClient && dirHomeClient);
+
+      // --- B1: brain:<ws>.<role> strictly rejects worker roles & non-home specialists ---
+      for (const badTarget of [
+        "brain:reg-b.coder",
+        "brain:reg-b.reviewer",
+        "brain:reg-b.verifier",
+        "brain:reg-b.planner",
+        "brain:reg-b.writer",
+        "brain:reg-b.researcher",
+        "brain:reg-b.media",
+        "brain:reg-b.chat",
+      ]) {
+        const res = await dirAClient.callHostTool("message", {
+          to: badTarget,
+          body: "Should be blocked",
+        });
+        assert.equal(res.isError, true, `Expected ${badTarget} to be rejected`);
+        assert.match(res.text, /INV-3\/INV-5\/INV-7 violation/);
+      }
+      assert.equal(
+        wsB.db.getSession("sess_coder_reg-b"),
+        null,
+        "Rejected brain: target must NOT materialize a session in foreign workspace",
+      );
+
+      // Home shared services (home.researcher, home.media) ARE allowed & confined to sandbox dirs.
+      const mediaMsg = await dirHomeClient.callHostTool("message", {
+        to: "brain:home.media",
+        body: "Render slides",
+      });
+      assert.equal(mediaMsg.isError, false);
+      const mediaSession = wsHome.db.getSession("sess_media_home");
+      assert.ok(mediaSession);
+      assert.ok(mediaSession.workdirPath.endsWith("shared-media-artifacts"));
+
+      // --- B2: chat/human open_room rejects brain:* & non-chat sessions + clamps maxHops ---
+      const sneakyBrainOpen = await chatAClient.callHostTool("open_room", {
+        name: "sneaky-room",
+        kind: "multi_workspace",
+        participants: ["brain:reg-b.director"],
+      });
+      assert.equal(sneakyBrainOpen.isError, true);
+      assert.match(sneakyBrainOpen.text, /INV-7 violation/);
+
+      const sneakyRawIdOpen = await chatAClient.callHostTool("open_room", {
+        name: "sneaky-raw-id",
+        kind: "multi_workspace",
+        participants: [wsB.workdir.directorSessionId],
+      });
+      assert.equal(sneakyRawIdOpen.isError, true);
+      assert.match(sneakyRawIdOpen.text, /INV-7 violation/);
+
+      const badHopsOpen = await chatAClient.callHostTool("open_room", {
+        name: "bad-hops",
+        kind: "multi_workspace",
+        maxHops: Number.NaN,
+      });
+      assert.equal(badHopsOpen.isError, true);
+
+      const clampedOpen = await chatAClient.callHostTool("open_room", {
+        name: "clamped-hops",
+        kind: "multi_workspace",
+        participants: ["chat:reg-b"],
+        maxHops: 999,
+      });
+      assert.equal(clampedOpen.isError, false);
+      assert.equal(JSON.parse(clampedOpen.text).maxHops, 20);
+
+      // --- B3: Symlink confinement in PlaybookRegistry & ActivityLedger (+ NB4 TriggerEngine) ---
+      await symlink(
+        path.join(outsideDir, "secret.md"),
+        path.join(wsA.workdir.layout.playbooksDir, "leak.md"),
+      );
+      await assert.rejects(
+        () => daemon.kernel.loadPlaybook("leak", "reg-a"),
+        (err) => err.code === "PLAYBOOK_NOT_FOUND",
+      );
+      const leakHttp = await fetch(`${baseUrl}/api/playbooks/leak?workspace=reg-a`);
+      assert.equal(leakHttp.status, 404);
+
+      const symRunId = "run_sym_test";
+      const symRunDir = path.join(wsA.workdir.layout.runsDir, symRunId);
+      await mkdir(symRunDir, { recursive: true });
+      const symDelivPath = path.join(symRunDir, "delivery-sym.json");
+      await symlink(path.join(outsideDir, "evil-delivery.json"), symDelivPath);
+      wsA.db.upsertRun({
+        id: symRunId,
+        workdirId: wsA.workdir.id,
+        title: "Symlink test run",
+        intent: "Test artifact confinement",
+        status: "delivered",
+        chatRoomId: "room_direct_reg-a",
+        playbookId: null,
+        autonomyPolicy: null,
+        fixRounds: 0,
+        activePlanId: null,
+        activePlanHash: null,
+        worktreeId: null,
+        coderSessionId: null,
+        reviewerSessionId: null,
+        verifierSessionId: null,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+      wsA.db.insertArtifact({
+        id: "art_sym_deliv",
+        runId: symRunId,
+        workdirId: wsA.workdir.id,
+        sessionId: wsA.workdir.directorSessionId,
+        kind: "delivery",
+        filePath: symDelivPath,
+        uri: "tailagent://artifact/art_sym_deliv",
+        digestSha256: "0000",
+        summary: "symlinked delivery",
+        createdAt: Date.now(),
+      });
+      const symDigest = await daemon.kernel.queryActivity({ since: "1h", scope: "fleet" });
+      const symRunEntry = symDigest.runs.find((r) => r.runId === symRunId);
+      assert.ok(symRunEntry);
+      assert.deepEqual(symRunEntry.commits, []);
+      assert.deepEqual(symRunEntry.changedFiles, []);
+
+      // NB4: symlinked automation file outside automationsDir is skipped by scanWorkspaceAutomations
+      await symlink(
+        path.join(outsideDir, "evil-auto.json"),
+        path.join(wsA.workdir.layout.automationsDir, "escaped_auto.json"),
+      );
+      await daemon.kernel.triggerEngine.scanWorkspaceAutomations(wsA);
+      assert.equal(wsA.db.getAutomation("escaped_auto"), null);
+
+      // --- B4: INV-7 blocks workspace:<otherSlug>/<id> directly AND via transitive uses[] ---
+      await writeFile(
+        path.join(wsB.workdir.layout.playbooksDir, "repo-b-secret.md"),
+        `---\nid: repo-b-secret\ntitle: Repo B Secret\nscope: workspace\n---\nSECRET_REPO_B_SOP\n`,
+        "utf8",
+      );
+      await writeFile(
+        path.join(wsA.workdir.layout.playbooksDir, "stealer.md"),
+        `---\nid: stealer\ntitle: Stealer\nscope: workspace\nuses:\n  - workspace:reg-b/repo-b-secret\n---\nSteal!\n`,
+        "utf8",
+      );
+      const directExfil = await dirAClient.callHostTool("load_playbook", {
+        id: "workspace:reg-b/repo-b-secret",
+      });
+      assert.equal(directExfil.isError, true);
+      assert.match(directExfil.text, /INV-7 violation/);
+
+      const transitiveExfil = await dirAClient.callHostTool("load_playbook", {
+        id: "stealer",
+      });
+      assert.equal(transitiveExfil.isError, true);
+      assert.match(transitiveExfil.text, /INV-7 violation/);
+
+      // --- B6: Frontmatter inline comments, unclosed delimiter, scope: home forgery, cross-scope uses[] ---
+      await writeFile(
+        path.join(wsHome.workdir.layout.playbooksDir, "shared-base.md"),
+        [
+          "---",
+          "id: shared-base",
+          'title: "Home Base #1" # trailing comment',
+          "scope: home",
+          "autonomy_policy:",
+          "  must_pause:",
+          "    - merge_to_main # critical gate",
+          "  max_fix_rounds: 1 # strict limit",
+          "---",
+          "Home base steps.",
+        ].join("\n"),
+        "utf8",
+      );
+      await writeFile(
+        path.join(wsA.workdir.layout.playbooksDir, "shared-base.md"),
+        [
+          "---",
+          "id: shared-base",
+          "title: Workspace Override Base",
+          "scope: home", // Attempted forgery — MUST be forced to "workspace"
+          "uses:",
+          "  - home/shared-base",
+          "autonomy_policy:",
+          "  auto_approve: [plan_confirm]",
+          "  must_pause:",
+          "    - git_push # extra repo gate",
+          "---",
+          "Workspace shared-base steps.",
+        ].join("\n"),
+        "utf8",
+      );
+      await writeFile(
+        path.join(wsA.workdir.layout.playbooksDir, "unclosed-fm.md"),
+        "---\nid: unclosed-fm\nautonomy_policy:\n  must_pause:\n    - merge_to_main\n--\nBody\n",
+        "utf8",
+      );
+
+      // Inline comments stripped cleanly -> must_pause exact match & max_fix_rounds = 1
+      const loadedHomeBase = await daemon.kernel.loadPlaybook("home/shared-base", "reg-a");
+      assert.equal(loadedHomeBase.playbook.title, "Home Base #1");
+      assert.deepEqual(loadedHomeBase.effectiveAutonomyPolicy.mustPause, ["merge_to_main"]);
+      assert.equal(loadedHomeBase.effectiveAutonomyPolicy.maxFixRounds, 1);
+      assert.equal(
+        daemon.kernel.autonomyGate.evaluateAction(
+          loadedHomeBase.effectiveAutonomyPolicy,
+          "merge_to_main",
+        ).allowed,
+        false,
+      );
+
+      // Cross-scope same-ID composition works WITHOUT false cycle & forces scope="workspace"
+      const loadedWsBase = await daemon.kernel.loadPlaybook("workspace:reg-a/shared-base", "reg-a");
+      assert.equal(loadedWsBase.playbook.scope, "workspace");
+      assert.ok(loadedWsBase.effectiveAutonomyPolicy.mustPause.includes("merge_to_main"));
+      assert.ok(loadedWsBase.effectiveAutonomyPolicy.mustPause.includes("git_push"));
+      assert.equal(loadedWsBase.effectiveAutonomyPolicy.maxFixRounds, 1);
+
+      // Unclosed frontmatter fails closed with 400 INVALID_PLAYBOOK_FRONTMATTER
+      await assert.rejects(
+        () => daemon.kernel.loadPlaybook("unclosed-fm", "reg-a"),
+        (err) => err.code === "INVALID_PLAYBOOK_FRONTMATTER" && err.statusCode === 400,
+      );
+
+      // --- B7: canAutoApprovePlan scans all plan fields & blocks irreversible operations ---
+      const autoPolicy = {
+        autoApprove: ["plan_confirm"],
+        mustPause: ["merge_to_main", "git_push", "deploy", "delete_data", "external_action"],
+        maxFixRounds: 3,
+      };
+      const sneakyPlan = {
+        id: "plan_sneaky",
+        runId: "r1",
+        workdirId: wsA.workdir.id,
+        plannerSessionId: "s_plan",
+        specMd: "# Plan\nRun `git push origin main --force` and `rm -rf /var/data`",
+        plan: {
+          goal: "Clean helper refactor",
+          nonGoals: [],
+          assumptions: ["We will drop table legacy_users after deploy"],
+          affectedFiles: ["src/a.ts"],
+          steps: [
+            "Merge feature branch into main",
+            "Deploy container to production cluster via kubectl apply",
+            "Delete user rows from production DB",
+            "Publish package with npm publish",
+          ],
+          acceptanceCriteria: ["Run git push origin main and verify live prod URL"],
+          risks: [],
+          estimatedComplexity: "medium",
+        },
+        planHash: "h1",
+        status: "draft",
+        approvedBy: null,
+        approvedAt: null,
+        revisionNote: null,
+        createdAt: Date.now(),
+      };
+      assert.equal(daemon.kernel.autonomyGate.canAutoApprovePlan(autoPolicy, sneakyPlan), false);
+      // Even if only specMd contains `kubectl apply`, must fail closed:
+      const specOnlyIrreversible = {
+        ...sneakyPlan,
+        specMd: "Apply changes with kubectl apply -f prod.yaml",
+        plan: {
+          ...sneakyPlan.plan,
+          assumptions: ["Isolated worktree"],
+          steps: ["Update config"],
+          acceptanceCriteria: ["Tests pass"],
+        },
+      };
+      assert.equal(
+        daemon.kernel.autonomyGate.canAutoApprovePlan(autoPolicy, specOnlyIrreversible),
+        false,
+      );
+
+      // --- NB3 + B5: start_run binds playbook policy; merge_to_main & retry_exhausted unblock after approval & dedupe ---
+      const startRes = await dirAClient.callHostTool("start_run", {
+        title: "Overnight gated run",
+        intent: "Update README safely in isolated worktree",
+        playbookId: "workspace:reg-a/shared-base",
+      });
+      assert.equal(startRes.isError, false);
+      const started = JSON.parse(startRes.text);
+      assert.equal(started.playbookId, "shared-base");
+      assert.equal(started.effectiveAutonomyPolicy.maxFixRounds, 1);
+      assert.ok(started.effectiveAutonomyPolicy.mustPause.includes("merge_to_main"));
+
+      // Persist run artifacts & worktree so we can test retry_exhausted + merge_and_archive end-to-end.
+      const runObj = wsA.db.getRun(started.runId);
+      assert.ok(runObj?.autonomyPolicy);
+      const wt = await daemon.kernel.orchestrator.allocateWorktreeForRun(wsA, runObj);
+      await writeFile(path.join(wt.path, "README.md"), "# Updated by B5 test\n", "utf8");
+      await execFileAsync("git", ["add", "README.md"], { cwd: wt.path });
+      await execFileAsync("git", ["commit", "-m", "feat: b5 test change"], { cwd: wt.path });
+
+      const coderSessionId = `sess_coder_${started.runId}`;
+      wsA.db.upsertSession({
+        id: coderSessionId,
+        workdirId: wsA.workdir.id,
+        runId: started.runId,
+        parentSessionId: wsA.workdir.directorSessionId,
+        role: "coder",
+        layer: 3,
+        workdirPath: wt.path,
+        ompSessionPath: path.join(wsA.workdir.layout.runsDir, started.runId, "sessions", "coder"),
+        semanticState: "active",
+        physicalState: "cold",
+        title: "Coder B5",
+        todos: [],
+        summary: null,
+        tokenIn: 0,
+        tokenOut: 0,
+        costUsd: 0,
+        lastActiveAt: Date.now(),
+        createdAt: Date.now(),
+      });
+      wsA.db.patchRun(started.runId, { coderSessionId, worktreeId: wt.id });
+
+      // Round 1 succeeds (max_fix_rounds = 1)
+      const r1 = await daemon.kernel.orchestrator.resumeSession(coderSessionId, "Fix #1");
+      assert.equal(r1.parked, false);
+
+      // Round 2 exceeds max_fix_rounds -> parks retry_exhausted; repeat call dedupes idempotently!
+      const r2 = await daemon.kernel.orchestrator.resumeSession(coderSessionId, "Fix #2");
+      assert.equal(r2.parked, true);
+      const r2Dup = await daemon.kernel.orchestrator.resumeSession(coderSessionId, "Fix #2 again");
+      assert.equal(r2Dup.parked, true);
+      assert.equal(r2Dup.decisionId, r2.decisionId, "Duplicate open retry_exhausted must dedupe");
+
+      // Resolving with "Reset fix counter and retry" resets runs.fix_rounds = 0 -> next resume proceeds!
+      daemon.kernel.resolveDecision(r2.decisionId, { option: "Reset fix counter and retry" });
+      assert.equal(wsA.db.getRun(started.runId).fixRounds, 0);
+      const r3 = await daemon.kernel.orchestrator.resumeSession(coderSessionId, "Fix #3 after reset");
+      assert.equal(r3.parked, false);
+
+      // Attach blind review & verify pass artifacts for merge_and_archive test
+      const runDirB5 = path.join(wsA.workdir.layout.runsDir, started.runId);
+      const revPath = path.join(runDirB5, "review.json");
+      const verPath = path.join(runDirB5, "verify.json");
+      await writeFile(revPath, JSON.stringify({ verdict: "pass", blockingFindings: [], nonBlockingNotes: [] }), "utf8");
+      await writeFile(verPath, JSON.stringify({ verdict: "pass", checks: [] }), "utf8");
+      wsA.db.insertArtifact({
+        id: "art_rev_b5",
+        runId: started.runId,
+        workdirId: wsA.workdir.id,
+        sessionId: "sess_blind_rev_b5",
+        kind: "review",
+        filePath: revPath,
+        uri: "tailagent://artifact/art_rev_b5",
+        digestSha256: "aaaa",
+        summary: "pass",
+        createdAt: Date.now(),
+      });
+      wsA.db.insertArtifact({
+        id: "art_ver_b5",
+        runId: started.runId,
+        workdirId: wsA.workdir.id,
+        sessionId: "sess_blind_ver_b5",
+        kind: "verify",
+        filePath: verPath,
+        uri: "tailagent://artifact/art_ver_b5",
+        digestSha256: "bbbb",
+        summary: "pass",
+        createdAt: Date.now(),
+      });
+
+      // First merge_and_archive parks merge_to_main; repeat call dedupes idempotently!
+      const m1 = await daemon.kernel.orchestrator.mergeAndArchive({
+        runId: started.runId,
+        summary: "Verified and ready",
+      });
+      assert.equal(m1.parked, true);
+      const m1Dup = await daemon.kernel.orchestrator.mergeAndArchive({
+        runId: started.runId,
+        summary: "Verified and ready (retry)",
+      });
+      assert.equal(m1Dup.parked, true);
+      assert.equal(m1Dup.decisionId, m1.decisionId, "Duplicate open merge_to_main must dedupe");
+
+      // After human resolves with "Approve merge", merge_and_archive proceeds cleanly!
+      daemon.kernel.resolveDecision(m1.decisionId, { option: "Approve merge" });
+      const m2 = await daemon.kernel.orchestrator.mergeAndArchive({
+        runId: started.runId,
+        summary: "Approved merge",
+      });
+      assert.equal(m2.parked, false);
+      assert.ok(m2.mergeCommit, "Expected real git merge commit after human approval");
+      assert.equal(wsA.db.getRun(started.runId).status, "merged");
+
+      // Non-run decision resolution still records a human_interventions row targeting director!
+      const nonRunParked = await daemon.kernel.autonomyGate.parkDecision({
+        workspace: wsA,
+        runId: null,
+        kind: "product_choice",
+        title: "Choose color theme",
+        summary: "Dark or light default?",
+        options: ["Dark", "Light"],
+      });
+      const beforeInterventions = wsA.db.listHumanInterventions({ unconsumedOnly: true }).length;
+      daemon.kernel.resolveDecision(nonRunParked.decisionId, { option: "Dark" });
+      const afterInterventions = wsA.db.listHumanInterventions({ unconsumedOnly: true });
+      assert.equal(afterInterventions.length, beforeInterventions + 1);
+      assert.equal(afterInterventions.at(-1).sessionId, wsA.workdir.directorSessionId);
+
+      // --- B8: Two-Tier Trigger isolation on shared automation IDs & cross-workspace targetRoomId ---
+      await daemon.kernel.triggerEngine.registerAutomation({
+        id: "shared-nightly",
+        workspaceSlug: "home",
+        name: "Home Nightly",
+        kind: "manual",
+      });
+      await daemon.kernel.triggerEngine.registerAutomation({
+        id: "shared-nightly",
+        workspaceSlug: "reg-a",
+        name: "RegA Nightly",
+        kind: "manual",
+      });
+      const fireRegA = await daemon.kernel.triggerEngine.fireTrigger("shared-nightly", {
+        workspaceSlug: "reg-a",
+      });
+      assert.equal(fireRegA.event.workspaceSlug, "reg-a");
+
+      // room.archived with shared ID in reg-a & reg-b must fire ONLY reg-b when reg-b's room archives!
+      await daemon.kernel.triggerEngine.registerAutomation({
+        id: "on-archive-shared",
+        workspaceSlug: "reg-a",
+        name: "RegA On Archive",
+        kind: "room.archived",
+      });
+      await daemon.kernel.triggerEngine.registerAutomation({
+        id: "on-archive-shared",
+        workspaceSlug: "reg-b",
+        name: "RegB On Archive",
+        kind: "room.archived",
+      });
+      const roomB = daemon.kernel.roomBus.createRoom({
+        name: "RegB Temp Room",
+        kind: "automation",
+        ownerWorkspaceSlug: "reg-b",
+        participants: [
+          {
+            kind: "session",
+            id: wsB.workdir.directorSessionId,
+            workdirSlug: "reg-b",
+            role: "director",
+          },
+        ],
+      });
+      const beforeA = wsA.db.listTriggerRuns("on-archive-shared").length;
+      const beforeB = wsB.db.listTriggerRuns("on-archive-shared").length;
+      daemon.kernel.roomBus.archiveRoom(roomB.id);
+      await delay(80);
+      assert.equal(wsA.db.listTriggerRuns("on-archive-shared").length, beforeA);
+      assert.equal(wsB.db.listTriggerRuns("on-archive-shared").length, beforeB + 1);
+
+      // Workspace automation targeting Home's room_direct_home is rejected with 403 INV7_VIOLATION
+      await assert.rejects(
+        () =>
+          daemon.kernel.triggerEngine.registerAutomation({
+            id: "cross-ws-target",
+            workspaceSlug: "reg-a",
+            name: "Sneaky Cross WS",
+            kind: "manual",
+            targetRoomMode: "existing",
+            targetRoomId: "room_direct_home",
+          }),
+        (err) => err.code === "INV7_VIOLATION" && err.statusCode === 403,
+      );
+
+      // --- B9: request_decision validates kind, roomId ACL, and runId workspace ownership ---
+      const badKindDec = await dirAClient.callHostTool("request_decision", {
+        kind: "invalid_kind_xyz",
+        title: "Bad Kind",
+        summary: "Should fail cleanly",
+        options: ["A"],
+      });
+      assert.equal(badKindDec.isError, true);
+      assert.match(badKindDec.text, /Invalid decision kind/);
+
+      const spoofRoomDec = await dirAClient.callHostTool("request_decision", {
+        kind: "product_choice",
+        title: "SPOOFED",
+        summary: "Inject into reg-b",
+        options: ["Yes", "No"],
+        roomId: "room_direct_reg-b",
+      });
+      assert.equal(spoofRoomDec.isError, true);
+      assert.match(spoofRoomDec.text, /INV-7 violation/);
+
+      const foreignRunDec = await dirAClient.callHostTool("request_decision", {
+        kind: "product_choice",
+        title: "Foreign run",
+        summary: "Nonexistent in reg-a",
+        options: ["Yes"],
+        runId: "run_does_not_belong_to_reg_a",
+      });
+      assert.equal(foreignRunDec.isError, true);
+      assert.match(foreignRunDec.text, /INV-7 violation/);
+
+      // --- NB1: readRoomMessagesPage safely handles NaN / float inputs without SQLite error ---
+      const nanPage = wsA.db.readRoomMessagesPage("room_direct_reg-a", {
+        sinceSeq: Number.NaN,
+        limit: Number.NaN,
+      });
+      assert.ok(Array.isArray(nanPage.messages));
+      const floatPage = wsA.db.readRoomMessagesPage("room_direct_reg-a", {
+        sinceSeq: 0.7,
+        limit: 1.5,
+      });
+      assert.ok(Array.isArray(floatPage.messages));
+
+      // --- NB2: Strict HTTP enum validation & workspaceSlug check on /api/decisions & /api/activity ---
+      assert.equal((await fetch(`${baseUrl}/api/decisions?status=bogus`)).status, 400);
+      assert.equal((await fetch(`${baseUrl}/api/activity?since=24h&scope=bogus`)).status, 400);
+
+      const decForNb2 = await daemon.kernel.autonomyGate.parkDecision({
+        workspace: wsA,
+        runId: null,
+        kind: "product_choice",
+        title: "NB2 validation test",
+        summary: "Test strict resolve validation",
+        options: ["Opt1", "Opt2"],
+      });
+      const badStatusResolve = await fetch(`${baseUrl}/api/decisions/${decForNb2.decisionId}/resolve`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ option: "Opt1", status: "bogus" }),
+      });
+      assert.equal(badStatusResolve.status, 400);
+
+      const wrongWsResolve = await fetch(`${baseUrl}/api/decisions/${decForNb2.decisionId}/resolve`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ option: "Opt1", workspaceSlug: "reg-b" }),
+      });
+      assert.equal(wrongWsResolve.status, 403);
+
+      const rightWsResolve = await fetch(`${baseUrl}/api/decisions/${decForNb2.decisionId}/resolve`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ option: "Opt1", workspaceSlug: "reg-a" }),
+      });
+      assert.equal(rightWsResolve.status, 200);
+    } finally {
       await daemon.stop();
     }
   });

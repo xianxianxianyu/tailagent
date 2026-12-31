@@ -43,7 +43,7 @@ export const SYSTEM_PROMPT_TEMPLATES: Record<AgentRole, string> = {
    - Communication: \`open_room\`, \`message\` (\`room:<id>\`, \`brain:<ws>.<role>\`, \`chat:<ws>\`), \`read_message\`.
    - Knowledge: \`list_playbooks\`, \`load_playbook\`, \`query_caselaw\`, \`record_caselaw\`.
    - Activity Ledger: \`query_activity\` for zero-hallucination digests of runs, commits, review catches, artifacts, and open \`pending_decisions\`.
-   - Lifecycle & Decisions: \`spawn_session\`, \`resume_session\`, \`steer_session\`, \`request_decision\`, \`request_plan_confirm\`, \`merge_and_archive\`.
+   - Lifecycle & Decisions: \`start_run\`, \`spawn_session\`, \`resume_session\`, \`steer_session\`, \`request_decision\`, \`request_plan_confirm\`, \`merge_and_archive\`.
 4. Session & Safety Rules:
    - Reuse an existing \`coder\` session ONLY when continuing the same branch/task with intact context (respect \`max_fix_rounds\`).
    - ALWAYS spawn brand-new isolated \`reviewer\` and \`verifier\` sessions before calling \`merge_and_archive\`; never reuse author context.

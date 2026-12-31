@@ -742,14 +742,22 @@ export class TailagentDaemon {
 
     // --- Pending Decisions (Non-Stalling Autonomy Policy Gate) ---
     if (method === "GET" && pathname === "/api/decisions") {
-      const rawStatus = params.get("status") ?? "open";
-      const status =
-        rawStatus === "all" ||
-        rawStatus === "open" ||
-        rawStatus === "resolved" ||
-        rawStatus === "dismissed"
-          ? (rawStatus as DecisionStatus | "all")
-          : "open";
+      const rawStatus = params.get("status");
+      let status: DecisionStatus | "all" = "open";
+      if (rawStatus !== null) {
+        if (
+          rawStatus !== "all" &&
+          rawStatus !== "open" &&
+          rawStatus !== "resolved" &&
+          rawStatus !== "dismissed"
+        ) {
+          this.sendJson(req, res, 400, {
+            error: `Invalid status "${rawStatus}": expected "open", "resolved", "dismissed", or "all"`,
+          });
+          return;
+        }
+        status = rawStatus;
+      }
       const workspaceSlug = params.get("workspace") ?? undefined;
       const runId = params.get("runId") ?? undefined;
       const decisions = this.kernel.listDecisions({
@@ -770,11 +778,28 @@ export class TailagentDaemon {
         this.sendJson(req, res, 400, { error: "option is required" });
         return;
       }
+      let resolveStatus: "resolved" | "dismissed" = "resolved";
+      if (body.status !== undefined) {
+        if (body.status !== "resolved" && body.status !== "dismissed") {
+          this.sendJson(req, res, 400, {
+            error: `Invalid resolve status "${String(body.status)}": expected "resolved" or "dismissed"`,
+          });
+          return;
+        }
+        resolveStatus = body.status;
+      }
+      const workspaceSlug =
+        typeof body.workspaceSlug === "string" && body.workspaceSlug.trim()
+          ? body.workspaceSlug.trim()
+          : typeof body.workspace === "string" && body.workspace.trim()
+            ? body.workspace.trim()
+            : undefined;
       const decision = this.kernel.resolveDecision(decisionId, {
         option,
         note: typeof body.note === "string" ? body.note : undefined,
         actor: typeof body.actor === "string" ? body.actor : "human",
-        status: body.status === "dismissed" ? "dismissed" : "resolved",
+        status: resolveStatus,
+        ...(workspaceSlug ? { workspaceSlug } : {}),
       });
       this.sendJson(req, res, 200, { resolved: true, decision });
       return;
@@ -784,8 +809,16 @@ export class TailagentDaemon {
     if (method === "GET" && pathname === "/api/activity") {
       const since = params.get("since") ?? "24h";
       const rawScope = params.get("scope");
-      const scope =
-        rawScope === "fleet" || rawScope === "workspace" ? rawScope : undefined;
+      let scope: "fleet" | "workspace" | undefined;
+      if (rawScope !== null) {
+        if (rawScope !== "fleet" && rawScope !== "workspace") {
+          this.sendJson(req, res, 400, {
+            error: `Invalid scope "${rawScope}": expected "fleet" or "workspace"`,
+          });
+          return;
+        }
+        scope = rawScope;
+      }
       const workspaceParam = params.get("workspace");
       const workspacesCsv = params.get("workspaces");
       const workspaceSlugs = workspacesCsv
@@ -852,7 +885,12 @@ export class TailagentDaemon {
     if (method === "POST" && autoFireMatch?.[1]) {
       const triggerId = safeDecodeParam(autoFireMatch[1]);
       const body = await readJsonBody(req);
+      const workspaceSlug =
+        typeof body.workspaceSlug === "string" && body.workspaceSlug.trim()
+          ? body.workspaceSlug.trim()
+          : params.get("workspace") ?? undefined;
       const result = await this.kernel.triggerEngine.fireTrigger(triggerId, {
+        ...(workspaceSlug ? { workspaceSlug } : {}),
         payload:
           body.payload && typeof body.payload === "object"
             ? (body.payload as Record<string, unknown>)

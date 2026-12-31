@@ -236,7 +236,13 @@ export class TailAgentKernel {
 
   resolveDecision(
     decisionId: string,
-    input: { option: string; note?: string; actor?: string; status?: "resolved" | "dismissed" },
+    input: {
+      option: string;
+      note?: string;
+      actor?: string;
+      status?: "resolved" | "dismissed";
+      workspaceSlug?: string;
+    },
   ): PendingDecisionRecord {
     return this.autonomyGate.resolveDecision(decisionId, input);
   }

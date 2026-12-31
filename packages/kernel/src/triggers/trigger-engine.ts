@@ -13,6 +13,7 @@ import type {
   TriggerSpec,
 } from "../types.ts";
 import {
+  assertPathContainedInDir,
   resolveConfinedTargetPath,
   type MountedWorkspace,
   type WorkspaceManager,
@@ -143,34 +144,56 @@ export class TriggerEngine {
     }
   }
 
+  private listenerKey(workspaceSlug: string, triggerId: string): string {
+    return `${workspaceSlug}:${triggerId}`;
+  }
+
+  private assertTargetRoomAllowed(
+    ws: MountedWorkspace,
+    targetRoomMode: "existing" | "fresh",
+    targetRoomId?: string,
+  ): void {
+    if (targetRoomMode !== "existing" || !targetRoomId) return;
+    if (ws.workdir.kind === "home") return;
+    const found = this.roomBus.getRoom(targetRoomId);
+    if (!found || found.workspace.workdir.slug !== ws.workdir.slug) {
+      const err = new Error(
+        `INV-7 violation: workspace "${ws.workdir.slug}" automation cannot target room "${targetRoomId}" outside its own workspace`,
+      );
+      (err as Error & { statusCode?: number; code?: string }).statusCode = 403;
+      (err as Error & { statusCode?: number; code?: string }).code = "INV7_VIOLATION";
+      throw err;
+    }
+  }
+
   /**
    * Stops and removes all active interval timers, fs watchers, and debounce timers
    * registered by automations belonging to `workspaceSlug` (e.g. on unmountWorkspace).
    */
   cleanupWorkspace(workspaceSlug: string): void {
-    for (const [triggerId, slug] of this.triggerWorkspaceSlugs.entries()) {
+    for (const [key, slug] of this.triggerWorkspaceSlugs.entries()) {
       if (slug !== workspaceSlug) continue;
-      this.clearTriggerListener(triggerId);
+      this.clearTriggerListener(key);
     }
   }
 
-  private clearTriggerListener(triggerId: string): void {
-    const timer = this.intervalTimers.get(triggerId);
+  private clearTriggerListener(key: string): void {
+    const timer = this.intervalTimers.get(key);
     if (timer) {
       clearInterval(timer);
-      this.intervalTimers.delete(triggerId);
+      this.intervalTimers.delete(key);
     }
-    const watcher = this.fsWatchers.get(triggerId);
+    const watcher = this.fsWatchers.get(key);
     if (watcher) {
       watcher.close();
-      this.fsWatchers.delete(triggerId);
+      this.fsWatchers.delete(key);
     }
-    const debounce = this.debounceTimers.get(triggerId);
+    const debounce = this.debounceTimers.get(key);
     if (debounce) {
       clearTimeout(debounce);
-      this.debounceTimers.delete(triggerId);
+      this.debounceTimers.delete(key);
     }
-    this.triggerWorkspaceSlugs.delete(triggerId);
+    this.triggerWorkspaceSlugs.delete(key);
   }
 
   private stopWatchers(): void {
@@ -208,8 +231,9 @@ export class TriggerEngine {
       }
       const fullPath = path.join(dir, file);
       try {
-        const raw = await readFile(fullPath, "utf8");
-        const parsed = parseAutomationFile(raw, fullPath);
+        const safePath = await assertPathContainedInDir(dir, fullPath, `automation "${file}"`);
+        const raw = await readFile(safePath, "utf8");
+        const parsed = parseAutomationFile(raw, safePath);
         const spec = this.normalizeSpec(parsed, ws, path.basename(file, path.extname(file)));
         ws.db.upsertAutomation(spec);
         this.activateRuntimeListener(ws, spec);
@@ -268,6 +292,9 @@ export class TriggerEngine {
       maxHops: input.maxHops ?? 6,
     };
 
+    // B8: Enforce Two-Tier INV-7 on existing targetRoomId at registration time.
+    this.assertTargetRoomAllowed(ws, spec.targetRoomMode, spec.targetRoomId);
+
     // B7: Validate fs.changed watchPath is strictly confined within realpath(workspace root) upfront.
     if (spec.kind === "fs.changed" || spec.kind === "fswatch") {
       const rawWatchPath = typeof spec.config.path === "string" ? spec.config.path : ".";
@@ -302,7 +329,16 @@ export class TriggerEngine {
     return out;
   }
 
-  findAutomation(triggerId: string): { workspace: MountedWorkspace; spec: TriggerSpec } | null {
+  findAutomation(
+    triggerId: string,
+    workspaceSlug?: string,
+  ): { workspace: MountedWorkspace; spec: TriggerSpec } | null {
+    if (workspaceSlug) {
+      const ws = this.workspaceManager.getWorkspaceBySlug(workspaceSlug);
+      if (!ws) return null;
+      const spec = ws.db.getAutomation(triggerId);
+      return spec ? { workspace: ws, spec } : null;
+    }
     for (const ws of this.workspaceManager.listWorkspaces()) {
       const spec = ws.db.getAutomation(triggerId);
       if (spec) return { workspace: ws, spec };
@@ -313,6 +349,7 @@ export class TriggerEngine {
   async fireTrigger(
     triggerId: string,
     options?: {
+      workspaceSlug?: string;
       payload?: Record<string, unknown>;
       correlationId?: string;
       hopCount?: number;
@@ -320,9 +357,13 @@ export class TriggerEngine {
       awaitWakeups?: boolean;
     },
   ): Promise<FireTriggerResult> {
-    const found = this.findAutomation(triggerId);
+    const found = this.findAutomation(triggerId, options?.workspaceSlug);
     if (!found) {
-      throw new Error(`Automation trigger not found: ${triggerId}`);
+      throw new Error(
+        options?.workspaceSlug
+          ? `Automation trigger not found: ${triggerId} in workspace "${options.workspaceSlug}"`
+          : `Automation trigger not found: ${triggerId}`,
+      );
     }
     const { workspace, spec } = found;
     const payload = options?.payload ?? {};
@@ -383,6 +424,7 @@ export class TriggerEngine {
 
     let roomId: string;
     if (spec.targetRoomMode === "existing" && spec.targetRoomId) {
+      this.assertTargetRoomAllowed(workspace, spec.targetRoomMode, spec.targetRoomId);
       roomId = spec.targetRoomId;
     } else {
       const participants: RoomParticipant[] = [
@@ -485,8 +527,9 @@ export class TriggerEngine {
   }
 
   private activateRuntimeListener(ws: MountedWorkspace, spec: TriggerSpec): void {
+    const key = this.listenerKey(ws.workdir.slug, spec.id);
     // Clear previous interval, fs watcher, AND pending debounce timer on re-registration.
-    this.clearTriggerListener(spec.id);
+    this.clearTriggerListener(key);
 
     if (!spec.enabled) return;
 
@@ -496,13 +539,14 @@ export class TriggerEngine {
         const timer = setInterval(() => {
           const bucket = Math.floor(Date.now() / intervalMs);
           void this.fireTrigger(spec.id, {
+            workspaceSlug: ws.workdir.slug,
             payload: { tick: bucket },
-            dedupeKey: `${spec.id}:interval:${bucket}`,
+            dedupeKey: `${key}:interval:${bucket}`,
           }).catch(() => {});
         }, intervalMs);
         timer.unref?.();
-        this.intervalTimers.set(spec.id, timer);
-        this.triggerWorkspaceSlugs.set(spec.id, ws.workdir.slug);
+        this.intervalTimers.set(key, timer);
+        this.triggerWorkspaceSlugs.set(key, ws.workdir.slug);
       }
       return;
     }
@@ -526,20 +570,21 @@ export class TriggerEngine {
 
         const watcher = watch(watchPath, { recursive: false }, (eventType, filename) => {
           if (filename && String(filename).includes(".tailagent")) return;
-          clearTimeout(this.debounceTimers.get(spec.id));
+          clearTimeout(this.debounceTimers.get(key));
           const timer = setTimeout(() => {
-            this.debounceTimers.delete(spec.id);
+            this.debounceTimers.delete(key);
             void this.fireTrigger(spec.id, {
+              workspaceSlug: ws.workdir.slug,
               payload: { eventType, filename: filename ?? null, path: watchPath },
-              dedupeKey: `${spec.id}:fs:${Date.now()}`,
+              dedupeKey: `${key}:fs:${Date.now()}`,
             }).catch(() => {});
           }, debounceMs);
           timer.unref?.();
-          this.debounceTimers.set(spec.id, timer);
+          this.debounceTimers.set(key, timer);
         });
         watcher.on("error", () => {});
-        this.fsWatchers.set(spec.id, watcher);
-        this.triggerWorkspaceSlugs.set(spec.id, ws.workdir.slug);
+        this.fsWatchers.set(key, watcher);
+        this.triggerWorkspaceSlugs.set(key, ws.workdir.slug);
       } catch {
         // Ignore watch errors on nonexistent or disallowed paths.
       }
@@ -579,6 +624,7 @@ export class TriggerEngine {
           continue;
         }
         await this.fireTrigger(spec.id, {
+          workspaceSlug: ws.workdir.slug,
           payload: {
             archivedRoomId: evt.roomId,
             archivedRoomKind: evt.roomKind,
@@ -586,7 +632,7 @@ export class TriggerEngine {
           },
           correlationId,
           hopCount: nextHop,
-          dedupeKey: `${spec.id}:room_archived:${evt.roomId}:${correlationId}:${nextHop}`,
+          dedupeKey: `${ws.workdir.slug}:${spec.id}:room_archived:${evt.roomId}:${correlationId}:${nextHop}`,
         });
       }
     }

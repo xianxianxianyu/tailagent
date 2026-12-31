@@ -23,12 +23,26 @@ export const IRREVERSIBLE_ACTION_TO_DECISION_KIND: Record<string, DecisionKind> 
 
 const IRREVERSIBLE_PLAN_PATTERNS: RegExp[] = [
   /\bgit\s+push\b/i,
-  /\bmerge\s+to\s+main\b/i,
-  /\bdeploy\s+to\s+prod/i,
-  /\bdrop\s+table\b/i,
-  /\bdelete\s+production\b/i,
-  /\brm\s+-rf\s+\//i,
+  /\bgit_push\b/i,
+  /\bmerge_to_main\b/i,
+  /\bmerge\b[^\n]{0,80}\b(?:to|into)\s+(?:the\s+)?(?:main|master)\b/i,
+  /\b(?:deploy|redeploy)\b/i,
+  /\bkubectl\s+(?:apply|delete|rollout|patch)\b/i,
+  /\bterraform\s+(?:apply|destroy)\b/i,
+  /\bhelm\s+(?:install|upgrade|uninstall|rollback)\b/i,
+  /\b(?:npm|pnpm|yarn|cargo|twine|gem)\s+publish\b/i,
+  /\b(?:drop|truncate)\s+(?:table|database|schema|index)\b/i,
+  /\bdelete_data\b/i,
+  /\bdelete\b[^\n]{0,80}\b(?:prod|production|table|tables|database|databases|records|rows|users|data)\b/i,
+  /\brm\s+-[a-z]*r[a-z]*f\b/i,
+  /\brm\s+-[a-z]*f[a-z]*r\b/i,
+  /\bexternal_action\b/i,
+  /\b(?:send|post|trigger|dispatch)\b[^\n]{0,60}\b(?:webhook|email|slack|tweet|external\s+api|production\s+api)\b/i,
 ];
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 function uniqueStrings(items: Iterable<string>): string[] {
   const out: string[] = [];
@@ -164,9 +178,24 @@ export class AutonomyPolicyGate {
       plan.plan.goal,
       ...plan.plan.steps,
       ...plan.plan.risks,
+      ...plan.plan.assumptions,
+      ...plan.plan.acceptanceCriteria,
+      ...plan.plan.affectedFiles,
+      plan.specMd,
     ].join("\n");
     for (const pattern of IRREVERSIBLE_PLAN_PATTERNS) {
       if (pattern.test(corpus)) {
+        return false;
+      }
+    }
+    // Fail closed if any action explicitly listed in policy.mustPause appears in the plan text.
+    for (const pausedAction of policy.mustPause) {
+      const normalized = pausedAction.trim();
+      if (!normalized || normalized === "plan_confirm") continue;
+      const rawRe = new RegExp(`\\b${escapeRegExp(normalized)}\\b`, "i");
+      const spaced = normalized.replaceAll("_", "\\s+");
+      const spacedRe = new RegExp(`\\b${spaced}\\b`, "i");
+      if (rawRe.test(corpus) || spacedRe.test(corpus)) {
         return false;
       }
     }
@@ -226,13 +255,27 @@ export class AutonomyPolicyGate {
 
   resolveDecision(
     decisionId: string,
-    input: { option: string; note?: string; actor?: string; status?: "resolved" | "dismissed" },
+    input: {
+      option: string;
+      note?: string;
+      actor?: string;
+      status?: "resolved" | "dismissed";
+      workspaceSlug?: string;
+    },
   ): PendingDecisionRecord {
     const found = this.workspaceManager.findDecisionOwner(decisionId);
     if (!found) {
       throw new Error(`Pending decision not found: ${decisionId}`);
     }
     const { workspace, decision } = found;
+    if (input.workspaceSlug && workspace.workdir.slug !== input.workspaceSlug) {
+      const err = new Error(
+        `Decision ${decisionId} belongs to workspace "${workspace.workdir.slug}", not "${input.workspaceSlug}"`,
+      );
+      (err as Error & { statusCode?: number; code?: string }).statusCode = 403;
+      (err as Error & { statusCode?: number; code?: string }).code = "DECISION_WORKSPACE_MISMATCH";
+      throw err;
+    }
     if (decision.status !== "open") {
       const err = new Error(
         `Decision ${decisionId} is already ${decision.status} (chosenOption=${decision.chosenOption ?? "none"})`,
@@ -267,35 +310,45 @@ export class AutonomyPolicyGate {
       throw new Error(`Failed to resolve decision: ${decisionId}`);
     }
 
-    // Record human intervention audit trail when linked to a run or workspace director.
-    if (resolved.runId) {
-      const run = workspace.db.getRun(resolved.runId);
-      const targetSessionId =
-        run?.coderSessionId ??
-        workspace.workdir.directorSessionId ??
-        workspace.workdir.chatSessionId;
-      const now = Date.now();
-      workspace.db.insertHumanIntervention({
-        id: `hi_${randomUUID().slice(0, 12)}`,
-        sessionId: targetSessionId,
-        kind: resolved.kind === "plan_confirm" ? "plan_confirm" : "approval",
-        payload: {
-          decisionId: resolved.id,
-          decisionKind: resolved.kind,
-          runId: resolved.runId,
-          title: resolved.title,
-        },
-        decision: {
-          option: resolved.chosenOption,
-          note: resolved.resolutionNote,
-          status: resolved.status,
-        },
-        actor: input.actor ?? "human",
-        createdAt: now,
-        resolvedAt: now,
-        consumedByDirectorAt: null,
-      });
+    // B5: When a retry_exhausted decision is resolved with "Reset fix counter and retry",
+    // reset runs.fix_rounds to 0 so the next resumeSession proceeds cleanly.
+    if (
+      resolved.status === "resolved" &&
+      resolved.kind === "retry_exhausted" &&
+      resolved.runId &&
+      resolved.chosenOption === "Reset fix counter and retry"
+    ) {
+      workspace.db.patchRun(resolved.runId, { fixRounds: 0 });
     }
+
+    // Always record a human intervention audit trail targeting the workspace director
+    // (or active coder/chat fallback) so director observes BOTH run-scoped and non-run decisions.
+    const run = resolved.runId ? workspace.db.getRun(resolved.runId) : null;
+    const targetSessionId =
+      workspace.workdir.directorSessionId ??
+      run?.coderSessionId ??
+      workspace.workdir.chatSessionId;
+    const now = Date.now();
+    workspace.db.insertHumanIntervention({
+      id: `hi_${randomUUID().slice(0, 12)}`,
+      sessionId: targetSessionId,
+      kind: resolved.kind === "plan_confirm" ? "plan_confirm" : "approval",
+      payload: {
+        decisionId: resolved.id,
+        decisionKind: resolved.kind,
+        runId: resolved.runId,
+        title: resolved.title,
+      },
+      decision: {
+        option: resolved.chosenOption,
+        note: resolved.resolutionNote,
+        status: resolved.status,
+      },
+      actor: input.actor ?? "human",
+      createdAt: now,
+      resolvedAt: now,
+      consumedByDirectorAt: null,
+    });
 
     this.eventBus.emit({
       type: "decision.resolved",

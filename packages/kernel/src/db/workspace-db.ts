@@ -1392,8 +1392,16 @@ export class WorkspaceDb {
     roomId: string,
     options?: { sinceSeq?: number; limit?: number; kind?: RoomMessageType },
   ): { messages: RoomEnvelope[]; nextSeq: number; hasMore: boolean } {
-    const sinceSeq = Math.max(0, options?.sinceSeq ?? 0);
-    const limit = Math.max(1, Math.min(200, options?.limit ?? 50));
+    const rawSince = options?.sinceSeq;
+    const rawLimit = options?.limit;
+    const sinceSeq =
+      typeof rawSince === "number" && Number.isFinite(rawSince)
+        ? Math.max(0, Math.floor(rawSince))
+        : 0;
+    const limit =
+      typeof rawLimit === "number" && Number.isFinite(rawLimit)
+        ? Math.max(1, Math.min(200, Math.floor(rawLimit)))
+        : 50;
     const kind = options?.kind;
     const rows = (
       kind
