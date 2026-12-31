@@ -85,25 +85,35 @@ export function SettingsModal({
     setTab(initialTab);
   }, [initialTab]);
 
-  // Load Playbooks list on modal open (so tab count is accurate) and when switching to playbooks tab.
+  // Load Playbooks list on modal mount so tab count is accurate without triggering duplicate detail fetches.
   useEffect(() => {
     let cancelled = false;
-    if (tab === "playbooks") setPlaybooksLoading(true);
+    setPlaybooksLoading(true);
     api
       .getPlaybooks()
       .then((res) => {
         if (cancelled) return;
         setPlaybooks(res.playbooks);
         setSelectedPlaybookKey((prev) => {
-          if (prev && res.playbooks.some((p) => `${p.workspaceSlug}:${p.id}` === prev)) {
+          if (
+            prev &&
+            res.playbooks.some(
+              (p) =>
+                (p.scope === "home" ? `home/${p.id}` : `workspace:${p.workspaceSlug}/${p.id}`) ===
+                prev,
+            )
+          ) {
             return prev;
           }
           const first = res.playbooks[0];
-          return first ? `${first.workspaceSlug}:${first.id}` : null;
+          if (!first) return null;
+          return first.scope === "home"
+            ? `home/${first.id}`
+            : `workspace:${first.workspaceSlug}/${first.id}`;
         });
       })
       .catch((err) => {
-        if (!cancelled && tab === "playbooks") {
+        if (!cancelled) {
           setError(err instanceof Error ? err.message : String(err));
         }
       })
@@ -113,20 +123,20 @@ export function SettingsModal({
     return () => {
       cancelled = true;
     };
-  }, [tab]);
+  }, []);
 
-  // Load selected Playbook detail (effective autonomy policy + bound Case Law + composed SOP).
+  // Load selected Playbook detail using explicitly scoped ref (home/<id> or workspace:<slug>/<id>).
   useEffect(() => {
     if (tab !== "playbooks" || !selectedPlaybookKey) {
       setLoadedPlaybook(null);
       return;
     }
-    const pb = playbooks.find((p) => `${p.workspaceSlug}:${p.id}` === selectedPlaybookKey);
-    if (!pb) return;
+    const wsMatch = /^workspace:([^/]+)\//.exec(selectedPlaybookKey);
+    const workspaceSlug = wsMatch?.[1] ?? "home";
     let cancelled = false;
     setPlaybookDetailLoading(true);
     api
-      .getPlaybook(pb.id, pb.workspaceSlug)
+      .getPlaybook(selectedPlaybookKey, workspaceSlug)
       .then((res) => {
         if (!cancelled) {
           setLoadedPlaybook(res);
@@ -145,7 +155,7 @@ export function SettingsModal({
     return () => {
       cancelled = true;
     };
-  }, [tab, selectedPlaybookKey, playbooks]);
+  }, [tab, selectedPlaybookKey]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -442,7 +452,10 @@ export function SettingsModal({
                 <div className="playbooks-split">
                   <div className="playbooks-list" role="listbox" aria-label="Playbooks">
                     {playbooks.map((pb) => {
-                      const key = `${pb.workspaceSlug}:${pb.id}`;
+                      const key =
+                        pb.scope === "home"
+                          ? `home/${pb.id}`
+                          : `workspace:${pb.workspaceSlug}/${pb.id}`;
                       const isSelected = selectedPlaybookKey === key;
                       return (
                         <button
@@ -451,7 +464,8 @@ export function SettingsModal({
                           role="option"
                           aria-selected={isSelected}
                           className={`playbook-row ${isSelected ? "is-active" : ""}`}
-                          data-testid={`playbook-item-${pb.id}`}
+                          data-testid={`playbook-item-${pb.workspaceSlug}-${pb.id}`}
+                          data-playbook-id={pb.id}
                           onClick={() => setSelectedPlaybookKey(key)}
                         >
                           <div className="playbook-row-title">{pb.title}</div>

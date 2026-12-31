@@ -1,6 +1,10 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { WorkdirLayout } from "../types.ts";
+import {
+  assertPathContainedInDir,
+  resolveConfinedTargetPath,
+} from "../workspace/workspace-manager.ts";
 
 export interface BuiltinPlaybookTemplate {
   id: string;
@@ -102,12 +106,27 @@ export const BUILTIN_HOME_PLAYBOOKS: readonly BuiltinPlaybookTemplate[] = [
 export async function seedBuiltinHomePlaybooks(
   homeLayout: WorkdirLayout,
 ): Promise<{ seeded: string[]; skipped: string[] }> {
+  const relPlaybooksDir = path.relative(homeLayout.tailagentDir, homeLayout.playbooksDir);
+  await resolveConfinedTargetPath(
+    homeLayout.tailagentDir,
+    relPlaybooksDir,
+    "playbooks directory",
+  );
   await mkdir(homeLayout.playbooksDir, { recursive: true });
+  const safePlaybooksDir = await assertPathContainedInDir(
+    homeLayout.tailagentDir,
+    homeLayout.playbooksDir,
+    "playbooks directory",
+  );
   const seeded: string[] = [];
   const skipped: string[] = [];
 
   for (const tpl of BUILTIN_HOME_PLAYBOOKS) {
-    const targetPath = path.join(homeLayout.playbooksDir, tpl.filename);
+    const { resolvedTarget: targetPath } = await resolveConfinedTargetPath(
+      safePlaybooksDir,
+      tpl.filename,
+      `builtin playbook "${tpl.filename}"`,
+    );
     try {
       await writeFile(targetPath, tpl.content, { encoding: "utf8", flag: "wx" });
       seeded.push(tpl.id);

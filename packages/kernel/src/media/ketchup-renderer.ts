@@ -1,24 +1,40 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { access, constants as fsConstants } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { assertPathContainedInDir } from "../workspace/workspace-manager.ts";
+import {
+  assertPathContainedInDir,
+  resolveConfinedTargetPath,
+} from "../workspace/workspace-manager.ts";
 
 const execFileAsync = promisify(execFile);
 const accessAsync = promisify(access);
 
 export const KETCHUP_WIDTH = 1280;
 export const KETCHUP_HEIGHT = 720;
-export const KETCHUP_CANVAS_HEIGHT = 624;
-export const KETCHUP_SUBTITLE_HEIGHT = 96;
+export const KETCHUP_CANVAS_HEIGHT = 560;
+export const KETCHUP_SUBTITLE_HEIGHT = 160;
 export const KETCHUP_CROSSFADE_SEC = 0.35;
 export const KETCHUP_MAX_SLIDES = 10;
+export const KETCHUP_MAX_MIN_HOLD_SEC = 30;
 
 const OUTPUT_FILENAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}\.mp4$/;
 const SLIDE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const CJK_CHAR_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u309f\u30a0-\u30ff\uac00-\ud7af]/g;
+const NON_CJK_SPLIT_RE = /[\s，。！？、；：（）【】《》「」『』“”‘’—…·]+/;
 
 export type KetchupVisualKind =
   | "summary"
@@ -149,7 +165,7 @@ export function countAddedWords(text: string): number {
   const cjkCount = cjkMatches ? cjkMatches.length : 0;
   const stripped = text.replace(CJK_CHAR_RE, " ");
   const latinTokens = stripped
-    .split(/\s+/)
+    .split(NON_CJK_SPLIT_RE)
     .map((t) => t.trim())
     .filter((t) => /[a-zA-Z0-9]/.test(t));
   return cjkCount + latinTokens.length;
@@ -159,12 +175,15 @@ export function computeSlideTiming(slide: KetchupSlideInput): {
   addedWords: number;
   holdSec: number;
 } {
-  const combined = [slide.headline, ...(slide.callouts ?? []), slide.subtitle].join(" ");
+  const safeCallouts = Array.isArray(slide.callouts)
+    ? slide.callouts.filter((c): c is string => typeof c === "string")
+    : [];
+  const combined = [slide.headline, ...safeCallouts, slide.subtitle].join(" ");
   const addedWords = countAddedWords(combined);
   const minByWords = Math.ceil((addedWords / 3) * 10) / 10;
   const callerMin =
     typeof slide.minHoldSec === "number" && Number.isFinite(slide.minHoldSec) && slide.minHoldSec > 0
-      ? slide.minHoldSec
+      ? Math.min(slide.minHoldSec, KETCHUP_MAX_MIN_HOLD_SEC)
       : 0;
   const holdSec = Math.max(2.5, minByWords, callerMin);
   return { addedWords, holdSec };
@@ -457,10 +476,10 @@ function renderSlideHtml(deckTitle: string, slide: PreparedSlide, totalSlides: n
   .visual-canvas {
     width: ${KETCHUP_WIDTH}px;
     height: ${KETCHUP_CANVAS_HEIGHT}px;
-    padding: 32px 48px 28px;
+    padding: 28px 48px 20px;
     display: flex;
     flex-direction: column;
-    gap: 20px;
+    gap: 16px;
     overflow: hidden;
     background: #F9F9F7;
   }
@@ -676,19 +695,19 @@ function renderSlideHtml(deckTitle: string, slide: PreparedSlide, totalSlides: n
     width: ${KETCHUP_WIDTH}px;
     height: ${KETCHUP_SUBTITLE_HEIGHT}px;
     flex-shrink: 0;
-    background: #111318;
+    background: #0f1117;
     border-top: 1px solid #262932;
-    padding: 0 48px;
+    padding: 18px 48px 96px;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: center;
     overflow: hidden;
   }
   .subtitle-text {
-    color: #F7F7F5;
+    color: #ffffff;
     font-size: 24px;
-    font-weight: 500;
-    line-height: 1.32;
+    font-weight: 600;
+    line-height: 1.25;
     text-align: center;
     max-width: 1184px;
     display: -webkit-box;
@@ -864,6 +883,8 @@ export async function renderKetchupVideo(
 
   const resolvedRunDir = path.resolve(options.runDir);
   const runId = options.runId?.trim() || path.basename(resolvedRunDir);
+  await mkdir(resolvedRunDir, { recursive: true });
+  await resolveConfinedTargetPath(resolvedRunDir, "artifacts", "run artifacts directory");
   const artifactsDir = path.join(resolvedRunDir, "artifacts");
   await mkdir(artifactsDir, { recursive: true });
   const safeArtifactsDir = await assertPathContainedInDir(
@@ -894,6 +915,38 @@ export async function renderKetchupVideo(
         400,
         "INVALID_SLIDE",
       );
+    }
+    if (raw.callouts !== undefined) {
+      if (!Array.isArray(raw.callouts)) {
+        throw makeHttpError(
+          `Slide "${id}" callouts must be an array of strings`,
+          400,
+          "INVALID_SLIDE",
+        );
+      }
+      for (const entry of raw.callouts) {
+        if (typeof entry !== "string") {
+          throw makeHttpError(
+            `Slide "${id}" callouts must contain only strings`,
+            400,
+            "INVALID_SLIDE",
+          );
+        }
+      }
+    }
+    if (raw.minHoldSec !== undefined) {
+      if (
+        typeof raw.minHoldSec !== "number" ||
+        !Number.isFinite(raw.minHoldSec) ||
+        raw.minHoldSec < 0 ||
+        raw.minHoldSec > KETCHUP_MAX_MIN_HOLD_SEC
+      ) {
+        throw makeHttpError(
+          `Slide "${id}" minHoldSec must be a finite number between 0 and ${KETCHUP_MAX_MIN_HOLD_SEC}`,
+          400,
+          "INVALID_SLIDE",
+        );
+      }
     }
 
     let imageDataUri: string | undefined;
@@ -938,8 +991,30 @@ export async function renderKetchupVideo(
 
   const expectedDurationSec = computeExpectedVideoDuration(preparedSlides.map((s) => s.holdSec));
   const uriPrefix = `tailagent://run/${runId}/artifacts`;
-  const manifestPath = path.join(safeArtifactsDir, "ketchup-manifest.json");
-  const manifestUri = `${uriPrefix}/ketchup-manifest.json`;
+  const manifestFilename = "ketchup-manifest.json";
+  const { resolvedTarget: manifestPath } = await resolveConfinedTargetPath(
+    safeArtifactsDir,
+    manifestFilename,
+    "ketchup manifest",
+  );
+  const manifestUri = `${uriPrefix}/${manifestFilename}`;
+
+  // Pre-validate every output target path (slide PNGs + final MP4) so leaf symlinks are rejected with 403 before any write.
+  const validatedPngTargets: Array<{ filename: string; safePath: string }> = [];
+  for (let i = 0; i < preparedSlides.length; i++) {
+    const pngFilename = `slide-${String(i + 1).padStart(2, "0")}.png`;
+    const { resolvedTarget: pngPath } = await resolveConfinedTargetPath(
+      safeArtifactsDir,
+      pngFilename,
+      `slide screenshot "${pngFilename}"`,
+    );
+    validatedPngTargets.push({ filename: pngFilename, safePath: pngPath });
+  }
+  const { resolvedTarget: videoPath } = await resolveConfinedTargetPath(
+    safeArtifactsDir,
+    outputFilename,
+    `video output "${outputFilename}"`,
+  );
 
   const makeManifestSlides = (renderedCount: number): KetchupManifestSlide[] =>
     preparedSlides.map((s, idx) => {
@@ -976,6 +1051,7 @@ export async function renderKetchupVideo(
       fallback: true,
       fallbackReason: reason,
     };
+    await resolveConfinedTargetPath(safeArtifactsDir, manifestFilename, "ketchup manifest");
     await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
     return {
       ok: false,
@@ -1011,8 +1087,12 @@ export async function renderKetchupVideo(
   try {
     for (let i = 0; i < preparedSlides.length; i++) {
       const slide = preparedSlides[i]!;
-      const pngFilename = `slide-${String(i + 1).padStart(2, "0")}.png`;
-      const pngPath = path.join(safeArtifactsDir, pngFilename);
+      const { filename: pngFilename, safePath: pngPath } = validatedPngTargets[i]!;
+      await resolveConfinedTargetPath(
+        safeArtifactsDir,
+        pngFilename,
+        `slide screenshot "${pngFilename}"`,
+      );
       const htmlPath = path.join(tempHtmlDir, `slide-${String(i + 1).padStart(2, "0")}.html`);
       const html = renderSlideHtml(title, slide, preparedSlides.length);
       await writeFile(htmlPath, html, "utf8");
@@ -1070,12 +1150,17 @@ export async function renderKetchupVideo(
     );
   }
 
-  const videoPath = path.join(safeArtifactsDir, outputFilename);
   const videoUri = `${uriPrefix}/${outputFilename}`;
+  const tempVideoFilename = `.tmp-${randomUUID().slice(0, 8)}-${outputFilename}`;
+  const { resolvedTarget: tempVideoPath } = await resolveConfinedTargetPath(
+    safeArtifactsDir,
+    tempVideoFilename,
+    "temporary video output",
+  );
   const ffmpegArgs = buildFfmpegArgs(
     slidePreviewPaths,
     preparedSlides.map((s) => s.holdSec),
-    videoPath,
+    tempVideoPath,
   );
 
   try {
@@ -1084,6 +1169,7 @@ export async function renderKetchupVideo(
       maxBuffer: 8 * 1024 * 1024,
     });
   } catch (err) {
+    await unlink(tempVideoPath).catch(() => {});
     const msg = err instanceof Error ? err.message : String(err);
     return writeFallback(
       `ffmpeg encoding failed: ${msg}`,
@@ -1092,8 +1178,9 @@ export async function renderKetchupVideo(
     );
   }
 
-  // Step 3: Deterministically verify with ffprobe.
+  // Step 3: Deterministically verify with ffprobe before committing temp MP4 to final path.
   if (!binaries.ffprobePath || !(await isExecutable(binaries.ffprobePath))) {
+    await unlink(tempVideoPath).catch(() => {});
     return writeFallback(
       `ffprobe binary unavailable (${binaries.ffprobePath ?? "not found"})`,
       slidePreviewPaths,
@@ -1103,8 +1190,9 @@ export async function renderKetchupVideo(
 
   let probe: KetchupProbeResult;
   try {
-    probe = await probeMp4(binaries.ffprobePath, videoPath);
+    probe = await probeMp4(binaries.ffprobePath, tempVideoPath);
   } catch (err) {
+    await unlink(tempVideoPath).catch(() => {});
     const msg = err instanceof Error ? err.message : String(err);
     return writeFallback(
       `ffprobe verification failed: ${msg}`,
@@ -1136,12 +1224,20 @@ export async function renderKetchupVideo(
   }
 
   if (verifyErrors.length > 0) {
+    await unlink(tempVideoPath).catch(() => {});
     return writeFallback(
       `ffprobe verification rejected output: ${verifyErrors.join("; ")}`,
       slidePreviewPaths,
       slidePreviewUris,
     );
   }
+
+  await resolveConfinedTargetPath(
+    safeArtifactsDir,
+    outputFilename,
+    `video output "${outputFilename}"`,
+  );
+  await rename(tempVideoPath, videoPath);
 
   const manifestSlides = makeManifestSlides(slidePreviewPaths.length);
   const manifest: KetchupManifest = {
@@ -1157,6 +1253,7 @@ export async function renderKetchupVideo(
     verified: true,
     fallback: false,
   };
+  await resolveConfinedTargetPath(safeArtifactsDir, manifestFilename, "ketchup manifest");
   await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
 
   return {

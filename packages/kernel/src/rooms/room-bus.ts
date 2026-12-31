@@ -291,7 +291,7 @@ export class RoomBus {
       this.slashCommandHandler &&
       envelope.senderKind === "human" &&
       workspace.workdir.kind === "home" &&
-      room.kind === "human" &&
+      room.id === `room_direct_${workspace.workdir.slug}` &&
       envelope.body.trim().startsWith("/")
     ) {
       const slashRes = await this.slashCommandHandler({

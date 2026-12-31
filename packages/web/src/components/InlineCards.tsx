@@ -1,133 +1,20 @@
-import { AlertTriangle, Check, CheckCircle2, FileCode2, Film, Scale, ShieldAlert, X } from "lucide-react";
-import { useState } from "react";
-import { api } from "../api/client.ts";
+import { AlertTriangle, Check, FileCode2, Film, Scale, ShieldAlert, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { api, ApiError } from "../api/client.ts";
 import type {
   PendingApproval,
   PendingDecisionRecord,
   PlanWithWorkspace,
-  RoomEnvelope,
 } from "../api/types.ts";
 import { shortPlanHash } from "../utils/format.ts";
+import {
+  extractMediaBrief,
+  resolveArtifactHttpUrl,
+  type MediaBriefData,
+} from "../utils/mediaBrief.ts";
 import { MiddleTruncate } from "./MiddleTruncate.tsx";
 
-export interface MediaBriefData {
-  title: string;
-  videoUrl: string | null;
-  durationSec: number | null;
-  slideCount: number | null;
-  verified: boolean;
-  fallback: boolean;
-  fallbackReason: string | null;
-  slidePreviewUrls: string[];
-}
-
-export function resolveArtifactHttpUrl(rawUri: string, fallbackWorkspaceSlug?: string): string {
-  const trimmed = rawUri.trim();
-  if (!trimmed) return "";
-  if (trimmed.startsWith("/api/runs/") || trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-    return trimmed;
-  }
-  const match = /^tailagent:\/\/run\/([^/]+)\/artifacts\/(.+)$/.exec(trimmed);
-  if (match?.[1] && match[2]) {
-    const wsSlug = fallbackWorkspaceSlug?.trim() || "_auto";
-    const encodedRel = match[2]
-      .split("/")
-      .map((seg) => encodeURIComponent(seg))
-      .join("/");
-    return `/api/runs/${encodeURIComponent(wsSlug)}/${encodeURIComponent(match[1])}/artifacts/${encodedRel}`;
-  }
-  return trimmed;
-}
-
-export function extractMediaBrief(
-  msg: RoomEnvelope,
-  fallbackWorkspaceSlug?: string,
-): MediaBriefData | null {
-  const payload = msg.structuredPayload;
-  const nested =
-    payload &&
-    typeof payload.mediaBrief === "object" &&
-    payload.mediaBrief !== null &&
-    !Array.isArray(payload.mediaBrief)
-      ? (payload.mediaBrief as Record<string, unknown>)
-      : null;
-  const src = nested ?? payload ?? null;
-
-  const wsFromPayload =
-    src && typeof src.workspaceSlug === "string" && src.workspaceSlug.trim()
-      ? src.workspaceSlug.trim()
-      : fallbackWorkspaceSlug;
-
-  const rawVideoCandidate =
-    (src && typeof src.videoUrl === "string" && src.videoUrl.trim() ? src.videoUrl.trim() : null) ??
-    (src && typeof src.primaryVideoUri === "string" && src.primaryVideoUri.trim()
-      ? src.primaryVideoUri.trim()
-      : null) ??
-    (src && typeof src.videoUri === "string" && src.videoUri.trim() ? src.videoUri.trim() : null);
-
-  let fallback = Boolean(src?.fallback === true);
-  const fallbackReason =
-    src && typeof src.fallbackReason === "string" && src.fallbackReason.trim()
-      ? src.fallbackReason.trim()
-      : null;
-
-  const rawPreviews = Array.isArray(src?.slidePreviewUrls)
-    ? src.slidePreviewUrls
-    : Array.isArray(src?.slidePreviewUris)
-      ? src.slidePreviewUris
-      : [];
-  const slidePreviewUrls = rawPreviews
-    .filter((u): u is string => typeof u === "string" && u.trim().length > 0)
-    .map((u) => resolveArtifactHttpUrl(u, wsFromPayload));
-
-  let bodyVideoUri: string | null = null;
-  if (!rawVideoCandidate) {
-    const tailMatch = /tailagent:\/\/run\/[^\s)"'`<>]+\/artifacts\/[^\s)"'`<>]+\.mp4/i.exec(msg.body);
-    if (tailMatch?.[0]) {
-      bodyVideoUri = tailMatch[0];
-    } else {
-      const apiMatch = /\/api\/runs\/[^\s)"'`<>]+\/artifacts\/[^\s)"'`<>]+\.mp4/i.exec(msg.body);
-      if (apiMatch?.[0]) {
-        bodyVideoUri = apiMatch[0];
-      }
-    }
-  }
-
-  const chosenVideo = rawVideoCandidate ?? bodyVideoUri;
-  if (!chosenVideo && !fallback && slidePreviewUrls.length === 0) {
-    return null;
-  }
-
-  if (!chosenVideo && (fallbackReason || slidePreviewUrls.length > 0)) {
-    fallback = true;
-  }
-
-  const title =
-    (src && typeof src.title === "string" && src.title.trim() ? src.title.trim() : null) ??
-    "Morning Ketchup Brief";
-  const durationSec =
-    src && typeof src.durationSec === "number" && Number.isFinite(src.durationSec)
-      ? src.durationSec
-      : null;
-  const slideCount =
-    src && typeof src.slideCount === "number" && Number.isFinite(src.slideCount)
-      ? src.slideCount
-      : slidePreviewUrls.length > 0
-        ? slidePreviewUrls.length
-        : null;
-  const verified = Boolean(src?.verified === true || src?.verifiedHold === true);
-
-  return {
-    title,
-    videoUrl: chosenVideo ? resolveArtifactHttpUrl(chosenVideo, wsFromPayload) : null,
-    durationSec,
-    slideCount,
-    verified,
-    fallback,
-    fallbackReason,
-    slidePreviewUrls,
-  };
-}
+export { extractMediaBrief, resolveArtifactHttpUrl, type MediaBriefData };
 
 export function MediaBriefCard({ brief }: { brief: MediaBriefData }) {
   const durationLabel =
@@ -151,8 +38,8 @@ export function MediaBriefCard({ brief }: { brief: MediaBriefData }) {
           {brief.fallback ? (
             <span className="pill-amber">Fallback</span>
           ) : brief.verified ? (
-            <span className="pill-green">
-              <CheckCircle2 size={11} strokeWidth={2} />
+            <span className="status-inline-ok">
+              <span className="status-inline-dot" aria-hidden="true" />
               <span>Verified</span>
             </span>
           ) : null}
@@ -479,12 +366,20 @@ export function DecisionCard({ decision, onResolved }: DecisionCardProps) {
   const [note, setNote] = useState("");
   const [submittingOption, setSubmittingOption] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const inFlightRef = useRef(false);
 
   const isOpen = decision.status === "open";
   const options = decision.options.length > 0 ? decision.options : ["Approve", "Defer", "Reject"];
 
+  useEffect(() => {
+    if (!isOpen) {
+      setError(null);
+    }
+  }, [isOpen]);
+
   const handleChoose = async (option: string) => {
-    if (!isOpen || submittingOption !== null) return;
+    if (!isOpen || inFlightRef.current || submittingOption !== null) return;
+    inFlightRef.current = true;
     setSubmittingOption(option);
     setError(null);
     try {
@@ -496,8 +391,28 @@ export function DecisionCard({ decision, onResolved }: DecisionCardProps) {
       setNote("");
       onResolved?.(res.decision);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (
+        err instanceof ApiError &&
+        (err.status === 409 || err.code === "DECISION_ALREADY_RESOLVED")
+      ) {
+        setError(null);
+        try {
+          const list = await api.getDecisions({
+            status: "all",
+            workspace: decision.workspaceSlug,
+          });
+          const latest = list.decisions.find((d) => d.id === decision.id);
+          if (latest) {
+            onResolved?.(latest);
+          }
+        } catch {
+          // SSE / parent refresh will reconcile.
+        }
+      } else {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
+      inFlightRef.current = false;
       setSubmittingOption(null);
     }
   };
@@ -530,8 +445,8 @@ export function DecisionCard({ decision, onResolved }: DecisionCardProps) {
             Needs decision
           </span>
         ) : decision.status === "resolved" ? (
-          <span className="pill-green" data-testid={`decision-status-${decision.id}`}>
-            <Check size={11} strokeWidth={2.2} />
+          <span className="status-inline-ok" data-testid={`decision-status-${decision.id}`}>
+            <span className="status-inline-dot" aria-hidden="true" />
             <span>Resolved</span>
           </span>
         ) : (
@@ -571,7 +486,7 @@ export function DecisionCard({ decision, onResolved }: DecisionCardProps) {
         </div>
       ) : null}
 
-      {error ? <div className="inline-error">{error}</div> : null}
+      {isOpen && error ? <div className="inline-error">{error}</div> : null}
 
       {isOpen ? (
         <div className="decision-card-footer decision-card-footer-stack">

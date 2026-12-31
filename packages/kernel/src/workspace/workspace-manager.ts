@@ -144,16 +144,27 @@ export async function resolveConfinedTargetPath(
       current = path.join(current, part);
       try {
         const lst = await lstat(current);
-        const realCur = await realpath(current);
-        if (realCur !== realBase && !realCur.startsWith(realBase + path.sep)) {
-          const err = new Error(`Forbidden ${label}: symlink escapes allowed directory`);
+        // Reject writing directly through a symlink leaf (including dangling symlinks).
+        if (lst.isSymbolicLink() && current === resolvedTarget) {
+          const err = new Error(`Forbidden ${label}: symlink target is not allowed`);
           (err as Error & { statusCode?: number; code?: string }).statusCode = 403;
           (err as Error & { statusCode?: number; code?: string }).code = "PATH_CONTAINMENT_VIOLATION";
           throw err;
         }
-        // Reject writing directly through a symlink leaf when target is a symlink.
-        if (lst.isSymbolicLink() && current === resolvedTarget) {
-          const err = new Error(`Forbidden ${label}: symlink target is not allowed`);
+        let realCur: string;
+        try {
+          realCur = await realpath(current);
+        } catch (rpErr) {
+          if (lst.isSymbolicLink()) {
+            const err = new Error(`Forbidden ${label}: dangling symlink in target path`);
+            (err as Error & { statusCode?: number; code?: string }).statusCode = 403;
+            (err as Error & { statusCode?: number; code?: string }).code = "PATH_CONTAINMENT_VIOLATION";
+            throw err;
+          }
+          throw rpErr;
+        }
+        if (realCur !== realBase && !realCur.startsWith(realBase + path.sep)) {
+          const err = new Error(`Forbidden ${label}: symlink escapes allowed directory`);
           (err as Error & { statusCode?: number; code?: string }).statusCode = 403;
           (err as Error & { statusCode?: number; code?: string }).code = "PATH_CONTAINMENT_VIOLATION";
           throw err;

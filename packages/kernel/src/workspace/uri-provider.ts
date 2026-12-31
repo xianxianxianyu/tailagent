@@ -227,9 +227,14 @@ export class TailagentUriProvider {
     if (sub === "artifacts" && segments.length >= 3) {
       const relParts = segments.slice(2);
       const artifactsBase = path.join(ws.workdir.layout.runsDir, runId, "artifacts");
-      const target = path.resolve(artifactsBase, ...relParts);
-      const safePath = await assertPathContainedInDir(
+      const safeArtifactsDir = await assertPathContainedInDir(
+        ws.workdir.layout.runsDir,
         artifactsBase,
+        "run artifacts directory",
+      );
+      const target = path.resolve(safeArtifactsDir, ...relParts);
+      const safePath = await assertPathContainedInDir(
+        safeArtifactsDir,
         target,
         `run artifact "${relParts.join("/")}"`,
       );

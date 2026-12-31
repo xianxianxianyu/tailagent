@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import http from "node:http";
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -15,8 +15,13 @@ import {
   parseSlashCommand,
   renderKetchupVideo,
   resolveMediaBinaries,
+  seedBuiltinHomePlaybooks,
   TailAgentKernel,
 } from "../packages/kernel/src/index.ts";
+import {
+  extractMediaBrief,
+  resolveArtifactHttpUrl,
+} from "../packages/web/src/utils/mediaBrief.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -687,6 +692,390 @@ describe("Phase 3B: Built-in Playbooks, Slash Routing, Ketchup MP4 Renderer & Ra
         });
       assert.equal(await rawStatus(`/api/runs/home/${run.id}/artifacts/%2e%2e/intent.md`), 403);
       assert.equal(await rawStatus(`/api/runs/home/${run.id}/artifacts/../intent.md`), 403);
+    } finally {
+      await daemon.stop();
+      await rm(rootTmp, { recursive: true, force: true });
+    }
+  });
+
+  it("B1-B7 & NB1-NB5 blind-review regressions: symlink confinement, security headers, URL allowlist, scoped playbooks, temp-MP4 cleanup & validation", async () => {
+    const rootTmp = await mkdtemp(path.join(os.tmpdir(), "tailagent-p3b-reg-"));
+    const homeDir = path.join(rootTmp, "home");
+    const projRepoDir = path.join(rootTmp, "proj-alpha");
+    const outsideDir = path.join(rootTmp, "outside-secrets");
+    await mkdir(homeDir, { recursive: true });
+    await mkdir(projRepoDir, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+    await writeFile(path.join(outsideDir, "secret.txt"), "HOST_SECRET_FILE_LEAKED", "utf8");
+
+    // NB5: CJK punctuation splits non-CJK tokens properly.
+    assert.equal(countAddedWords("Alpha，Beta"), 2);
+    assert.equal(countAddedWords("Alpha，Beta中文"), 4);
+
+    // B4: resolveArtifactHttpUrl & extractMediaBrief reject unsafe URI schemes.
+    assert.equal(resolveArtifactHttpUrl("javascript:alert(1)"), "");
+    assert.equal(resolveArtifactHttpUrl("data:text/html,<script>alert(1)</script>"), "");
+    assert.equal(resolveArtifactHttpUrl("file:///etc/passwd"), "");
+    assert.equal(
+      resolveArtifactHttpUrl("tailagent://run/run_proj/artifacts/ketchup.mp4", "home"),
+      "/api/runs/_auto/run_proj/artifacts/ketchup.mp4",
+    );
+    assert.equal(
+      resolveArtifactHttpUrl("tailagent://run/run_proj/artifacts/ketchup.mp4"),
+      "/api/runs/_auto/run_proj/artifacts/ketchup.mp4",
+    );
+    const unsafeBrief = extractMediaBrief(
+      {
+        id: "msg_unsafe",
+        roomId: "room_direct_home",
+        seq: 1,
+        senderKind: "session",
+        senderId: "sess_1",
+        messageType: "chat",
+        mentions: [],
+        body: "Unsafe brief",
+        replyTo: null,
+        structuredPayload: {
+          mediaBrief: {
+            title: "Unsafe",
+            videoUrl: "javascript:alert(1)",
+            fallback: true,
+            slidePreviewUrls: [
+              "javascript:window.__xss=1",
+              "data:text/html,<script>alert(1)</script>",
+              "tailagent://run/run_safe/artifacts/slide-01.png",
+            ],
+          },
+        },
+        hopCount: 0,
+        createdAt: Date.now(),
+      },
+      "home",
+    );
+    assert.ok(unsafeBrief);
+    assert.equal(unsafeBrief.videoUrl, null);
+    assert.deepEqual(unsafeBrief.slidePreviewUrls, [
+      "/api/runs/_auto/run_safe/artifacts/slide-01.png",
+    ]);
+
+    // B4: non-fallback message carrying only an unsafe videoUrl returns null (no broken/unsafe card).
+    const droppedUnsafe = extractMediaBrief(
+      {
+        id: "msg_unsafe_only",
+        roomId: "room_direct_home",
+        seq: 2,
+        senderKind: "session",
+        senderId: "sess_1",
+        messageType: "chat",
+        mentions: [],
+        body: "No video",
+        replyTo: null,
+        structuredPayload: { videoUrl: "javascript:alert(1)" },
+        hopCount: 0,
+        createdAt: Date.now(),
+      },
+      "home",
+    );
+    assert.equal(droppedUnsafe, null);
+
+    // B2 & NB3: Leaf-symlink overwrite rejection + non-string callouts / minHoldSec cap validation.
+    const symlinkRunDir = path.join(rootTmp, "run_leaf_symlink");
+    const symlinkArtifactsDir = path.join(symlinkRunDir, "artifacts");
+    await mkdir(symlinkArtifactsDir, { recursive: true });
+    const victimMp4 = path.join(outsideDir, "victim.mp4");
+    const victimJson = path.join(outsideDir, "victim.json");
+    const victimPng = path.join(outsideDir, "victim.png");
+    await writeFile(victimMp4, "SENTINEL_MP4", "utf8");
+    await writeFile(victimJson, "SENTINEL_JSON", "utf8");
+    await writeFile(victimPng, "SENTINEL_PNG", "utf8");
+    await symlink(victimMp4, path.join(symlinkArtifactsDir, "ketchup.mp4"));
+    await symlink(victimJson, path.join(symlinkArtifactsDir, "ketchup-manifest.json"));
+    await symlink(victimPng, path.join(symlinkArtifactsDir, "slide-01.png"));
+
+    await assert.rejects(
+      () =>
+        renderKetchupVideo({
+          runDir: symlinkRunDir,
+          runId: "run_leaf_symlink",
+          allowedImageRoots: [],
+          title: "Symlink overwrite check",
+          slides: [
+            {
+              id: "s1",
+              headline: "Leaf symlink test",
+              visualKind: "summary",
+              subtitle: "Must not overwrite external files.",
+            },
+          ],
+        }),
+      (err) => err?.statusCode === 403 && err?.code === "PATH_CONTAINMENT_VIOLATION",
+    );
+    assert.equal(await readFile(victimMp4, "utf8"), "SENTINEL_MP4");
+    assert.equal(await readFile(victimJson, "utf8"), "SENTINEL_JSON");
+    assert.equal(await readFile(victimPng, "utf8"), "SENTINEL_PNG");
+
+    // B2 dangling leaf symlink rejection
+    const danglingRunDir = path.join(rootTmp, "run_dangling_symlink");
+    await mkdir(path.join(danglingRunDir, "artifacts"), { recursive: true });
+    const danglingTarget = path.join(outsideDir, "never-created.mp4");
+    await symlink(danglingTarget, path.join(danglingRunDir, "artifacts", "ketchup.mp4"));
+    await assert.rejects(
+      () =>
+        renderKetchupVideo({
+          runDir: danglingRunDir,
+          runId: "run_dangling_symlink",
+          allowedImageRoots: [],
+          title: "Dangling symlink check",
+          slides: [
+            {
+              id: "s1",
+              headline: "Dangling symlink",
+              visualKind: "summary",
+              subtitle: "Must fail with 403.",
+            },
+          ],
+        }),
+      (err) => err?.statusCode === 403 && err?.code === "PATH_CONTAINMENT_VIOLATION",
+    );
+    assert.equal(existsSync(danglingTarget), false);
+
+    // NB3: Non-string callouts & minHoldSec > 30 reject with 400 INVALID_SLIDE.
+    const validRunDir = path.join(rootTmp, "run_nb3");
+    await assert.rejects(
+      () =>
+        renderKetchupVideo({
+          runDir: validRunDir,
+          runId: "run_nb3",
+          allowedImageRoots: [],
+          title: "Invalid callouts",
+          slides: [
+            {
+              id: "s1",
+              headline: "Bad callout",
+              visualKind: "summary",
+              callouts: /** @type {any} */ ([123]),
+              subtitle: "Should return 400.",
+            },
+          ],
+        }),
+      (err) => err?.statusCode === 400 && err?.code === "INVALID_SLIDE",
+    );
+    await assert.rejects(
+      () =>
+        renderKetchupVideo({
+          runDir: validRunDir,
+          runId: "run_nb3",
+          allowedImageRoots: [],
+          title: "Huge minHoldSec",
+          slides: [
+            {
+              id: "s1",
+              headline: "Too long",
+              visualKind: "summary",
+              minHoldSec: 999,
+              subtitle: "Should cap at 30s.",
+            },
+          ],
+        }),
+      (err) => err?.statusCode === 400 && err?.code === "INVALID_SLIDE",
+    );
+
+    // NB2: ffprobe failure must unlink temp MP4 and leave ZERO orphan MP4 files on disk.
+    const nb2RunDir = path.join(rootTmp, "run_nb2_ffprobe_fail");
+    const nb2Res = await renderKetchupVideo({
+      runDir: nb2RunDir,
+      runId: "run_nb2_ffprobe_fail",
+      allowedImageRoots: [],
+      title: "NB2 orphan check",
+      slides: [
+        {
+          id: "s1",
+          headline: "Verify no orphan MP4",
+          visualKind: "summary",
+          subtitle: "Temp video must be removed on ffprobe failure.",
+        },
+      ],
+      binaries: {
+        ffprobePath: "/nonexistent/tailagent-missing-ffprobe",
+      },
+    });
+    assert.equal(nb2Res.ok, false);
+    assert.equal(nb2Res.fallback, true);
+    const nb2Files = await readdir(path.join(nb2RunDir, "artifacts"));
+    assert.equal(
+      nb2Files.some((f) => f.endsWith(".mp4")),
+      false,
+      `Expected zero orphan .mp4 files, got: ${nb2Files.join(", ")}`,
+    );
+
+    // NB4: seedBuiltinHomePlaybooks rejects symlinked playbooksDir escaping .tailagent/
+    const nb4TailagentDir = path.join(rootTmp, "nb4-tailagent");
+    await mkdir(nb4TailagentDir, { recursive: true });
+    const symlinkPlaybooksDir = path.join(nb4TailagentDir, "playbooks");
+    await symlink(outsideDir, symlinkPlaybooksDir);
+    await assert.rejects(
+      () =>
+        seedBuiltinHomePlaybooks(
+          /** @type {any} */ ({
+            tailagentDir: nb4TailagentDir,
+            playbooksDir: symlinkPlaybooksDir,
+          }),
+        ),
+      (err) => err?.statusCode === 403 && err?.code === "PATH_CONTAINMENT_VIOLATION",
+    );
+    assert.equal(existsSync(path.join(outsideDir, "overnight-autopilot.md")), false);
+
+    // Start daemon for B1, B3, B5, B6, B7, NB1 live HTTP checks.
+    const daemon = new TailagentDaemon({
+      host: "127.0.0.1",
+      port: 0,
+      homeDir,
+      clientFactory: () => new FakeOmpClient(async () => "NO_REPLY"),
+    });
+
+    try {
+      const { baseUrl } = await daemon.start();
+      const home = daemon.kernel.workspaceManager.getHome();
+      const proj = await daemon.kernel.mountWorkspace(projRepoDir, {
+        slug: "proj-alpha",
+        name: "Project Alpha",
+      });
+
+      // B1: Symlinked artifacts/ directory MUST return 403 in daemon HTTP & TailagentUriProvider.
+      const b1RunDir = path.join(home.workdir.layout.runsDir, "shared-media-artifacts");
+      await rm(path.join(b1RunDir, "artifacts"), { recursive: true, force: true });
+      await symlink(outsideDir, path.join(b1RunDir, "artifacts"));
+      const b1HttpRes = await fetch(
+        `${baseUrl}/api/runs/home/shared-media-artifacts/artifacts/secret.txt`,
+      );
+      assert.equal(b1HttpRes.status, 403);
+
+      const { run: b1DbRun } = await daemon.kernel.orchestrator.createDirectorRun({
+        workspaceSlug: "home",
+        title: "B1 URI symlink check",
+        intent: "Check uri-provider confinement",
+        creatorSessionId: home.workdir.directorSessionId,
+      });
+      await rm(path.join(home.workdir.layout.runsDir, b1DbRun.id, "artifacts"), {
+        recursive: true,
+        force: true,
+      });
+      await symlink(outsideDir, path.join(home.workdir.layout.runsDir, b1DbRun.id, "artifacts"));
+      const uriRes = await daemon.kernel.uriProvider.resolve(
+        `tailagent://run/${b1DbRun.id}/artifacts/secret.txt`,
+        "home",
+      );
+      assert.equal(uriRes.isError, true);
+
+      // B3 & B5: Security headers on artifact streaming + cross-workspace _auto resolution.
+      const { run: projRun } = await daemon.kernel.orchestrator.createDirectorRun({
+        workspaceSlug: "proj-alpha",
+        title: "Proj Alpha Video Run",
+        intent: "Verify cross-workspace _auto playback and headers",
+        creatorSessionId: proj.workdir.directorSessionId,
+      });
+      const projArtDir = path.join(proj.workdir.layout.runsDir, projRun.id, "artifacts");
+      await mkdir(projArtDir, { recursive: true });
+      await writeFile(path.join(projArtDir, "evil.html"), "<script>alert(1)</script>", "utf8");
+      await writeFile(path.join(projArtDir, "ketchup.mp4"), Buffer.from("00000018ftypmp42"), "utf8");
+
+      const htmlArtRes = await fetch(
+        `${baseUrl}/api/runs/proj-alpha/${projRun.id}/artifacts/evil.html`,
+      );
+      assert.equal(htmlArtRes.status, 200);
+      assert.equal(htmlArtRes.headers.get("x-content-type-options"), "nosniff");
+      assert.equal(
+        htmlArtRes.headers.get("content-security-policy"),
+        "default-src 'none'; media-src 'self'; img-src 'self'; sandbox",
+      );
+      assert.equal(htmlArtRes.headers.get("content-disposition"), "attachment");
+
+      // B5: _auto URL generated by extractMediaBrief in Home Direct Room resolves project workspace video with 200 + security headers.
+      const autoUrl = resolveArtifactHttpUrl(
+        `tailagent://run/${projRun.id}/artifacts/ketchup.mp4`,
+        "home",
+      );
+      assert.equal(autoUrl, `/api/runs/_auto/${projRun.id}/artifacts/ketchup.mp4`);
+      const mp4ArtRes = await fetch(`${baseUrl}${autoUrl}`);
+      assert.equal(mp4ArtRes.status, 200);
+      assert.equal(mp4ArtRes.headers.get("content-type"), "video/mp4");
+      assert.equal(mp4ArtRes.headers.get("x-content-type-options"), "nosniff");
+      assert.equal(
+        mp4ArtRes.headers.get("content-security-policy"),
+        "default-src 'none'; media-src 'self'; img-src 'self'; sandbox",
+      );
+      assert.equal(mp4ArtRes.headers.get("content-disposition"), null);
+
+      // B7: Same-ID Tier 1 Home and Tier 2 Workspace playbooks load distinctly via scoped refs.
+      const sameIdHome = `---\nid: deploy-check\ntitle: Home Deploy Check\ndescription: HOME_TIER1_DESC\nscope: home\ntriggers: []\n---\nHOME SOP CONTENT\n`;
+      const sameIdProj = `---\nid: deploy-check\ntitle: Proj Deploy Check\ndescription: PROJ_TIER2_DESC\nscope: workspace\ntriggers: []\n---\nPROJ SOP CONTENT\n`;
+      await writeFile(path.join(home.workdir.layout.playbooksDir, "deploy-check.md"), sameIdHome, "utf8");
+      await writeFile(path.join(proj.workdir.layout.playbooksDir, "deploy-check.md"), sameIdProj, "utf8");
+
+      const homePbRes = await fetch(
+        `${baseUrl}/api/playbooks/${encodeURIComponent("home/deploy-check")}?workspace=home`,
+      );
+      assert.equal(homePbRes.status, 200);
+      const homePbData = await homePbRes.json();
+      assert.equal(homePbData.playbook.title, "Home Deploy Check");
+      assert.equal(homePbData.playbook.scope, "home");
+
+      const projPbRes = await fetch(
+        `${baseUrl}/api/playbooks/${encodeURIComponent("workspace:proj-alpha/deploy-check")}?workspace=proj-alpha`,
+      );
+      assert.equal(projPbRes.status, 200);
+      const projPbData = await projPbRes.json();
+      assert.equal(projPbData.playbook.title, "Proj Deploy Check");
+      assert.equal(projPbData.playbook.scope, "workspace");
+      assert.equal(projPbData.playbook.workspaceSlug, "proj-alpha");
+
+      // NB1: Slash command in Home-owned Multi-Workspace Room must NOT trigger overnight-autopilot.
+      const multiRoom = daemon.kernel.roomBus.createRoom({
+        name: "Fleet Planning Room",
+        kind: "human",
+        ownerWorkspaceSlug: "home",
+        participants: [
+          { kind: "human", id: "human", displayName: "Owner" },
+          { kind: "session", id: home.workdir.chatSessionId, workdirSlug: "home", role: "chat" },
+        ],
+      });
+      const autoRoomsBefore = daemon.kernel.roomBus.listRooms({ kind: "automation" }).length;
+      const multiPost = await daemon.kernel.roomBus.postMessage({
+        roomId: multiRoom.id,
+        senderKind: "human",
+        senderId: "human",
+        body: "/overnight should not fire in non-direct room",
+      });
+      assert.equal(multiPost.slashTrigger, undefined);
+      assert.equal(
+        daemon.kernel.roomBus.listRooms({ kind: "automation" }).length,
+        autoRoomsBefore,
+      );
+
+      // B6 backend check: double resolve returns 200 once and 409 DECISION_ALREADY_RESOLVED on second call.
+      const { decision: dec } = await daemon.kernel.autonomyGate.parkDecision({
+        workspace: proj,
+        runId: projRun.id,
+        kind: "merge_to_main",
+        title: "Merge race test",
+        summary: "Test concurrent resolve",
+        pick: "Approve",
+        options: ["Approve", "Reject"],
+      });
+      const [r1, r2] = await Promise.all([
+        fetch(`${baseUrl}/api/decisions/${dec.id}/resolve`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ option: "Approve", workspaceSlug: "proj-alpha" }),
+        }),
+        fetch(`${baseUrl}/api/decisions/${dec.id}/resolve`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ option: "Approve", workspaceSlug: "proj-alpha" }),
+        }),
+      ]);
+      const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+      assert.deepEqual(statuses, [200, 409]);
     } finally {
       await daemon.stop();
       await rm(rootTmp, { recursive: true, force: true });

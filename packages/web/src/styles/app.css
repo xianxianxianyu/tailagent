@@ -2203,12 +2203,29 @@
 
 /* ---------- Inline Media Brief Card (16:9 Subtitled MP4 / Fallback) ---------- */
 
+.status-inline-ok {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+
+.status-inline-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-full);
+  background: var(--sem-green-dot);
+  flex-shrink: 0;
+}
+
 .media-brief-card {
   margin-top: var(--sp-2);
   border: 1px solid var(--border-strong);
-  border-radius: 10px;
+  border-radius: var(--r-lg);
   background: var(--bg-canvas);
-  padding: var(--sp-3);
+  padding: var(--sp-2);
   display: flex;
   flex-direction: column;
   gap: var(--sp-2);
@@ -2219,6 +2236,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-1) 0;
   flex-wrap: wrap;
 }
 
@@ -2243,18 +2261,18 @@
 .media-brief-meta {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--sp-2);
   font-size: 11.5px;
   color: var(--ink-muted);
 }
 
-/* Concentric inner radius: outer 10px - padding 12px -> 4px crisp frame; locked 16:9 for Zero CLS */
+/* Concentric inner radius: outer 12px - padding 8px = 4px; locked 16:9 for Zero CLS */
 .media-video-frame {
   width: 100%;
   aspect-ratio: 16 / 9;
-  border-radius: var(--r-sm);
+  border-radius: var(--r-xs);
   overflow: hidden;
-  background: #111318;
+  background: #0f1117;
   border: 1px solid var(--border-hairline);
 }
 
@@ -2293,10 +2311,10 @@
 .media-thumb-link {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: var(--sp-1);
   text-decoration: none;
   border: 1px solid var(--border-hairline);
-  border-radius: var(--r-sm);
+  border-radius: var(--r-md);
   padding: var(--sp-1);
   background: var(--bg-panel);
 }
@@ -2305,9 +2323,9 @@
   width: 100%;
   aspect-ratio: 16 / 9;
   object-fit: cover;
-  border-radius: 3px;
+  border-radius: var(--r-xs);
   display: block;
-  background: #111318;
+  background: #0f1117;
 }
 
 .media-thumb-caption {
@@ -2367,10 +2385,10 @@
 
 .decision-evidence-list {
   margin: 0;
-  padding-left: 16px;
+  padding-left: var(--sp-4);
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: var(--sp-1);
   font-size: 11.5px;
   color: var(--ink-secondary);
 }
@@ -2378,7 +2396,7 @@
 .decision-risk-line {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--sp-2);
   font-size: 12px;
   color: var(--sem-amber-ink);
 }
@@ -2428,7 +2446,7 @@
   display: grid;
   grid-template-columns: 268px minmax(0, 1fr);
   border: 1px solid var(--border-hairline);
-  border-radius: var(--r-md);
+  border-radius: var(--r-lg);
   overflow: hidden;
   min-height: 440px;
   background: var(--bg-canvas);
@@ -2440,20 +2458,21 @@
   padding: var(--sp-2);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: var(--sp-1);
   overflow-y: auto;
   max-height: 540px;
 }
 
+/* Concentric inner radius: outer 12px - padding 8px = 4px */
 .playbook-row {
   width: 100%;
   border: 1px solid transparent;
   background: transparent;
-  border-radius: var(--r-sm);
-  padding: var(--sp-2) 10px;
+  border-radius: var(--r-xs);
+  padding: var(--sp-2) var(--sp-3);
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: var(--sp-1);
   text-align: left;
 }
 
@@ -2469,7 +2488,7 @@
 .playbook-row-subhead {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--sp-2);
   min-width: 0;
 }
 
@@ -2521,7 +2540,7 @@
 .playbook-detail-head {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: var(--sp-2);
   padding-bottom: var(--sp-3);
   border-bottom: 1px solid var(--border-hairline);
 }
@@ -2562,7 +2581,7 @@
 .playbook-meta-block {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: var(--sp-2);
 }
 
 .playbook-section {
@@ -2611,7 +2630,7 @@
 .policy-pill-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: var(--sp-1);
 }
 
 .playbook-empty-inline {
@@ -2645,7 +2664,7 @@
 .caselaw-title {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--sp-2);
   font-size: 12.5px;
   font-weight: 600;
   color: var(--ink-primary);

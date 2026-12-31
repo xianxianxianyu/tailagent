@@ -327,7 +327,10 @@ export function ChatColumn({
                     msg.messageType === "trigger_event"
                       ? extractTriggerEventFields(payload)
                       : null;
-                  const mediaBrief = extractMediaBrief(msg, ownerWs?.slug);
+                  const mediaBrief = extractMediaBrief(
+                    msg,
+                    ownerWs?.kind === "home" ? "_auto" : ownerWs?.slug,
+                  );
 
                   return (
                     <article

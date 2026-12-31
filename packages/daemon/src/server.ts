@@ -820,7 +820,14 @@ export class TailagentDaemon {
         return;
       }
 
-      await this.streamRunArtifact(artifactsBaseDir, candidatePath, method, req, res);
+      await this.streamRunArtifact(
+        ws.workdir.layout.runsDir,
+        artifactsBaseDir,
+        candidatePath,
+        method,
+        req,
+        res,
+      );
       return;
     }
 
@@ -865,7 +872,7 @@ export class TailagentDaemon {
       return;
     }
 
-    const playbookMatch = /^\/api\/playbooks\/([^/]+)$/.exec(pathname);
+    const playbookMatch = /^\/api\/playbooks\/(.+)$/.exec(pathname);
     if (method === "GET" && playbookMatch?.[1]) {
       const id = safeDecodeParam(playbookMatch[1]);
       const workspaceSlug = params.get("workspace") ?? undefined;
@@ -1049,6 +1056,7 @@ export class TailagentDaemon {
   }
 
   private async streamRunArtifact(
+    runsDir: string,
     artifactsBaseDir: string,
     candidatePath: string,
     method: string,
@@ -1057,8 +1065,13 @@ export class TailagentDaemon {
   ): Promise<void> {
     let safePath: string;
     try {
-      safePath = await assertPathContainedInDir(
+      const safeArtifactsDir = await assertPathContainedInDir(
+        runsDir,
         artifactsBaseDir,
+        "run artifacts directory",
+      );
+      safePath = await assertPathContainedInDir(
+        safeArtifactsDir,
         candidatePath,
         "run artifact",
       );
@@ -1090,11 +1103,17 @@ export class TailagentDaemon {
     const totalSize = fileStat.size;
     const ext = path.extname(safePath).toLowerCase();
     const contentType = ARTIFACT_MIME_TYPES[ext] ?? "application/octet-stream";
+    const isInlineMedia =
+      contentType.startsWith("video/") || contentType.startsWith("image/");
     const rangeHeader = req.headers.range;
     const baseHeaders: Record<string, string> = {
       "content-type": contentType,
       "accept-ranges": "bytes",
       "cache-control": "no-cache",
+      "x-content-type-options": "nosniff",
+      "content-security-policy":
+        "default-src 'none'; media-src 'self'; img-src 'self'; sandbox",
+      ...(isInlineMedia ? {} : { "content-disposition": "attachment" }),
       ...this.getCorsHeaders(req),
     };
 
